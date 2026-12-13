@@ -1,0 +1,88 @@
+// Verified multi-binary Hale 0.41 recipe — Layer 1: Domain loci (`gate/`).
+// Demonstrates `@form(heap)`, `@form(lru_cache)`, `@sealed`, `closure` + `on_failure`,
+// lateral `topic` publishing, and declarative `api` with 0-arg GET!
+
+import "../proto" as proto;
+
+@form(heap)
+locus JobHeap {
+    capacity {
+        heap jobs of proto::Job ordered_by min priority;
+    }
+}
+
+@form(lru_cache, cap = 128)
+locus IdemCache {
+    capacity {
+        pool entries of proto::SeenKey indexed_by key;
+    }
+}
+
+@sealed
+locus Ledger {
+    params {
+        debits: Int = 0;
+        credits: Int = 0;
+    }
+
+    closure balanced {
+        self.debits ~~ self.credits within 0;
+        epoch tick;
+    }
+
+    fn record(amount: Int) fallible(proto::ApiError) {
+        if amount <= 0 {
+            fail proto::ApiError::Invalid("amount must be positive");
+        }
+        self.debits = self.debits + amount;
+        self.credits = self.credits + amount;
+    }
+}
+
+@sealed
+locus AdmissionGate {
+    params {
+        next_id: Int = 1;
+        accepted: Int = 0;
+        ledger: Ledger = Ledger { };
+        idem: IdemCache = IdemCache { };
+        queue: JobHeap = JobHeap { };
+    }
+
+    bus {
+        publish proto::JobChanged;
+    }
+
+    on_failure(l: Ledger, err: ClosureViolation) {
+        restart(l) for 3;
+    }
+
+    fn stats() -> proto::QueueStats {
+        return proto::QueueStats { queued: self.queue.len(), accepted: self.accepted };
+    }
+
+    @bounded_by(jobs)
+    fn submit(req: proto::SubmitJob) -> proto::Job fallible(proto::ApiError) {
+        let title = req.title.trim();
+        let key = req.key.trim();
+        if len(title) == 0 || len(key) == 0 {
+            fail proto::ApiError::Invalid("key and title required");
+        }
+        if self.idem.contains(key) {
+            fail proto::ApiError::Conflict("duplicate idempotency key");
+        }
+        self.ledger.record(1) or raise;
+        let job = proto::Job { id: self.next_id, key: key, priority: req.priority, title: title };
+        self.next_id = self.next_id + 1;
+        self.accepted = self.accepted + 1;
+        self.idem.put(proto::SeenKey { key: key, job_id: job.id });
+        self.queue.push(job);
+        proto::JobChanged <- proto::JobEvent { id: job.id, kind: "submitted" };
+        return job;
+    }
+}
+
+api GatewayApi {
+    rpc AdmissionGate::stats at "GET /api/stats";
+    rpc AdmissionGate::submit at "POST /api/jobs" status: 201;
+}

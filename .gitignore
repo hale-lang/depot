@@ -1,0 +1,4 @@
+.wand/
+*.log
+gateway/gateway
+replicator/replicator

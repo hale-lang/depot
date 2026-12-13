@@ -1,0 +1,85 @@
+# Data, Enums, Optional Fields & JSON Codecs
+
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [collections-and-state.md](collections-and-state.md) · [strings-and-json.md](strings-and-json.md) · [http-and-api.md](http-and-api.md)
+
+## 1. Records (`type`)
+
+Records are pure, value-copied data declared at top level (never inside a `locus`; cannot hold a `locus` field).
+
+```hale
+type Card {
+    id: Int `json:"id"`;
+    title: String `json:"title"`;
+    priority: Priority = Priority::Medium `json:"priority"`;  // default BEFORE tag!
+    tags: bounded[String; 8] `json:"tags"`;                   // bounded takes NO default
+    created_at: Time `json:"created_at"`;
+}
+```
+
+- **Default syntax:** always `field: T = default \`json:"name"\`;`. Nested defaults name their type (`meta: Meta = Meta { };`, never `= { };`).
+- **Mutation:** `let` is immutable (including fields/elements); write `let mut c = ...;` to mutate fields. Passing a record to a function `fn bump(r: Card)` lets `bump` mutate caller fields directly.
+
+## 2. Optional Fields (`x?: T`) — Use This for PATCH / Partial Updates!
+
+Never hand-write `has_title: Bool` + `find_string_field` loops. Declare `x?: T` on a record:
+
+```hale
+type PatchCard {
+    title?: String;
+    priority?: Priority;
+    column?: Column;
+    tags?: bounded[String; 8];
+    due_at?: Time clearable;    // also adds `clear_due_at: Bool` for explicit JSON `null`
+}
+```
+
+- **`x?: T`** automatically adds `has_x: Bool` (and `x?: T clearable` adds `clear_x: Bool`).
+- Writing `p.title = "new"` or spelling `PatchCard { title: "new" }` automatically sets `p.has_title = true`.
+- **CRITICAL (`hale 0.41`):** Decode/encode records with `x?: T` using **`PatchCard::api_decode(json_str)`** and **`PatchCard::api_encode(val)`** (or via an `api` surface / `http::Rest`)!
+  - `api_decode` sets `has_x = true` **only** for keys actually present in the JSON object, rejects wrong types / invalid enum strings, and works **even without `` `json:"..."` `` tags** (uses field names or `json:` tags if present).
+  - **All-optional guard:** When *every* field on a record is `x?: T`, validate with `if !std::json::valid_object(req.body) { ... }` **before** `api_decode(req.body)` so non-JSON / non-object bodies are rejected with 400!
+  - `api_encode` omits absent optional fields cleanly (`{"id":1,"status":"doing"}`).
+  - *Gotcha:* `Type::from_json` / `Type::to_json` in 0.41 treats `has_x` as a literal JSON key — prefer `api_decode` / `api_encode` uniformly!
+  - **`JsonError` fields:** `err.kind` (`"missing_field"`, `"wrong_type"`, `"invalid"`, …) and `err.field` (field name).
+- `?` is valid **only** on record fields (never on params, locals, or return types — use `fallible(E)` for computations that can fail).
+
+## 3. Enums (`@wire_case`, Auto `parse`/`name`/`variants`)
+
+Never hand-write `valid_priority(s)` or `column_from_str(s)`! The compiler generates 4 operations for every payload-free enum `E`:
+
+```hale
+@wire_case(snake)
+type Column = enum { Todo, Doing, Done };
+// Generated automatically:
+//   Column::parse(s) -> Column fallible(ParseError)   // "doing" -> Column::Doing
+//   Column::name(v)  -> String                        // Column::Doing -> "doing"
+//   Column::variants                                  // [Column; 3] value (no parens)
+//   Column::index(v) -> Int                           // 0, 1, 2
+```
+
+- `@wire_case` supports `snake`, `screaming_snake`, `kebab`, `lower`.
+- Catch-all variant for unknown wire strings: ``Other(String) `json:",other"` ``.
+- Tagged payload enums (great for errors):
+  ```hale
+  type ApiError = enum {
+      @not_found NotFound(String),
+      @conflict Conflict(String),
+      Invalid(String),
+  };
+  ```
+- Set unions (`A | B`): `type Inbound = Book | Trade;` matched as `Book(b) -> ..., Trade(t) -> ...`.
+
+## 4. Built-in Domain Types
+
+- **`Time`:** native UTC nanosecond instant (`std::time::current()`). Serializes/parses automatically as RFC 3339 (`"2026-12-13T12:00:00Z"`) in `to_json`/`from_json` and `api_encode`/`api_decode`. Format to String with **`std::time::iso8601(t)`** or `to_string(t)` (NOT `t.iso8601()` — `Time` has no method-chaining!). Arithmetic: `Time ± Duration -> Time`, `Time - Time -> Duration` (e.g., `50ms`, `2s`, `1min`).
+- **`Decimal<S>`:** exact fixed-scale decimal (`42.50d`), serializes without float drift.
+- **`distinct Int` / `distinct U64`:** nominal IDs (`type CardId = distinct Int;`, convert with `CardId(n)` / `Int(id)`).
+- **`@display(...)`:** declare display templates on records or enum variants (`@display("${dollars}.{cents:0>2}")`) used automatically by `println`, `to_string`, `+`, and f-strings.
+
+## 5. Codec Quick Comparison
+
+| Need | Call | Notes |
+|---|---|---|
+| Record with `x?: T` optional fields (PATCH, sparse wire records) | `T::api_decode(s) or ...` / `T::api_encode(v)` | Sets `has_x`, omits absent fields, validates enums/types, no `json:` tag required |
+| Fixed non-optional record with `` `json:"..."` `` tags | `T::from_json(s) or ...` / `T::to_json(v)` | Missing required fields (no default) fail with `JsonError { kind: "missing_field", field }` |
+| Ad-hoc / untrusted / dynamic JSON inspection | `std::json::*` | See [strings-and-json.md](strings-and-json.md) |

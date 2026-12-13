@@ -1,0 +1,54 @@
+// Verified multi-binary Hale 0.41 recipe — Layer 0: Pure Σ-proto seed (`proto/`).
+// Keep `proto/` pure (types, `topic`s, `constitution`s — NO publishing loci!) so
+// subscriber binaries (`worker/`) can import `proto/` without pulling publisher declarations
+// into their fleet topology!
+
+type JobId = distinct Int;
+
+@wire_case(snake)
+type Priority = enum { High, Normal, Low };
+
+type Job {
+    id: Int `json:"id"`;
+    key: String `json:"key"`;
+    priority: Int `json:"priority"`;
+    title: String `json:"title"`;
+}
+
+type SubmitJob {
+    key: String `json:"key"`;
+    priority: Int = 5 `json:"priority"`;
+    title: String `json:"title"`;
+}
+
+type SeenKey {
+    key: String;
+    job_id: Int;
+}
+
+type QueueStats {
+    queued: Int = 0 `json:"queued"`;
+    accepted: Int = 0 `json:"accepted"`;
+}
+
+type JobEvent {
+    id: Int;
+    kind: String;
+}
+
+topic JobChanged {
+    payload: JobEvent;
+    subject: "platform.job.changed";
+}
+
+type ApiError = enum {
+    @not_found NotFound(String),
+    @conflict Conflict(String),
+    Invalid(String),
+};
+
+/// Shared architectural constitution adopted by every entrypoint that holds a ledger & gate.
+constitution PlatformLaw {
+    ledger_is_sealed: require sealed(all ledger_g);
+    gate_is_sealed: require sealed(all gate_g);
+}

@@ -1,0 +1,55 @@
+// Verified multi-binary recipe — Binary #2: Worker (`main locus Worker`).
+// Subscribes laterally to `proto::JobChanged` with a bounded ring buffer.
+
+import "../proto" as proto;
+
+@form(ring_buffer, cap = 64)
+locus RecentEvents {
+    capacity {
+        pool events of proto::JobEvent;
+    }
+}
+
+@sealed
+locus Auditor {
+    params {
+        seen: Int = 0;
+        recent: RecentEvents = RecentEvents { };
+    }
+
+    bus {
+        subscribe proto::JobChanged as on_job;
+    }
+
+    fn on_job(ev: proto::JobEvent) {
+        self.seen = self.seen + 1;
+        let _ = self.recent.push(ev);
+    }
+}
+
+group auditor_g = { Auditor };
+
+main locus Worker {
+    claims {
+        auditor_is_sealed: require sealed(all auditor_g);
+        auditor_listens: require subscribes(some auditor_g, topic proto::JobChanged);
+    }
+
+    params {
+        auditor: Auditor = Auditor { };
+    }
+
+    bindings {
+        proto::JobChanged: unix("/tmp/platform-jobs.sock");
+    }
+
+    run() {
+        while !self.draining {
+            std::time::sleep(100ms);
+        }
+    }
+}
+
+fn main() {
+    Worker { };
+}

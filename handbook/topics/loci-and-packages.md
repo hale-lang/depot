@@ -1,0 +1,79 @@
+# Loci, Files, Seeds & Packages
+
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [collections-and-state.md](collections-and-state.md) · [http-and-api.md](http-and-api.md) · [testing-and-tools.md](testing-and-tools.md)
+
+## 1. Loci (`locus`) — Stateful Components
+
+Use `locus` for anything with mutable state, resources, collections (`@form`), or lifecycle (`birth` → `run` → `dissolve`):
+
+```hale
+locus Store {
+    params {
+        data_file: String = "data/board.json";
+        next_id: Int = 1;
+        table: CardTable = CardTable { };
+    }
+
+    birth() {
+        self.load();          // runs on construction; no `return` inside birth/run/dissolve!
+    }
+
+    fn load() { ... }         // `self` is valid inside locus methods only
+}
+```
+
+- **Lifetime rules:**
+  - `let s = Store { };` stays alive until the enclosing function exits, then runs `dissolve()`.
+  - Bare `Store { };` at statement position runs `birth` → `run` → `dissolve` immediately.
+- **No `return` statements** inside `birth()`, `run()`, or `dissolve()` (put early-return logic in a helper `fn`).
+- **CQRS rule:** A locus method (`fn`) cannot return a user-declared `locus` type. Free functions CAN construct and return loci.
+- **No `pub`/`private`:** All top-level declarations in a seed are visible across the seed. Use `@sealed locus Name` when you want other code forbidden from directly reading/writing `params`.
+
+## 2. Seeds, Imports & Project Layout
+
+- **One directory = one seed:** Every `.hl` file directly inside `server/` (e.g., `types.hl`, `store.hl`, `main.hl`) shares **one order-free top-level scope**.
+  - **NEVER** import sibling files (`import "./types"` is a compile error!). Just reference `Card` / `TaskStore` by bare name.
+  - `*_test.hl` and `*_bench.hl` files are EXCLUDED from the directory's seed and compiled as standalone programs.
+- **Importing another seed:**
+  - Stdlib needs NO import — always call via `std::*` (`std::io::fs::read_file`, `std::str::trim`, `std::time::current`).
+  - Cross-seed: `import ".." as app;` (in `tests/*_test.hl`) or `import "../lib/store" as store;`. No globs.
+- **Default multi-seed layout (`core/` + `app/`) for testable `main locus` + `claims`:**
+  - If a seed declares `main locus App` with `claims { ... }`, `tests/*_test.hl` importing `..` will fail certification because tests aren't the certified `main locus`.
+  - **Recommended default:** Put domain types, `@sealed` store loci, `topic`s, `api` surfaces, and `tests/*_test.hl` in `core/`; put `main locus App` + `claims` + `http::Rest` + `placement` in `app/main.hl` (`import "../core" as core;`). Run `hale test ./core` and `hale verify ./app`. See [architecture-and-laws.md](architecture-and-laws.md) and [recipes/tower/](../recipes/tower/app/main.hl).
+  - Use a single-seed `fn main() { std::http::Server { ... }; }` only for tiny scripts or hand-parsed HTTP tasks that don't warrant a layered `main locus`.
+
+## 3. Atomic Persistence Pattern (`std::io::fs`)
+
+```hale
+fn mkdir_all(dir: String) {
+    let mut cur = "";
+    let mut first = true;
+    for seg in dir.split("/") {
+        if first && len(seg) == 0 {
+            cur = "/";
+            first = false;
+            continue;
+        }
+        first = false;
+        if len(seg) == 0 { continue; }
+        cur = if len(cur) == 0 || cur == "/" { cur + seg } else { cur + "/" + seg };
+        std::io::fs::mkdir(cur) or discard;
+    }
+}
+
+fn save(data_file: String, payload: String) fallible(IoError) {
+    let (dir, _) = data_file.cut_last("/") or (".", data_file);
+    mkdir_all(dir);
+    let tmp = data_file + ".tmp";
+    std::io::fs::write_file(tmp, payload) or raise;
+    std::io::fs::rename(tmp, data_file) or raise;
+}
+```
+
+- **State consistency on save failure:** Validate all inputs before mutating `self.table`; if `save()` fails after mutation, roll back or snapshot before committing so in-memory state doesn't diverge from disk.
+- Key `std::io::fs` calls: `file_exists(p) -> Bool` (infallible), `read_file(p)`, `write_file(p, s)`, `mkdir(d)` *(single directory level — NOT `mkdir -p`! Use `mkdir_all` above for nested paths)*, `rename(a, b)`, `unlink(p)`, `mktemp(prefix, suffix)` (all `fallible(IoError)` with `err.kind`: `"not_found"`, `"already_exists"`, `"permission_denied"`, etc.).
+
+## 4. `hale verify` Advisories (When Running Strict Verification)
+
+- `hale verify` fails on warnings as well as errors (including unbounded-allocation advisories on long-lived handlers/loops).
+- If a method intentionally accumulates bounded domain state (e.g., capped at 128 cards) and triggers an unbounded-allocation advisory under `hale verify`, annotate the fn with `@bounded_by(cards)` (or `@unbounded` if genuinely unbounded).

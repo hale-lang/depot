@@ -1,0 +1,27 @@
+// Verified multi-binary recipe — Layer 3: Fleet composition (`fleet locus System`).
+// Checked with `hale fleet check ./recipes/fleet/fleet`!
+
+import "../gateway" as gateway;
+import "../worker" as worker;
+import "../proto" as proto;
+
+fleet locus System {
+    params {
+        gw: gateway::Gateway;
+        bg: worker::Worker;
+    }
+
+    placement {
+        gw: replicas(1);
+        bg: replicas(2);
+    }
+
+    bindings {
+        proto::JobChanged: unix("/tmp/platform-jobs.sock");
+    }
+
+    claims {
+        single_job_writer_across_fleet: count publishers(topic proto::JobChanged) == 1;
+        workers_consume_jobs: require subscribes(some bg, topic proto::JobChanged);
+    }
+}

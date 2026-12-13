@@ -1,0 +1,184 @@
+// Verified multi-seed idiomatic Hale recipe — Layer 0+1: testable domain seed (`core/`).
+// Pure wire types, @wire_case enums, x?: T optional PATCH fields, native Time,
+// @form(hashmap), @sealed domain store, and declarative `api` surface.
+
+@wire_case(snake)
+type Column = enum { Todo, Doing, Done };
+
+@wire_case(snake)
+type Priority = enum { Low, Medium, High };
+
+type Empty { }
+
+type Card {
+    id: Int `json:"id"`;
+    title: String `json:"title"`;
+    column: Column = Column::Todo `json:"column"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+    tags: bounded[String; 8] `json:"tags"`;
+    created_at: Time `json:"created_at"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+type Board {
+    next_id: Int = 1 `json:"next_id"`;
+    cards: bounded[Card; 128] `json:"cards"`;
+}
+
+type CreateCard {
+    title: String `json:"title"`;
+    column: Column = Column::Todo `json:"column"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+    tags?: bounded[String; 8];
+}
+
+type CardKey {
+    id: Int `json:"id"`;
+}
+
+type PatchCard {
+    id: Int `json:"id"`;
+    title?: String;
+    column?: Column;
+    priority?: Priority;
+    tags?: bounded[String; 8];
+}
+
+type CardEvent {
+    id: Int;
+    action: String;
+}
+
+topic CardChanged {
+    payload: CardEvent;
+    subject: "board.card.changed";
+}
+
+type ApiError = enum {
+    @not_found NotFound(String),
+    @conflict Conflict(String),
+    Invalid(String),
+};
+
+@form(hashmap)
+locus CardTable {
+    capacity {
+        pool entries of Card indexed_by id;
+    }
+}
+
+fn clean_tags(raw: bounded[String; 8]) -> bounded[String; 8] fallible(ApiError) {
+    let mut out: bounded[String; 8] = [];
+    for item in raw {
+        let t = item.trim();
+        if len(t) == 0 {
+            continue;
+        }
+        if t.cp_count() > 24 {
+            fail ApiError::Invalid("tag exceeds 24 chars");
+        }
+        let mut seen = false;
+        for prev in out {
+            if prev == t {
+                seen = true;
+            }
+        }
+        if !seen {
+            out.push(t) or fail ApiError::Invalid("at most 8 tags");
+        }
+    }
+    return out;
+}
+
+/// @sealed confines mutable table state: callers use methods, never touch params directly.
+@sealed
+locus CardStore {
+    params {
+        next_id: Int = 1;
+        table: CardTable = CardTable { };
+    }
+
+    bus {
+        publish CardChanged;
+    }
+
+    fn board(req: Empty) -> Board {
+        let mut out = Board { next_id: self.next_id };
+        for c in self.table.entries {
+            out.cards.push(c) or discard;
+        }
+        return out;
+    }
+
+    @bounded_by(cards)
+    fn create(req: CreateCard) -> Card fallible(ApiError) {
+        if self.table.len() >= 128 {
+            fail ApiError::Conflict("board is full");
+        }
+        let title = req.title.trim();
+        if len(title) == 0 || title.cp_count() > 120 {
+            fail ApiError::Invalid("title must be 1..120 chars");
+        }
+        let mut tags: bounded[String; 8] = [];
+        if req.has_tags {
+            tags = clean_tags(req.tags) or raise;
+        }
+        let now = std::time::current();
+        let card = Card {
+            id: self.next_id,
+            title: title,
+            column: req.column,
+            priority: req.priority,
+            tags: tags,
+            created_at: now,
+            updated_at: now,
+        };
+        self.next_id = self.next_id + 1;
+        self.table.set(card);
+        CardChanged <- CardEvent { id: card.id, action: "created" };
+        return card;
+    }
+
+    fn get(req: CardKey) -> Card fallible(ApiError) {
+        return self.table.get(req.id) or fail ApiError::NotFound("card not found");
+    }
+
+    @bounded_by(cards)
+    fn patch(req: PatchCard) -> Card fallible(ApiError) {
+        let mut cur = self.table.get(req.id) or fail ApiError::NotFound("card not found");
+        if req.has_title {
+            let t = req.title.trim();
+            if len(t) == 0 || t.cp_count() > 120 {
+                fail ApiError::Invalid("title must be 1..120 chars");
+            }
+            cur.title = t;
+        }
+        if req.has_column {
+            cur.column = req.column;
+        }
+        if req.has_priority {
+            cur.priority = req.priority;
+        }
+        if req.has_tags {
+            cur.tags = clean_tags(req.tags) or raise;
+        }
+        cur.updated_at = std::time::current();
+        self.table.set(cur);
+        CardChanged <- CardEvent { id: cur.id, action: "updated" };
+        return cur;
+    }
+
+    fn remove(req: CardKey) -> Empty fallible(ApiError) {
+        self.table.remove(req.id) or fail ApiError::NotFound("card not found");
+        CardChanged <- CardEvent { id: req.id, action: "deleted" };
+        return Empty { };
+    }
+}
+
+api BoardApi {
+    rpc CardStore::board at "GET /api/board";
+    rpc CardStore::create at "POST /api/cards" status: 201;
+    rpc CardStore::get at "GET /api/cards/{id}";
+    rpc CardStore::patch at "PATCH /api/cards/{id}";
+    rpc CardStore::remove at "DELETE /api/cards/{id}" status: 204;
+}

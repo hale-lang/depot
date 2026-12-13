@@ -1,0 +1,157 @@
+// Verified idiomatic Hale 0.41 recipe: typed `api` surface over `http::Rest`
+// with path/body assembly, HTTP status annotations, @not_found error classes,
+// x?: T optional PATCH fields, and a static-asset fallback on the same port.
+
+@wire_case(snake)
+type Priority = enum { Low, Medium, High };
+
+type Empty { }
+
+type Note {
+    id: Int `json:"id"`;
+    title: String `json:"title"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+type NoteList {
+    notes: bounded[Note; 64] `json:"notes"`;
+}
+
+type CreateNote {
+    title: String `json:"title"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+}
+
+type NoteKey {
+    id: Int `json:"id"`;
+}
+
+type PatchNote {
+    id: Int `json:"id"`;
+    title?: String `json:"title"`;
+    priority?: Priority `json:"priority"`;
+}
+
+type NoteError = enum {
+    @not_found NotFound(String),
+    Invalid(String),
+};
+
+@form(hashmap)
+locus NoteTable {
+    capacity {
+        pool entries of Note indexed_by id;
+    }
+}
+
+locus Notes {
+    params {
+        next_id: Int = 1;
+        table: NoteTable = NoteTable { };
+    }
+
+    fn list(req: Empty) -> NoteList {
+        let mut out = NoteList { };
+        for n in self.table.entries {
+            out.notes.push(n) or discard;
+        }
+        return out;
+    }
+
+    fn create(req: CreateNote) -> Note fallible(NoteError) {
+        let title = req.title.trim();
+        if len(title) == 0 {
+            fail NoteError::Invalid("title is required");
+        }
+        let note = Note {
+            id: self.next_id,
+            title: title,
+            priority: req.priority,
+            updated_at: std::time::current(),
+        };
+        self.table.set(note);
+        self.next_id = self.next_id + 1;
+        return note;
+    }
+
+    fn get(req: NoteKey) -> Note fallible(NoteError) {
+        return self.table.get(req.id) or fail NoteError::NotFound("note not found");
+    }
+
+    fn patch(req: PatchNote) -> Note fallible(NoteError) {
+        let mut cur = self.table.get(req.id) or fail NoteError::NotFound("note not found");
+        if req.has_title {
+            let t = req.title.trim();
+            if len(t) == 0 {
+                fail NoteError::Invalid("title cannot be empty");
+            }
+            cur.title = t;
+        }
+        if req.has_priority {
+            cur.priority = req.priority;
+        }
+        cur.updated_at = std::time::current();
+        self.table.set(cur);
+        return cur;
+    }
+
+    fn remove(req: NoteKey) -> Empty fallible(NoteError) {
+        self.table.remove(req.id) or fail NoteError::NotFound("note not found");
+        return Empty { };
+    }
+}
+
+api NotesApi {
+    rpc Notes::list at "GET /api/notes";
+    rpc Notes::create at "POST /api/notes" status: 201;
+    rpc Notes::get at "GET /api/notes/{id}";
+    rpc Notes::patch at "PATCH /api/notes/{id}";
+    rpc Notes::remove at "DELETE /api/notes/{id}" status: 204;
+}
+
+locus StaticFallback {
+    params { }
+
+    fn handle(req: std::http::Request) -> std::http::Response {
+        if req.method == "GET" && req.path == "/" {
+            return std::http::Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: "<h1>Notes</h1>",
+            };
+        }
+        return std::http::Response { status: 404, content_type: "text/plain", body: "not found" };
+    }
+}
+
+main locus App {
+    params {
+        notes: Notes = Notes { };
+        front: StaticFallback = StaticFallback { };
+        bearer: std::api::NoBearer = std::api::NoBearer { };
+        web: api::Exposure = api::serve(
+            NotesApi,
+            http::Rest {
+                bind: "127.0.0.1:8080",
+                codec: json,
+                principals: self.bearer,
+                anonymous: "public",
+                fallback: self.front,
+            },
+            as: "web",
+            receivers: { Notes: self.notes },
+            bound: 64,
+            on_full: refuse,
+        );
+    }
+    placement {
+        notes: cooperative(pool = work) where async_io;
+        web: cooperative(pool = edge) where async_io;
+        front: cooperative(pool = edge) where async_io;
+    }
+}
+
+fn main() {
+    App { };
+}

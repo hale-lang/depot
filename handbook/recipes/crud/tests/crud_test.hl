@@ -1,0 +1,48 @@
+import ".." as app;
+
+fn main() {
+    let tmp = f"/tmp/hale_handbook_crud_{std::process::pid()}.json";
+    std::io::fs::unlink(tmp) or discard;
+
+    let api = app::Api { store: app::TaskStore { data_file: tmp } };
+
+    // Create with defaults + enum + tags
+    let r1 = api.handle(std::http::Request {
+        method: "POST",
+        path: "/api/tasks",
+        body: r#"{"title":" Ship handbook ","priority":"high","tags":["docs"," docs ","hale"]}"#,
+    });
+    std::test::assert_eq_int(r1.status, 201, "create status");
+    let created = app::Task::from_json(r1.body) or raise;
+    std::test::assert_eq_int(created.id, 1, "first id");
+    std::test::assert_eq_str(created.title, "Ship handbook", "trimmed title");
+    std::test::assert_eq_str(app::Priority::name(created.priority), "high", "priority wire name");
+    std::test::assert_eq_int(created.tags.count(), 2, "deduped tags");
+
+    // Partial PATCH using x?: T optional fields (only status changes!)
+    let r2 = api.handle(std::http::Request {
+        method: "PATCH",
+        path: "/api/tasks/1",
+        body: r#"{"status":"doing"}"#,
+    });
+    std::test::assert_eq_int(r2.status, 200, "patch status");
+    let patched = app::Task::from_json(r2.body) or raise;
+    std::test::assert_eq_str(patched.title, "Ship handbook", "title preserved on partial patch");
+    std::test::assert_eq_str(app::Status::name(patched.status), "doing", "status updated");
+
+    // Restart persistence check
+    let api2 = app::Api { store: app::TaskStore { data_file: tmp } };
+    let r3 = api2.handle(std::http::Request { method: "GET", path: "/api/tasks", body: "" });
+    std::test::assert_eq_int(r3.status, 200, "reload list");
+    let snap = app::StoreSnapshot::from_json(r3.body) or raise;
+    std::test::assert_eq_int(snap.tasks.count(), 1, "persisted task count");
+    std::test::assert_eq_int(snap.next_id, 2, "persisted next_id");
+
+    // Delete + 404 check
+    let r4 = api2.handle(std::http::Request { method: "DELETE", path: "/api/tasks/1", body: "" });
+    std::test::assert_eq_int(r4.status, 204, "delete status");
+    let r5 = api2.handle(std::http::Request { method: "DELETE", path: "/api/tasks/1", body: "" });
+    std::test::assert_eq_int(r5.status, 404, "delete missing status");
+
+    std::io::fs::unlink(tmp) or discard;
+}

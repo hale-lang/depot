@@ -1,0 +1,86 @@
+// Verified multi-seed idiomatic Hale recipe — Layer 2: entrypoint (`app/`).
+// Owns the locus tower (`main locus App`), serves `core::BoardApi` over `http::Rest`
+// with a static fallback on the same port, subscribes to bus events, and enforces
+// architectural invariants at compile time via `claims { ... }`.
+
+import "../core" as core;
+
+locus AuditLog {
+    params {
+        events: Int = 0;
+    }
+
+    bus {
+        subscribe core::CardChanged as on_changed;
+    }
+
+    fn on_changed(ev: core::CardEvent) {
+        self.events = self.events + 1;
+    }
+}
+
+locus StaticFront {
+    params { }
+
+    @unbounded
+    fn handle(req: std::http::Request) -> std::http::Response {
+        if req.method == "GET" && req.path == "/" {
+            return std::http::Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: "<h1>Kanban Tower</h1>",
+            };
+        }
+        return std::http::Response { status: 404, content_type: "text/plain", body: "not found" };
+    }
+}
+
+group edge_g = { StaticFront };
+group store_g = { core::CardStore };
+group audit_g = { AuditLog };
+group net_g = { std::http::* };
+
+main locus App {
+    claims {
+        store_is_sealed: require sealed(all store_g);
+        edge_never_touches_store: forbid reaches(edge_g, store_g);
+        store_never_dials_http: forbid reaches(store_g, net_g);
+        one_card_event_writer: count publishers(topic core::CardChanged) == 1;
+        audit_listens: require subscribes(some audit_g, topic core::CardChanged);
+    }
+
+    params {
+        // Instantiate bus subscribers BEFORE publishers (operational rule!)
+        audit: AuditLog = AuditLog { };
+        store: core::CardStore = core::CardStore { };
+        front: StaticFront = StaticFront { };
+        bearer: std::api::NoBearer = std::api::NoBearer { };
+        web: api::Exposure = api::serve(
+            core::BoardApi,
+            http::Rest {
+                bind: "127.0.0.1:8080",
+                codec: json,
+                principals: self.bearer,
+                anonymous: "public",
+                fallback: self.front,
+            },
+            as: "web",
+            receivers: { CardStore: self.store },
+            bound: 64,
+            on_full: refuse,
+        );
+    }
+
+    placement {
+        // Plain `cooperative(pool = work)` (no `where async_io`) allows blocking `std::io::fs` calls;
+        // every entry on a pool must agree on `where async_io` or omit it.
+        audit: cooperative(pool = work);
+        store: cooperative(pool = work);
+        web: cooperative(pool = edge) where async_io;
+        front: cooperative(pool = edge) where async_io;
+    }
+}
+
+fn main() {
+    App { };
+}

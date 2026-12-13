@@ -1,0 +1,251 @@
+// Verified idiomatic Hale 0.41 single-seed recipe (manual std::http::Server).
+// For layered services with `main locus`, `claims`, `bus`, and `api`/`http::Rest`,
+// prefer the default multi-seed recipe in `recipes/tower/`!
+
+@wire_case(snake)
+type Status = enum { Todo, Doing, Done };
+
+@wire_case(snake)
+type Priority = enum { Low, Medium, High };
+
+type Task {
+    id: Int `json:"id"`;
+    title: String `json:"title"`;
+    status: Status = Status::Todo `json:"status"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+    tags: bounded[String; 8] `json:"tags"`;
+    created_at: Time `json:"created_at"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+type CreateTask {
+    title: String `json:"title"`;
+    priority: Priority = Priority::Medium `json:"priority"`;
+    tags: bounded[String; 8] `json:"tags"`;
+}
+
+// Optional fields (`x?: T`) auto-generate `has_x: Bool` presence flags in api_decode!
+type PatchTask {
+    title?: String `json:"title"`;
+    status?: Status `json:"status"`;
+    priority?: Priority `json:"priority"`;
+    tags?: bounded[String; 8] `json:"tags"`;
+}
+
+type StoreSnapshot {
+    next_id: Int = 1 `json:"next_id"`;
+    tasks: bounded[Task; 128] `json:"tasks"`;
+}
+
+type ApiError = enum {
+    @not_found NotFound(String),
+    @conflict Conflict(String),
+    Invalid(String),
+    Internal(String),
+};
+
+@form(hashmap)
+locus TaskTable {
+    capacity {
+        pool entries of Task indexed_by id;
+    }
+}
+
+fn clean_tags(raw: bounded[String; 8]) -> bounded[String; 8] fallible(ApiError) {
+    let mut out: bounded[String; 8] = [];
+    for item in raw {
+        let t = item.trim();
+        if len(t) == 0 {
+            continue;
+        }
+        if t.cp_count() > 24 {
+            fail ApiError::Invalid("tag exceeds 24 chars");
+        }
+        let mut seen = false;
+        for existing in out {
+            if existing == t {
+                seen = true;
+            }
+        }
+        if !seen {
+            out.push(t) or fail ApiError::Invalid("at most 8 tags");
+        }
+    }
+    return out;
+}
+
+locus TaskStore {
+    params {
+        data_file: String = "";
+        next_id: Int = 1;
+        table: TaskTable = TaskTable { };
+    }
+
+    birth() {
+        self.load();
+    }
+
+    fn load() {
+        if len(self.data_file) == 0 || !std::io::fs::file_exists(self.data_file) {
+            return;
+        }
+        let raw = std::io::fs::read_file(self.data_file) or "";
+        let snap = StoreSnapshot::from_json(raw) or StoreSnapshot { };
+        let mut max_id = 0;
+        for t in snap.tasks {
+            self.table.set(t);
+            if t.id > max_id {
+                max_id = t.id;
+            }
+        }
+        self.next_id = if snap.next_id > max_id { snap.next_id } else { max_id + 1 };
+    }
+
+    fn snapshot() -> StoreSnapshot {
+        let mut snap = StoreSnapshot { next_id: self.next_id };
+        for t in self.table.entries {
+            snap.tasks.push(t) or discard;
+        }
+        return snap;
+    }
+
+    fn save() fallible(ApiError) {
+        if len(self.data_file) == 0 {
+            return;
+        }
+        let (dir, _) = self.data_file.cut_last("/") or(".", self.data_file);
+        std::io::fs::mkdir(dir) or discard;
+        let tmp = self.data_file + ".tmp";
+        std::io::fs::write_file(tmp, StoreSnapshot::to_json(self.snapshot()))
+        or fail ApiError::Internal("write failed");
+        std::io::fs::rename(tmp, self.data_file)
+        or fail ApiError::Internal("rename failed");
+    }
+
+    fn create(req: CreateTask) -> Task fallible(ApiError) {
+        let title = req.title.trim();
+        if len(title) == 0 || title.cp_count() > 120 {
+            fail ApiError::Invalid("title must be 1..120 chars");
+        }
+        if self.table.len() >= 128 {
+            fail ApiError::Conflict("board is full");
+        }
+        let tags = clean_tags(req.tags) or raise;
+        let now = std::time::current();
+        let task = Task {
+            id: self.next_id,
+            title: title,
+            status: Status::Todo,
+            priority: req.priority,
+            tags: tags,
+            created_at: now,
+            updated_at: now,
+        };
+        self.table.set(task);
+        self.next_id = self.next_id + 1;
+        self.save() or raise;
+        return task;
+    }
+
+    fn get(id: Int) -> Task fallible(ApiError) {
+        return self.table.get(id) or fail ApiError::NotFound("task not found");
+    }
+
+    fn patch(id: Int, req: PatchTask) -> Task fallible(ApiError) {
+        let mut cur = self.table.get(id) or fail ApiError::NotFound("task not found");
+        if req.has_title {
+            let title = req.title.trim();
+            if len(title) == 0 || title.cp_count() > 120 {
+                fail ApiError::Invalid("title must be 1..120 chars");
+            }
+            cur.title = title;
+        }
+        if req.has_status {
+            cur.status = req.status;
+        }
+        if req.has_priority {
+            cur.priority = req.priority;
+        }
+        if req.has_tags {
+            cur.tags = clean_tags(req.tags) or raise;
+        }
+        cur.updated_at = std::time::current();
+        self.table.set(cur);
+        self.save() or raise;
+        return cur;
+    }
+
+    fn delete(id: Int) fallible(ApiError) {
+        self.table.remove(id) or fail ApiError::NotFound("task not found");
+        self.save() or raise;
+    }
+}
+
+fn error_response(e: ApiError) -> std::http::Response {
+    let (status, msg) = match e {
+        .NotFound(m) -> (404, m),
+        .Conflict(m) -> (409, m),
+        .Invalid(m) -> (400, m),
+        .Internal(m) -> (500, m),
+    };
+    return std::http::Response {
+        status: status,
+        content_type: "application/json",
+        body: f"{{\"error\":\"{std::json::escape_string(msg)}\"}}",
+    };
+}
+
+locus Api {
+    params {
+        store: TaskStore = TaskStore { };
+    }
+
+    fn handle(req: std::http::Request) -> std::http::Response {
+        let ctx = std::http::build_context(req);
+        if std::http::is_route(ctx, "GET", "/api/tasks") {
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: StoreSnapshot::to_json(self.store.snapshot()),
+            };
+        }
+        if std::http::is_route(ctx, "POST", "/api/tasks") {
+            let body = CreateTask::from_json(req.body) or {
+                return error_response(ApiError::Invalid(f"bad json: {err.field}"));
+            };
+            let task = self.store.create(body) or { return error_response(err); };
+            return std::http::Response {
+                status: 201,
+                content_type: "application/json",
+                body: Task::to_json(task),
+            };
+        }
+        if std::http::is_route(ctx, "PATCH", "/api/tasks/:id") {
+            let id = std::http::path_param(ctx.params, "id").parse_int() or - 1;
+            if !std::json::valid_object(req.body) {
+                return error_response(ApiError::Invalid("body must be a JSON object"));
+            }
+            let body = PatchTask::api_decode(req.body) or {
+                return error_response(ApiError::Invalid(f"bad json: {err.field}"));
+            };
+            let task = self.store.patch(id, body) or { return error_response(err); };
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: Task::to_json(task),
+            };
+        }
+        if std::http::is_route(ctx, "DELETE", "/api/tasks/:id") {
+            let id = std::http::path_param(ctx.params, "id").parse_int() or - 1;
+            self.store.delete(id) or { return error_response(err); };
+            return std::http::Response { status: 204, content_type: "application/json", body: "" };
+        }
+        return error_response(ApiError::NotFound("not found"));
+    }
+}
+
+fn main() {
+    let port = std::env::var("PORT").parse_int() or 8080;
+    let data = std::env::var("DATA_FILE");
+    std::http::Server { port: port, handler: Api { store: TaskStore { data_file: data } } };
+}

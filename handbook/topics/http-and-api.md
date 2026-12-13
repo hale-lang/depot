@@ -1,0 +1,84 @@
+# HTTP Servers & Declarative `api` Surfaces
+
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [loci-and-packages.md](loci-and-packages.md) · [recipes/crud/main.hl](../recipes/crud/main.hl) · [recipes/rest_api/main.hl](../recipes/rest_api/main.hl)
+
+Choose the right HTTP abstraction for your task:
+
+1. **`api` surface + `http::Rest`** — best when you want declarative routes (`at "PATCH /api/cards/{id}"`), automatic path + query + JSON body decoding, automatic `405` / `400` / `404` / `409` status mapping, OpenAPI/MCP export, and an optional `fallback:` handler for static assets on the same port.
+2. **`std::http::Server` + handler `locus`** — best for lightweight HTTP services where you want full control over exact error JSON bodies (`{"error":"..."}`), custom routes/aliases (e.g. `PUT` alias of `PATCH`), static asset serving, AND trivial direct in-process unit testing (`api.handle(std::http::Request { ... })`) without `main locus`.
+
+---
+
+## Option A: Declarative `api` Surface + `http::Rest`
+
+See the full compiler-checked example in [recipes/rest_api/main.hl](../recipes/rest_api/main.hl).
+
+```hale
+type NoteError = enum {
+    @not_found NotFound(String),    // -> HTTP 404
+    @conflict Conflict(String),     // -> HTTP 409
+    Invalid(String),                // -> HTTP 422
+};
+
+api NotesApi {
+    rpc Notes::list at "GET /api/notes";
+    rpc Notes::create at "POST /api/notes" status: 201;
+    rpc Notes::get at "GET /api/notes/{id}";
+    rpc Notes::patch at "PATCH /api/notes/{id}";
+    rpc Notes::remove at "DELETE /api/notes/{id}" status: 204;
+}
+```
+
+- **Zero-arg `GET` RPCs:** `GET` methods with no path/query params can take zero parameters directly (`fn list() -> NoteList`) — no dummy `Empty` request parameter needed!
+- **Request assembly:** `http::Rest` automatically fills request struct fields from `{path}` params, `?query` params, and JSON body fields (including `x?: T` optional PATCH fields!).
+- **Automatic HTTP behavior:** `405 Method Not Allowed` with `Allow` header on wrong method, `404` on unknown path, `415` on non-JSON write bodies, `204` omits body, `HEAD` runs `GET`.
+- **Static assets / SSE on the same port (`fallback:`):** pass a `std::http::Handler` param field (`fallback: self.front`) placed on the **same `async_io` pool** as `web`. Unmatched paths reach `fallback`; paths claimed by `api` rows never do.
+- **Unauthenticated access:** use `bearer: std::api::NoBearer = std::api::NoBearer { };` with `anonymous: "public"` on `http::Rest`.
+- **Important `http::Rest` caveat for exact specs:** `http::Rest` formats its own `HandlerError` / refusal JSON (`{"refusal": ...}`) and requires `Content-Type: application/json` on writes. If a frontend/spec requires exact custom error JSON like `{"error":"<msg>"}` and HTTP `400` on validation errors, use Option B (`std::http::Server`) with `Type::api_decode` / `Type::api_encode`!
+
+---
+
+## Option B: `std::http::Server` + Handler `locus` (With `Type::api_decode`)
+
+See the full tested example in [recipes/crud/main.hl](../recipes/crud/main.hl).
+
+```hale
+locus Api {
+    params { store: TaskStore = TaskStore { }; }
+
+    fn handle(req: std::http::Request) -> std::http::Response {
+        let ctx = std::http::build_context(req);
+        if std::http::is_route(ctx, "POST", "/api/tasks") {
+            let body = CreateTask::api_decode(req.body) or {
+                return error_response(400, f"invalid json: {err.field}");
+            };
+            let task = self.store.create(body) or { return error_response(err); };
+            return std::http::Response {
+                status: 201, content_type: "application/json", body: Task::api_encode(task),
+            };
+        }
+        if std::http::is_route(ctx, "PATCH", "/api/tasks/:id") {
+            // ALWAYS read path_param AFTER is_route returns true!
+            let id = std::http::path_param(ctx.params, "id").parse_int() or -1;
+            let patch = PatchTask::api_decode(req.body) or { ... };
+            ...
+        }
+        return error_response(404, "not found");
+    }
+}
+
+fn main() {
+    let port = std::env::var("PORT").parse_int() or 8080;
+    std::http::Server { port: port, handler: Api { } };
+}
+```
+
+- **Request fields:** `req.method`, `req.path`, `req.body`, `req.body_bytes` (NOT `ctx.method` or `ctx.path`!).
+- **Path & query params:** `std::http::path_param(ctx.params, "id")` (ONLY **after** `is_route` matches!), `std::http::query_param(ctx.params, "q")`. **Short-circuit gotcha:** a subsequent `is_route(ctx, ...)` call that misses clears `ctx.params` captures — always combine `PATCH` and `PUT` with short-circuit `||`: `if std::http::is_route(ctx, "PATCH", "/api/cards/:id") || std::http::is_route(ctx, "PUT", "/api/cards/:id") { ... }`.
+- **Response fields:** `std::http::Response { status: 200, content_type: "application/json", headers: "...", body: "..." }` (`content_type` defaults to `"text/plain"`).
+- **Direct in-process testing:** `let api = app::Api { ... }; let resp = api.handle(std::http::Request { method: "GET", path: "/api/tasks", body: "" });` — zero sockets, runs in milliseconds!
+
+## Outbound HTTP Client
+
+- Quick GET: `let resp = std::http::get(url) or ...;` (`std::str::from_bytes(resp.body)`).
+- Full request / streaming SSE: check exact signatures with `hale doc --stdlib` under `## std::http`.

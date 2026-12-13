@@ -1,0 +1,5 @@
+[project]
+name = "depot"
+
+[fleets]
+local = "fleet"
