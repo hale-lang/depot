@@ -1,3 +1,88 @@
-// Layer 2: main locus ReplicatorWorker.
+// Layer 2 — Binary #2: `main locus ReplicatorWorker` (the Depot replication worker).
+//
+// STRICTLY independent binary: imports ONLY the pure Layer-0 `proto/` seed — zero
+// direct dependency on `catalog/` or `backends/`! Subscribes laterally to
+// `proto::ObjectChanged` over the unix bus binding `/tmp/depot-events.sock`,
+// counts events into a bounded audit ring, and mirrors every "put" onto a
+// min-priority-first `@form(heap)` replication queue for the scrub/mirror loop.
+
+import "../proto" as proto;
+
+// ── Priority mirror queue: min priority (1 = urgent hot mirror) pops first ────
+
+@form(heap)
+locus ReplicationQueue {
+    capacity {
+        heap jobs of proto::ObjectEvent ordered_by min priority;
+    }
+}
+
+// ── Bounded audit trail: oldest events drop off when full (push returns Bool) ─
+
+@form(ring_buffer, cap = 64)
+locus AuditRing {
+    capacity {
+        pool events of proto::ObjectEvent;
+    }
+}
+
+// ── Domain locus: bus subscriber, event counters, ring + queue fan-in ─────────
+
+@sealed
+locus Replicator {
+    params {
+        total_events: Int = 0;
+        put_events: Int = 0;
+        delete_events: Int = 0;
+        queued_jobs: Int = 0;
+        queue: ReplicationQueue = ReplicationQueue { };
+        ring: AuditRing = AuditRing { };
+    }
+
+    bus {
+        subscribe proto::ObjectChanged as on_object;
+    }
+
+    // Bounded accumulation: every push lands in the capacity-bounded
+    // `ReplicationQueue` heap and `AuditRing`; nothing here grows unboundedly.
+    @bounded_by(queue)
+    fn on_object(ev: proto::ObjectEvent) {
+        self.total_events = self.total_events + 1;
+        // Bounded audit trail: full ring sheds the oldest slot (push -> Bool).
+        let _ = self.ring.push(ev);
+        if ev.kind == "put" {
+            self.put_events = self.put_events + 1;
+            self.queue.push(ev);
+            self.queued_jobs = self.queued_jobs + 1;
+        } else if ev.kind == "deleted" {
+            self.delete_events = self.delete_events + 1;
+        }
+    }
+}
+
+group rep_g = { Replicator };
+
+main locus ReplicatorWorker {
+    claims {
+        replicator_is_sealed: require sealed(all rep_g);
+        replicator_listens: require subscribes(some rep_g, topic proto::ObjectChanged);
+    }
+
+    params {
+        rep: Replicator = Replicator { };
+    }
+
+    bindings {
+        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+    }
+
+    run() {
+        while !self.draining {
+            std::time::sleep(100ms);
+        }
+    }
+}
+
 fn main() {
+    ReplicatorWorker { };
 }
