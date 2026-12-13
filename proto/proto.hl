@@ -1,1 +1,189 @@
-// Layer 0: pure Σ-proto (types, enums, topic ObjectChanged, constitution DepotLaw).
+// Layer 0 — PURE Σ-proto: types, distinct IDs, @wire_case enums, x?: T PATCH records,
+// topic ObjectChanged, constitution DepotLaw, and pure validation/SHA-256 helpers.
+// ZERO publishing loci — subscriber binaries (replicator/) import this seed without
+// pulling publisher declarations into their fleet topology!
+
+// ── Wire enums (auto parse/name/variants/index) ────────────────────────────────
+
+@wire_case(snake)
+type BackendKind = enum { LocalFs, Nas, S3 };
+
+@wire_case(snake)
+type StorageClass = enum { Hot, Warm, Cold };
+
+// ── Wire records ───────────────────────────────────────────────────────────────
+
+type Empty { }
+
+type BucketConfig {
+    name: String `json:"name"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
+    max_bytes: Int = 104857600 `json:"max_bytes"`;
+    used_bytes: Int = 0 `json:"used_bytes"`;
+    object_count: Int = 0 `json:"object_count"`;
+    created_at: Time `json:"created_at"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+type CreateBucket {
+    name: String `json:"name"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
+    max_bytes: Int = 104857600 `json:"max_bytes"`;
+}
+
+type PatchBucket {
+    name: String `json:"name"`;
+    storage_class?: StorageClass;
+    backend?: BackendKind;
+    max_bytes?: Int;
+}
+
+type BucketKey {
+    name: String `json:"name"`;
+}
+
+type ObjectMeta {
+    id: String `json:"id"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    size: Int `json:"size"`;
+    sha256: String `json:"sha256"`;
+    content_type: String `json:"content_type"`;
+    backend: BackendKind `json:"backend"`;
+    created_at: Time `json:"created_at"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+type PutObjectReq {
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    content_type: String = "application/octet-stream" `json:"content_type"`;
+    body: String `json:"body"`;
+    idempotency_key?: String;
+}
+
+type ObjectKeyReq {
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+}
+
+type ObjectResp {
+    meta: ObjectMeta `json:"meta"`;
+    body: String `json:"body"`;
+}
+
+type BucketList {
+    total: Int `json:"total"`;
+    buckets: bounded[BucketConfig; 64] `json:"buckets"`;
+}
+
+type ObjectList {
+    bucket: String `json:"bucket"`;
+    total: Int `json:"total"`;
+    objects: bounded[ObjectMeta; 256] `json:"objects"`;
+}
+
+type DepotStats {
+    buckets: Int `json:"buckets"`;
+    objects: Int `json:"objects"`;
+    total_bytes: Int `json:"total_bytes"`;
+    local_ok: Bool `json:"local_ok"`;
+    nas_ok: Bool `json:"nas_ok"`;
+    s3_configured: Bool `json:"s3_configured"`;
+}
+
+// ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
+
+type DepotError = enum {
+    @not_found NotFound(String),
+    @conflict Conflict(String),
+    Invalid(String),
+    QuotaExceeded(String),
+    BackendDown(String),
+    Internal(String),
+};
+
+// ── Bus event (lateral pub/sub; publisher lives in router/, NOT here!) ─────────
+
+type ObjectEvent {
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    kind: String `json:"kind"`;
+    backend: BackendKind `json:"backend"`;
+    size: Int `json:"size"`;
+    sha256: String `json:"sha256"`;
+    priority: Int = 5 `json:"priority"`;
+}
+
+topic ObjectChanged {
+    payload: ObjectEvent;
+    subject: "depot.object.changed";
+}
+
+// ── Shared constitution (adopted BARE by gateway + fleet; groups declared locally) ──
+
+constitution DepotLaw {
+    catalog_is_sealed: require sealed(all catalog_g);
+    backends_are_sealed: require sealed(all backends_g);
+    router_is_sealed: require sealed(all router_g);
+}
+
+// ── Pure validation & hashing helpers (no state, no lifecycle) ─────────────────
+
+/// Lowercase ASCII `[a-z0-9-]`, 2..48 chars.
+fn validate_bucket_name(s: String) -> Bool {
+    let n = s.cp_count();
+    if n < 2 || n > 48 {
+        return false;
+    }
+    for i in 0..n {
+        let c = s.cp_at(i);
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// 1..256 codepoints; rejects leading `/`, any `..` segment and backslash
+/// (blocks path traversal like `../etc/passwd`, `/abs`, `a/../b`, `a\..\b`).
+/// NUL needs no runtime check: Hale `String` is NUL-terminated text, so a NUL
+/// byte cannot be spelled inside a String at all.
+fn validate_object_key(k: String) -> Bool {
+    let n = k.cp_count();
+    if n < 1 || n > 256 {
+        return false;
+    }
+    if k.starts_with("/") {
+        return false;
+    }
+    for part in k.split("/") {
+        if len(part) == 0 || part == ".." {
+            return false;
+        }
+    }
+    let bv = std::str::bytes_view(k);
+    for i in 0..bv.n {
+        let c = bv.byte_at(i);
+        if c == 0 || c == 92 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Canonical object id: `"<bucket>/<key>"` — the ObjectTable key and MetaCache key.
+fn object_id(bucket: String, key: String) -> String {
+    let mut out: String = bucket;
+    out += "/";
+    out += key;
+    return out;
+}
+
+/// Lowercase hex SHA-256 of the UTF-8 bytes of `data`.
+fn sha256_hex(data: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(data)));
+}
