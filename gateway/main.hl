@@ -1,3 +1,122 @@
-// Layer 2: main locus DepotGateway.
+// Layer 2 — Binary #1: `main locus DepotGateway`.
+//
+// Closes the app graph: adopts the shared `DepotLaw`, proves all six compiler
+// claims (sealing, edge-never-bypasses-router for both catalog and backends,
+// catalog-never-dials-http, edge-never-touches-secrets, single publisher), serves
+// `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with the static fallback
+// on the same port, and binds `proto::ObjectChanged` to the unix bus socket the
+// replicator subscribes to.
+//
+// Placement law: `router` touches blocking std::io::fs, so it rides the plain
+// `cooperative(pool = work)` pool (NO `where async_io`); `web` and `front` are
+// network loci and ride `cooperative(pool = edge) where async_io`.
+
+import "../proto" as proto;
+import "../catalog" as catalog;
+import "../backends" as backends;
+import "../router" as router;
+
+// ── Static front: health + status/index page, 404 otherwise ───────────────────
+// Never touches catalog or backends directly — proven by `claims`!
+
+locus DepotFallback {
+    params { }
+
+    @unbounded
+    fn handle(req: std::http::Request) -> std::http::Response {
+        if req.method == "GET" && req.path == "/healthz" {
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: r#"{"ok":true,"service":"depot"}"#,
+            };
+        }
+        if req.method == "GET" && req.path == "/" {
+            let mut body: String = "<!doctype html><html><head><meta charset=\"utf-8\">";
+            body += "<title>Depot</title></head><body>";
+            body += "<h1>Depot — unified object storage gateway</h1>";
+            body += "<p>LocalFs + NAS + S3 behind one policy router.</p>";
+            body += "<h2>API index</h2><ul>";
+            body += "<li><code>GET /api/stats</code> — catalog &amp; backend health</li>";
+            body += "<li><code>GET /api/buckets</code> — list buckets</li>";
+            body += "<li><code>POST /api/buckets</code> — create a bucket</li>";
+            body += "<li><code>GET /api/buckets/{name}</code> — read a bucket</li>";
+            body += "<li><code>PATCH /api/buckets/{name}</code> — patch a bucket</li>";
+            body += "<li><code>DELETE /api/buckets/{name}</code> — delete an empty bucket</li>";
+            body += "<li><code>GET /api/buckets/{name}/objects</code> — list objects</li>";
+            body += "<li><code>POST /api/objects</code> — put an object</li>";
+            body += "<li><code>GET /api/objects/{bucket}/{key}</code> — read an object</li>";
+            body += "<li><code>DELETE /api/objects/{bucket}/{key}</code> — delete an object</li>";
+            body += "</ul></body></html>";
+            return std::http::Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: body,
+            };
+        }
+        return std::http::Response { status: 404, content_type: "text/plain", body: "not found" };
+    }
+}
+
+// ── Groups referenced by DepotLaw + the six claims (declared HERE, locally) ───
+
+group catalog_g = { catalog::BucketCatalog };
+group backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend };
+group router_g = { router::StorageRouter };
+group edge_g = { DepotFallback };
+group net_g = { std::http::* };
+
+main locus DepotGateway {
+    claims {
+        // 1. Shared constitution (imported user constitutions are named BARE).
+        adopt DepotLaw;
+        // 2. The static edge may never reach a backend except through the router.
+        edge_never_bypasses_router_to_backends: forbid reaches(
+            edge_g,
+            backends_g
+        ) avoiding router_g;
+        // 3. ...nor reach the catalog except through the router.
+        edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;
+        // 4. The metadata catalog never dials HTTP outbound.
+        catalog_never_dials_http: forbid reaches(catalog_g, net_g);
+        // 5. The static edge never touches a secret.
+        edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
+        // 6. Exactly one publisher of ObjectChanged (the router).
+        one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;
+    }
+
+    params {
+        router: router::StorageRouter = router::StorageRouter { };
+        front: DepotFallback = DepotFallback { };
+        bearer: std::api::NoBearer = std::api::NoBearer { };
+        web: api::Exposure = api::serve(
+            router::DepotApi,
+            http::Rest {
+                bind: "127.0.0.1:8095",
+                codec: json,
+                principals: self.bearer,
+                anonymous: "public",
+                fallback: self.front,
+            },
+            as: "web",
+            receivers: { StorageRouter: self.router },
+            bound: 64,
+            on_full: refuse,
+        );
+    }
+
+    bindings {
+        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+    }
+
+    placement {
+        // Blocking std::io::fs lives here — plain pool, NO `where async_io`.
+        router: cooperative(pool = work);
+        web: cooperative(pool = edge) where async_io;
+        front: cooperative(pool = edge) where async_io;
+    }
+}
+
 fn main() {
+    DepotGateway { };
 }

@@ -1,1 +1,29 @@
-// Layer 3: fleet locus DepotFleet.
+// Layer 3 — `fleet locus DepotFleet`: composes the gateway binary (1 replica) with
+// the replicator binary (2 replicas) over the unix bus route, and proves the
+// cross-binary laws: exactly one ObjectChanged publisher fleet-wide, and every
+// replicator consumes it.
+
+import "../gateway" as gateway;
+import "../replicator" as replicator;
+import "../proto" as proto;
+
+fleet locus DepotFleet {
+    params {
+        gw: gateway::DepotGateway;
+        rep: replicator::ReplicatorWorker;
+    }
+
+    placement {
+        gw: replicas(1);
+        rep: replicas(2);
+    }
+
+    bindings {
+        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+    }
+
+    claims {
+        single_object_writer_across_fleet: count publishers(topic proto::ObjectChanged) == 1;
+        replicators_consume_events: require subscribes(some rep, topic proto::ObjectChanged);
+    }
+}

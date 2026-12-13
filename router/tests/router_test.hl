@@ -1,0 +1,308 @@
+// router/tests/router_test.hl — end-to-end policy-router tests (no ports, no sockets):
+// LocalFs + Nas routing, quota enforcement + overwrite delta math, idempotency
+// Conflict, MetaCache hit/invalidation, delete + 404, backend-down laws.
+
+import "../../router" as router;
+import "../../proto" as proto;
+import "../../catalog" as catalog;
+import "../../backends" as backends;
+
+/// Error tag of a DepotError variant (fallible assertions capture with `or { }`).
+fn tag_of(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(_) -> "not_found",
+        .Conflict(_) -> "conflict",
+        .Invalid(_) -> "invalid",
+        .QuotaExceeded(_) -> "quota_exceeded",
+        .BackendDown(_) -> "backend_down",
+        .Internal(_) -> "internal",
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible ObjectMeta call.
+fn dummy_meta() -> proto::ObjectMeta {
+    let now = std::time::current();
+    return proto::ObjectMeta {
+        id: "",
+        bucket: "",
+        key: "",
+        size: 0,
+        sha256: "",
+        content_type: "",
+        backend: proto::BackendKind::LocalFs,
+        created_at: now,
+        updated_at: now,
+    };
+}
+
+fn main() {
+    let pid = std::process::pid();
+    let root = f"/tmp/depot-router-test-{pid}";
+    let nas_mount = f"/tmp/depot-router-nas-{pid}";
+    let nas_dead = f"/tmp/depot-router-nas-dead-{pid}";
+    let sentinel = nas_mount + "/.depot-mounted";
+    let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
+
+    // "Mount" the NAS share: directory + liveness sentinel.
+    std::io::fs::mkdir(nas_mount) or discard;
+    std::io::fs::write_file(sentinel, "mounted") or raise;
+    // A share that is NOT mounted (directory exists, sentinel missing).
+    std::io::fs::mkdir(nas_dead) or discard;
+
+    let r = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        local: backends::LocalFsBackend { root_dir: root },
+        nas: backends::NasBackend { mount_dir: nas_mount },
+        s3: backends::S3Backend { },
+    };
+
+    // ── Bucket control plane ──────────────────────────────────────────────────
+    let media = r.create_bucket(proto::CreateBucket {
+        name: "media",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::LocalFs,
+        max_bytes: 1000,
+    }) or raise;
+    std::test::assert_eq_str(media.name, "media", "created bucket name");
+    std::test::assert_eq_int(media.used_bytes, 0, "fresh bucket used_bytes");
+
+    // ── LocalFs put/get round-trip + SHA-256 ──────────────────────────────────
+    let m1 = r.put_object(proto::PutObjectReq {
+        bucket: "media",
+        key: "a.txt",
+        content_type: "text/plain",
+        body: "hello",
+    }) or raise;
+    std::test::assert_eq_int(m1.size, 5, "put size");
+    std::test::assert_eq_str(m1.sha256, proto::sha256_hex("hello"), "put sha256");
+    std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
+    std::test::assert(proto::BackendKind::name(m1.backend) == "local_fs", "routed to local_fs");
+
+    // MetaCache: a fresh router (cold cache) reads through to the catalog first
+    // (miss) and hits the cache on the second read.
+    std::test::assert_eq_int(r.cache_miss_count(), 0, "no misses before cold read");
+    let cold = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        local: backends::LocalFsBackend { root_dir: root },
+        nas: backends::NasBackend { mount_dir: nas_mount },
+        s3: backends::S3Backend { },
+    };
+    let got0 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(got0.body, "hello", "cold read body");
+    std::test::assert_eq_int(cold.cache_miss_count(), 1, "first read misses MetaCache");
+    std::test::assert_eq_int(cold.cache_hit_count(), 0, "first read not a hit");
+    let got2 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(got2.body, "hello", "second read body");
+    std::test::assert_eq_int(cold.cache_hit_count(), 1, "second read hits MetaCache");
+    std::test::assert_eq_int(cold.cache_miss_count(), 1, "second read adds no miss");
+
+    // ── Idempotency key: duplicate → Conflict ─────────────────────────────────
+    let idem = r.put_object(proto::PutObjectReq {
+        bucket: "media",
+        key: "b.txt",
+        content_type: "text/plain",
+        body: "world",
+        idempotency_key: "idem-1",
+    }) or raise;
+    std::test::assert_eq_int(idem.size, 5, "idempotent put size");
+    std::test::assert_eq_int(r.idem_len(), 1, "one idempotency entry");
+    let mut dup_kind = "ok";
+    let _dup = r.put_object(proto::PutObjectReq {
+        bucket: "media",
+        key: "c.txt",
+        content_type: "text/plain",
+        body: "again",
+        idempotency_key: "idem-1",
+    }) or {
+        dup_kind = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(dup_kind, "conflict", "duplicate idempotency key is a Conflict");
+    std::test::assert_eq_int(r.idem_len(), 1, "rejected duplicate does not grow the cache");
+
+    // ── Quota gate + overwrite delta math ─────────────────────────────────────
+    r.create_bucket(proto::CreateBucket {
+        name: "tiny",
+        storage_class: proto::StorageClass::Warm,
+        backend: proto::BackendKind::LocalFs,
+        max_bytes: 10,
+    }) or raise;
+    let tx = r.put_object(proto::PutObjectReq {
+        bucket: "tiny", key: "x", content_type: "text/plain", body: "123456",
+    }) or raise;
+    std::test::assert_eq_int(tx.size, 6, "tiny first put size");
+    let mut over_kind = "ok";
+    let _over = r.put_object(proto::PutObjectReq {
+        bucket: "tiny", key: "y", content_type: "text/plain", body: "abcdef",
+    }) or {
+        over_kind = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(over_kind, "quota_exceeded", "bucket quota enforced before write");
+    // Overwrite with a SMALLER body nets a negative delta and is allowed.
+    let shrink = r.put_object(proto::PutObjectReq {
+        bucket: "tiny", key: "x", content_type: "text/plain", body: "1234",
+    }) or raise;
+    std::test::assert_eq_int(shrink.size, 4, "overwrite size");
+    let tiny = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    std::test::assert_eq_int(tiny.used_bytes, 4, "overwrite nets delta (-2)");
+    std::test::assert_eq_int(tiny.object_count, 1, "overwrite does not add an object");
+    // Overwrite at a larger size stays within the cap (4 -> 9).
+    let grow = r.put_object(proto::PutObjectReq {
+        bucket: "tiny", key: "x", content_type: "text/plain", body: "123456789",
+    }) or raise;
+    std::test::assert_eq_int(grow.size, 9, "grown overwrite size");
+    let tiny2 = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    std::test::assert_eq_int(tiny2.used_bytes, 9, "grow nets delta (+5)");
+
+    // ── Nas routing: mounted share ────────────────────────────────────────────
+    r.create_bucket(proto::CreateBucket {
+        name: "share",
+        storage_class: proto::StorageClass::Cold,
+        backend: proto::BackendKind::Nas,
+        max_bytes: 4096,
+    }) or raise;
+    let nm = r.put_object(proto::PutObjectReq {
+        bucket: "share", key: "docs/report.txt", content_type: "text/plain", body: "nas payload",
+    }) or raise;
+    std::test::assert_eq_str(nm.sha256, proto::sha256_hex("nas payload"), "nas sha256");
+    std::test::assert(proto::BackendKind::name(nm.backend) == "nas", "routed to nas");
+    let ng = r.get_object(proto::ObjectKeyReq { bucket: "share", key: "docs/report.txt" }) or raise;
+    std::test::assert_eq_str(ng.body, "nas payload", "nas read body");
+    std::test::assert(
+        std::io::fs::file_exists(nas_mount + "/share/docs/report.txt"),
+        "nas file on mount",
+    );
+
+    // ── Nas routing: UNMOUNTED share → BackendDown (never a local write) ──────
+    let rd = router::StorageRouter {
+        catalog: catalog::BucketCatalog { },
+        local: backends::LocalFsBackend { root_dir: root + "-dead" },
+        nas: backends::NasBackend { mount_dir: nas_dead },
+        s3: backends::S3Backend { },
+    };
+    rd.create_bucket(proto::CreateBucket {
+        name: "deadshare",
+        storage_class: proto::StorageClass::Cold,
+        backend: proto::BackendKind::Nas,
+        max_bytes: 4096,
+    }) or raise;
+    let mut down_kind = "ok";
+    let _down = rd.put_object(proto::PutObjectReq {
+        bucket: "deadshare", key: "k.txt", content_type: "text/plain", body: "x",
+    }) or {
+        down_kind = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(down_kind, "backend_down", "unmounted nas put → BackendDown");
+    std::test::assert(
+        !std::io::fs::file_exists(nas_dead + "/deadshare/k.txt"),
+        "unmounted nas wrote nothing",
+    );
+    std::test::assert(
+        !std::io::fs::file_exists(root + "-dead/deadshare/k.txt"),
+        "unmounted nas did not fall back to local disk",
+    );
+
+    // ── S3 routing: unconfigured → BackendDown ────────────────────────────────
+    rd.create_bucket(proto::CreateBucket {
+        name: "cloud",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::S3,
+        max_bytes: 4096,
+    }) or raise;
+    let mut s3_kind = "ok";
+    let _s3 = rd.put_object(proto::PutObjectReq {
+        bucket: "cloud", key: "k.txt", content_type: "text/plain", body: "x",
+    }) or {
+        s3_kind = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(s3_kind, "backend_down", "unconfigured s3 put → BackendDown");
+
+    // ── Stats compose real backend liveness ───────────────────────────────────
+    let st = r.stats(proto::Empty { });
+    std::test::assert_eq_int(st.buckets, 3, "stats bucket count");
+    std::test::assert(st.local_ok, "local backend healthy");
+    std::test::assert(st.nas_ok, "mounted nas healthy");
+    std::test::assert(!st.s3_configured, "s3 not configured");
+    let std_dead = rd.stats(proto::Empty { });
+    std::test::assert(!std_dead.nas_ok, "unmounted nas reported down");
+
+    // ── list_objects (BucketKey adapter) + list_buckets ───────────────────────
+    let objs = r.list_objects(proto::BucketKey { name: "tiny" });
+    std::test::assert_eq_int(objs.total, 1, "tiny has one object");
+    let all = r.list_buckets(proto::Empty { });
+    std::test::assert_eq_int(all.total, 3, "list_buckets total");
+
+    // ── patch_bucket: cannot shrink below used_bytes ──────────────────────────
+    let mut patch_kind = "ok";
+    let _patched = r.patch_bucket(proto::PatchBucket {
+        name: "tiny",
+        max_bytes: 5,
+    }) or {
+        patch_kind = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(patch_kind, "conflict", "shrink below used_bytes → Conflict");
+    let grown = r.patch_bucket(proto::PatchBucket {
+        name: "tiny",
+        max_bytes: 50,
+    }) or raise;
+    std::test::assert_eq_int(grown.max_bytes, 50, "patch grew max_bytes");
+
+    // ── delete_bucket: non-empty → Conflict ───────────────────────────────────
+    let mut del_kind = "ok";
+    let _del = r.delete_bucket(proto::BucketKey { name: "tiny" }) or {
+        del_kind = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del_kind, "conflict", "non-empty bucket delete → Conflict");
+
+    // ── Delete + 404 + cache invalidation ─────────────────────────────────────
+    let misses_before = r.cache_miss_count();
+    r.delete_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    let mut gone_kind = "ok";
+    let _gone = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
+        gone_kind = tag_of(err);
+        proto::ObjectResp { meta: dummy_meta(), body: "" }
+    };
+    std::test::assert_eq_str(gone_kind, "not_found", "deleted object → 404");
+    std::test::assert_eq_int(
+        r.cache_miss_count(),
+        misses_before + 1,
+        "delete invalidated the MetaCache entry",
+    );
+    let mut del2_kind = "ok";
+    let _del2 = r.delete_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
+        del2_kind = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del2_kind, "not_found", "second delete → 404");
+
+    // ── Emptied bucket can be deleted ─────────────────────────────────────────
+    r.delete_object(proto::ObjectKeyReq { bucket: "tiny", key: "x" }) or raise;
+    r.delete_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    let mut missing_kind = "ok";
+    let _missing = r.get_bucket(proto::BucketKey { name: "tiny" }) or {
+        missing_kind = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(missing_kind, "not_found", "deleted bucket → 404");
+
+    // ── Cleanup (payload files; empty dirs are swept by QA, see SEAMS §7.18) ──
+    std::io::fs::unlink(sentinel) or discard;
+    std::io::fs::unlink(root + "/media/a.txt") or discard;
+    std::io::fs::unlink(root + "/media/b.txt") or discard;
+    std::io::fs::unlink(nas_mount + "/share/docs/report.txt") or discard;
+    std::io::fs::unlink(cat_file) or discard;
+    std::io::fs::unlink(cat_file + ".tmp") or discard;
+}

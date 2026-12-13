@@ -1,1 +1,321 @@
-// Layer 1: @sealed StorageRouter + api DepotApi.
+// Layer 1 — @sealed StorageRouter: the ONE policy router & object-event publisher.
+//
+// Unifies LocalFs / Nas / S3 behind one canonical systems API:
+//   • routes every object op by the bucket's `backend` (storage_class sets the
+//     mirror priority: Hot = 1 urgent, Warm = 3, Cold = 5 scrub),
+//   • gates quota through catalog::BucketCatalog BEFORE touching any backend,
+//   • verifies SHA-256 on every read,
+//   • keeps a @form(lru_cache) MetaCache (hit/miss counters) + IdemCache,
+//   • supervises the catalog's `closure quota_conserved` via on_failure,
+//   • publishes proto::ObjectChanged laterally on every put/delete.
+//
+// Imports Layer 0 (proto) + Layer 1 (catalog, backends) only.
+
+import "../proto" as proto;
+import "../catalog" as catalog;
+import "../backends" as backends;
+
+// ── Idempotency record: an LRU entry must be indexed by a String field ────────
+
+type SeenPut {
+    idempotency_key: String `json:"idempotency_key"`;
+    object_id: String `json:"object_id"`;
+}
+
+// ── Bounded caches (LRU, 256 entries each) ────────────────────────────────────
+
+@form(lru_cache, cap = 256)
+locus MetaCache {
+    capacity {
+        pool entries of proto::ObjectMeta indexed_by id;
+    }
+}
+
+@form(lru_cache, cap = 256)
+locus IdemCache {
+    capacity {
+        pool entries of SeenPut indexed_by idempotency_key;
+    }
+}
+
+// ── The router ────────────────────────────────────────────────────────────────
+
+@sealed
+locus StorageRouter {
+    params {
+        catalog: catalog::BucketCatalog = catalog::BucketCatalog { };
+        local: backends::LocalFsBackend = backends::LocalFsBackend { };
+        nas: backends::NasBackend = backends::NasBackend { };
+        s3: backends::S3Backend = backends::S3Backend { };
+        meta_cache: MetaCache = MetaCache { };
+        idem: IdemCache = IdemCache { };
+        // Observability for the cache-law tests (hit/invalidation behaviour).
+        cache_hits: Int = 0;
+        cache_misses: Int = 0;
+    }
+
+    bus {
+        publish proto::ObjectChanged;
+    }
+
+    // Supervised catalog: a broken `quota_conserved` closure bubbles up here and
+    // restarts the catalog instead of silently drifting quotas.
+    on_failure(c: catalog::BucketCatalog, err: ClosureViolation) {
+        restart(c) for 3;
+    }
+
+    // ── Policy: storage class -> mirror priority ──────────────────────────────
+
+    fn event_priority(sc: proto::StorageClass) -> Int {
+        if sc == proto::StorageClass::Hot {
+            return 1;
+        }
+        if sc == proto::StorageClass::Warm {
+            return 3;
+        }
+        return 5;
+    }
+
+    // ── Backend dispatch (policy routing by bucket `backend`) ─────────────────
+
+    fn backend_put(
+        kind: proto::BackendKind,
+        bucket: String,
+        key: String,
+        data: String,
+        content_type: String
+    ) -> String fallible(proto::DepotError) {
+        if kind == proto::BackendKind::LocalFs {
+            return self.local.put(bucket, key, data) or raise;
+        }
+        if kind == proto::BackendKind::Nas {
+            return self.nas.put(bucket, key, data) or raise;
+        }
+        return self.s3.put(bucket, key, data, content_type) or raise;
+    }
+
+    fn backend_get(
+        kind: proto::BackendKind,
+        bucket: String,
+        key: String
+    ) -> String fallible(proto::DepotError) {
+        if kind == proto::BackendKind::LocalFs {
+            return self.local.get(bucket, key) or raise;
+        }
+        if kind == proto::BackendKind::Nas {
+            return self.nas.get(bucket, key) or raise;
+        }
+        return self.s3.get(bucket, key) or raise;
+    }
+
+    fn backend_remove(
+        kind: proto::BackendKind,
+        bucket: String,
+        key: String
+    ) -> () fallible(proto::DepotError) {
+        if kind == proto::BackendKind::LocalFs {
+            self.local.remove(bucket, key) or raise;
+            return;
+        }
+        if kind == proto::BackendKind::Nas {
+            self.nas.remove(bucket, key) or raise;
+            return;
+        }
+        self.s3.remove(bucket, key) or raise;
+    }
+
+    // ── MetaCache: read-through with hit/miss accounting ──────────────────────
+
+    fn load_meta(req: proto::ObjectKeyReq) -> proto::ObjectMeta fallible(proto::DepotError) {
+        let id = proto::object_id(req.bucket, req.key);
+        if self.meta_cache.contains(id) {
+            self.cache_hits = self.cache_hits + 1;
+            return self.meta_cache.get(id) or fail proto::DepotError::Internal(
+                "meta cache read failed",
+            );
+        }
+        self.cache_misses = self.cache_misses + 1;
+        let meta = self.catalog.get_object(req) or raise;
+        self.meta_cache.put(meta);
+        return meta;
+    }
+
+    /// Previous `created_at` for an overwrite (keeps creation time stable).
+    fn prior_created_at(req: proto::ObjectKeyReq) -> Time {
+        let mut t = std::time::current();
+        if self.catalog.object_count() > 0 {
+            let prev = self.catalog.get_object(req) or {
+                return t;
+            };
+            t = prev.created_at;
+        }
+        return t;
+    }
+
+    // ── Cache invalidation ────────────────────────────────────────────────────
+    //
+    // `@form(lru_cache)` exposes only put/get/contains/remove/len — no `.entries`
+    // iteration — so there is no bucket-wide sweep. Invalidation is per-object:
+    // every delete goes through `delete_object`, which removes the exact id, and
+    // `delete_bucket` can only succeed on an EMPTY bucket, so no stale entry can
+    // survive a bucket deletion.
+
+    // ── Control plane ─────────────────────────────────────────────────────────
+
+    fn stats(req: proto::Empty) -> proto::DepotStats {
+        let base = self.catalog.stats(req);
+        // Compose the real backend liveness flags (the catalog owns no backend).
+        return proto::DepotStats {
+            buckets: base.buckets,
+            objects: base.objects,
+            total_bytes: base.total_bytes,
+            local_ok: self.local.healthy(),
+            nas_ok: self.nas.healthy(),
+            s3_configured: self.s3.configured(),
+        };
+    }
+
+    fn list_buckets(req: proto::Empty) -> proto::BucketList {
+        return self.catalog.list_buckets(req);
+    }
+
+    fn create_bucket(req: proto::CreateBucket) -> proto::BucketConfig fallible(proto::DepotError) {
+        return self.catalog.create_bucket(req) or raise;
+    }
+
+    fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError) {
+        return self.catalog.get_bucket(req) or raise;
+    }
+
+    fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError) {
+        return self.catalog.patch_bucket(req) or raise;
+    }
+
+    fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError) {
+        return self.catalog.delete_bucket(req) or raise;
+    }
+
+    /// Route keeps `{name}` (locked); the request record must therefore carry a
+    /// `name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key
+    /// ignored by the list). SEAMS §3 allows this minimal adaptation.
+    fn list_objects(req: proto::BucketKey) -> proto::ObjectList {
+        return self.catalog.list_objects(proto::ObjectKeyReq { bucket: req.name, key: "" });
+    }
+
+    // ── Object plane: PUT ─────────────────────────────────────────────────────
+
+    @bounded_by(meta_cache)
+    fn put_object(req: proto::PutObjectReq) -> proto::ObjectMeta fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(req.bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(req.key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        let id = proto::object_id(req.bucket, req.key);
+        // Idempotency law: a repeated key is a Conflict, never a silent rewrite.
+        if req.has_idempotency_key {
+            if len(req.idempotency_key) == 0 {
+                fail proto::DepotError::Invalid("idempotency key must not be empty");
+            }
+            if self.idem.contains(req.idempotency_key) {
+                fail proto::DepotError::Conflict("duplicate idempotency key");
+            }
+        }
+        let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
+        let size = len(req.body);
+        let keyreq = proto::ObjectKeyReq { bucket: req.bucket, key: req.key };
+        // Quota gate BEFORE any backend write (net delta accounts for overwrites).
+        self.catalog.check_quota(req.bucket, req.key, size) or raise;
+        let created = self.prior_created_at(keyreq);
+        let sha = self.backend_put(cfg.backend, req.bucket, req.key, req.body, req.content_type)
+        or raise;
+        let now = std::time::current();
+        let meta = proto::ObjectMeta {
+            id: id,
+            bucket: req.bucket,
+            key: req.key,
+            size: size,
+            sha256: sha,
+            content_type: req.content_type,
+            backend: cfg.backend,
+            created_at: created,
+            updated_at: now,
+        };
+        self.catalog.record_put(meta) or raise;
+        self.meta_cache.put(meta);
+        if req.has_idempotency_key {
+            self.idem.put(SeenPut { idempotency_key: req.idempotency_key, object_id: id });
+        }
+        // Lateral publication: the router is the ONE publisher of ObjectChanged.
+        proto::ObjectChanged <- proto::ObjectEvent {
+            bucket: req.bucket,
+            key: req.key,
+            kind: "put",
+            backend: cfg.backend,
+            size: size,
+            sha256: sha,
+            priority: self.event_priority(cfg.storage_class),
+        };
+        return meta;
+    }
+
+    // ── Object plane: GET (SHA-256 verified on read) ──────────────────────────
+
+    fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectResp fallible(proto::DepotError) {
+        let meta = self.load_meta(req) or raise;
+        let body = self.backend_get(meta.backend, req.bucket, req.key) or raise;
+        if proto::sha256_hex(body) != meta.sha256 {
+            fail proto::DepotError::Internal("sha256 mismatch on read");
+        }
+        return proto::ObjectResp { meta: meta, body: body };
+    }
+
+    // ── Object plane: DELETE ──────────────────────────────────────────────────
+
+    fn delete_object(req: proto::ObjectKeyReq) -> proto::Empty fallible(proto::DepotError) {
+        let meta = self.catalog.get_object(req) or raise;
+        self.backend_remove(meta.backend, req.bucket, req.key) or raise;
+        self.catalog.record_delete(req.bucket, req.key) or raise;
+        self.meta_cache.remove(meta.id) or discard;
+        proto::ObjectChanged <- proto::ObjectEvent {
+            bucket: req.bucket,
+            key: req.key,
+            kind: "deleted",
+            backend: meta.backend,
+            size: meta.size,
+            sha256: meta.sha256,
+            priority: 5,
+        };
+        return proto::Empty { };
+    }
+
+    // ── Cache observability (test seam) ───────────────────────────────────────
+
+    fn cache_hit_count() -> Int {
+        return self.cache_hits;
+    }
+
+    fn cache_miss_count() -> Int {
+        return self.cache_misses;
+    }
+
+    fn idem_len() -> Int {
+        return self.idem.len();
+    }
+}
+
+// ── Declarative external surface (served by the gateway over http::Rest) ──────
+
+api DepotApi {
+    rpc StorageRouter::stats at "GET /api/stats";
+    rpc StorageRouter::list_buckets at "GET /api/buckets";
+    rpc StorageRouter::create_bucket at "POST /api/buckets" status: 201;
+    rpc StorageRouter::get_bucket at "GET /api/buckets/{name}";
+    rpc StorageRouter::patch_bucket at "PATCH /api/buckets/{name}";
+    rpc StorageRouter::delete_bucket at "DELETE /api/buckets/{name}" status: 204;
+    rpc StorageRouter::list_objects at "GET /api/buckets/{name}/objects";
+    rpc StorageRouter::put_object at "POST /api/objects" status: 201;
+    rpc StorageRouter::get_object at "GET /api/objects/{bucket}/{key}";
+    rpc StorageRouter::delete_object at "DELETE /api/objects/{bucket}/{key}" status: 204;
+}
