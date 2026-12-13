@@ -1,1 +1,608 @@
-// Layer 1: @sealed LocalFsBackend, NasBackend, S3Backend.
+// Layer 1 — @sealed storage drivers: LocalFsBackend, NasBackend, S3Backend.
+// Imports ONLY `../proto` (pure Σ-proto). All data-plane methods are
+// `fallible(proto::DepotError)`; every driver validates bucket/key FIRST.
+//
+// NasBackend carries the mount-liveness law: an unmounted share NEVER receives a
+// silent write onto the local root disk — every op fails `BackendDown` when the
+// sentinel `.depot-mounted` is missing. Its staging file lives INSIDE the mount
+// (`<mount>/.staging/...`) so the final `rename` never crosses a filesystem (EXDEV).
+//
+// S3Backend implements real AWS Signature Version 4 with
+// std::crypto::hmac_sha256 / std::crypto::sha256 / std::hex::encode. Hale's
+// secret-taint checker admits a revealed `Credential.reveal_text()` only in the
+// statement that sends it AND only through primitives that "compute their result
+// from their arguments alone" — `std::hex::encode` is classified as a retaining
+// text sink, so the production path renders the signature with the pure
+// `hex_lower` helper (arithmetic + builtin slicing) inside that one wire
+// statement. The pure seam `sigv4_auth_header` keeps `std::hex::encode` for the
+// test vectors, where the secret is a plain argument and no reveal happens.
+
+import "../proto" as proto;
+
+// ── Pure path helpers (no state) ──────────────────────────────────────────────
+
+/// Handbook `mkdir_all` pattern: `std::io::fs::mkdir` is single-level POSIX mkdir.
+fn mkdir_all(dir: String) {
+    let mut cur = "";
+    let mut first = true;
+    for seg in dir.split("/") {
+        if first && len(seg) == 0 {
+            cur = "/";
+            first = false;
+            continue;
+        }
+        first = false;
+        if len(seg) == 0 {
+            continue;
+        }
+        cur = if len(cur) == 0 || cur == "/" { cur + seg } else { cur + "/" + seg };
+        std::io::fs::mkdir(cur) or discard;
+    }
+}
+
+/// Directory part of a validated object key (`""` when the key is flat).
+fn key_dir(key: String) -> String {
+    let (d, _) = key.cut_last("/") or("", key);
+    return d;
+}
+
+/// Final path segment of a validated object key.
+fn key_name(key: String) -> String {
+    let (_, n) = key.cut_last("/") or("", key);
+    return n;
+}
+
+// ── LocalFsBackend ────────────────────────────────────────────────────────────
+
+@sealed
+locus LocalFsBackend {
+    params {
+        root_dir: String = "/tmp/depot-local";
+    }
+
+    /// Directory holding one object: `<root>/<bucket>/<key dir>`.
+    fn obj_dir(bucket: String, key: String) -> String {
+        let mut dir = self.root_dir + "/" + bucket;
+        let sub = key_dir(key);
+        if len(sub) > 0 {
+            dir += "/" + sub;
+        }
+        return dir;
+    }
+
+    /// Full path of one object payload.
+    fn obj_path(bucket: String, key: String) -> String {
+        return self.obj_dir(bucket, key) + "/" + key_name(key);
+    }
+
+    fn healthy() -> Bool {
+        return len(self.root_dir) > 0;
+    }
+
+    /// Atomic write: `.tmp` beside the target, then `rename`. Returns sha256_hex.
+    fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        mkdir_all(self.obj_dir(bucket, key));
+        let full = self.obj_path(bucket, key);
+        let tmp = full + "." + to_string(std::process::pid()) + ".tmp";
+        std::io::fs::write_file(tmp, data) or fail proto::DepotError::Internal(
+            "local write failed",
+        );
+        std::io::fs::rename(tmp, full) or {
+            std::io::fs::unlink(tmp) or discard;
+            fail proto::DepotError::Internal("local rename failed");
+        };
+        return proto::sha256_hex(data);
+    }
+
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on local fs");
+        }
+        return std::io::fs::read_file(full) or fail proto::DepotError::Internal(
+            "local read failed",
+        );
+    }
+
+    fn head_size(bucket: String, key: String) -> Int fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on local fs");
+        }
+        return std::io::fs::file_size(full) or fail proto::DepotError::Internal(
+            "local stat failed",
+        );
+    }
+
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on local fs");
+        }
+        std::io::fs::unlink(full) or fail proto::DepotError::Internal("local unlink failed");
+    }
+}
+
+// ── NasBackend ────────────────────────────────────────────────────────────────
+
+@sealed
+locus NasBackend {
+    params {
+        mount_dir: String = "";
+        sentinel_file: String = ".depot-mounted";
+        seq: Int = 0;
+    }
+
+    /// A share is alive only when the mount point exists AND carries the sentinel.
+    fn healthy() -> Bool {
+        if len(self.mount_dir) == 0 {
+            return false;
+        }
+        return std::io::fs::file_exists(self.mount_dir + "/" + self.sentinel_file);
+    }
+
+    /// The mount-liveness gate: every data op passes through this first.
+    fn ensure_mounted() fallible(proto::DepotError) {
+        if !self.healthy() {
+            fail proto::DepotError::BackendDown("nas mount unavailable");
+        }
+    }
+
+    fn obj_dir(bucket: String, key: String) -> String {
+        let mut dir = self.mount_dir + "/" + bucket;
+        let sub = key_dir(key);
+        if len(sub) > 0 {
+            dir += "/" + sub;
+        }
+        return dir;
+    }
+
+    fn obj_path(bucket: String, key: String) -> String {
+        return self.obj_dir(bucket, key) + "/" + key_name(key);
+    }
+
+    fn check_key(bucket: String, key: String) fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+    }
+
+    /// Same-mount atomic staging: the `.tmp` is written under `<mount>/.staging/`
+    /// and renamed onto `<mount>/<bucket>/<key>` — never across filesystems.
+    fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let staging = self.mount_dir + "/.staging";
+        mkdir_all(staging);
+        self.seq = self.seq + 1;
+        let tmp = staging + "/" + to_string(std::process::pid()) + "-" + to_string(self.seq)
+            + ".tmp";
+        std::io::fs::write_file(tmp, data) or fail proto::DepotError::Internal(
+            "nas staging write failed",
+        );
+        mkdir_all(self.obj_dir(bucket, key));
+        let full = self.obj_path(bucket, key);
+        std::io::fs::rename(tmp, full) or {
+            std::io::fs::unlink(tmp) or discard;
+            fail proto::DepotError::Internal("nas rename failed");
+        };
+        return proto::sha256_hex(data);
+    }
+
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on nas");
+        }
+        return std::io::fs::read_file(full) or fail proto::DepotError::Internal("nas read failed");
+    }
+
+    fn head_size(bucket: String, key: String) -> Int fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on nas");
+        }
+        return std::io::fs::file_size(full) or fail proto::DepotError::Internal("nas stat failed");
+    }
+
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on nas");
+        }
+        std::io::fs::unlink(full) or fail proto::DepotError::Internal("nas unlink failed");
+    }
+}
+
+// ── AWS Signature Version 4 (pure, testable without a network) ────────────────
+
+/// RFC 3986 URI encoding for the canonical URI: everything but
+/// `A-Z a-z 0-9 - . _ ~ /` becomes `%XX` (uppercase hex).
+fn uri_encode_path(p: String) -> String {
+    let bv = std::str::bytes_view(p);
+    let mut out: String = "";
+    for i in 0..bv.n {
+        let c = bv.byte_at(i);
+        let plain = (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57)
+            || c == 45
+            || c == 46
+            || c == 95
+            || c == 126
+            || c == 47;
+        if plain {
+            out += std::str::from_bytes(std::bytes::from_int(c));
+        } else {
+            out += "%" + std::str::upper(std::hex::encode(std::bytes::from_int(c)));
+        }
+    }
+    return out;
+}
+
+/// The non-secret half of SigV4: `(signed_headers, scope, string_to_sign)`.
+/// Pure — the HMAC key chain (which touches the secret) stays in the caller.
+fn sigv4_parts(
+    method: String,
+    host: String,
+    enc_path: String,
+    query: String,
+    payload_sha256: String,
+    amz_date: String,
+    date_stamp: String,
+    region: String
+) -> (String, String, String) {
+    let signed = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_headers = "host:" + host + "\n"
+        + "x-amz-content-sha256:" + payload_sha256 + "\n"
+        + "x-amz-date:" + amz_date + "\n";
+    let canonical_request = method + "\n"
+        + enc_path + "\n"
+        + query + "\n"
+        + canonical_headers + "\n"
+        + signed + "\n"
+        + payload_sha256;
+    let creq_hash = std::hex::encode(
+        std::crypto::sha256(std::bytes::from_string(canonical_request)),
+    );
+    let scope = date_stamp + "/" + region + "/s3/aws4_request";
+    let to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + creq_hash;
+    return (signed, scope, to_sign);
+}
+
+/// The four-step SigV4 HMAC key chain, then the 64-hex signature. Pure: the
+/// secret arrives as a plain argument here, so a test can pin a known vector.
+fn sigv4_sign(to_sign: String, date_stamp: String, region: String, secret_key: String) -> String {
+    let k_date = std::crypto::hmac_sha256(
+        std::bytes::from_string("AWS4" + secret_key),
+        std::bytes::from_string(date_stamp),
+    );
+    let k_region = std::crypto::hmac_sha256(k_date, std::bytes::from_string(region));
+    let k_service = std::crypto::hmac_sha256(k_region, std::bytes::from_string("s3"));
+    let k_signing = std::crypto::hmac_sha256(k_service, std::bytes::from_string("aws4_request"));
+    return std::hex::encode(std::crypto::hmac_sha256(k_signing, std::bytes::from_string(to_sign)));
+}
+
+/// Real AWS SigV4 `Authorization` header — the SEAMS.md seam, pure and testable
+/// without a network (a fake `secret_key` string pins a known vector).
+fn sigv4_auth_header(
+    method: String,
+    host: String,
+    path: String,
+    query: String,
+    payload_sha256: String,
+    amz_date: String,
+    date_stamp: String,
+    region: String,
+    access_key: String,
+    secret_key: String
+) -> String {
+    let (signed, scope, to_sign) = sigv4_parts(
+        method,
+        host,
+        uri_encode_path(path),
+        query,
+        payload_sha256,
+        amz_date,
+        date_stamp,
+        region,
+    );
+    let sig = sigv4_sign(to_sign, date_stamp, region, secret_key);
+    return "AWS4-HMAC-SHA256 Credential=" + access_key + "/" + scope
+        + ", SignedHeaders=" + signed
+        + ", Signature=" + sig;
+}
+
+/// `(amz_date, date_stamp)` for the current instant: `YYYYMMDDTHHMMSSZ`, `YYYYMMDD`.
+fn sigv4_now() -> (String, String) {
+    let iso = std::time::iso8601(std::time::current());
+    let compact = std::str::replace(std::str::replace(iso, "-", ""), ":", "");
+    let stamp = std::str::substring(compact, 0, 8);
+    return (compact, stamp);
+}
+
+/// Lowercase hex built from pure arithmetic and the builtin slice operator only
+/// (no retaining stdlib sink), so a secret-derived digest can be rendered inside
+/// the single wire statement that sends it.
+fn hex_lower(b: Bytes) -> String {
+    let table = "0123456789abcdef";
+    let mut out: String = "";
+    for i in 0..len(b) {
+        let v = std::bytes::at(b, i) or 0;
+        let hi = v / 16;
+        let lo = v - hi * 16;
+        out += table[hi..hi + 1];
+        out += table[lo..lo + 1];
+    }
+    return out;
+}
+
+// ── S3Backend ─────────────────────────────────────────────────────────────────
+
+@sealed
+locus S3Backend {
+    params {
+        endpoint: String = "";
+        region: String = "us-east-1";
+        access_key_id: String = "";
+        secret: std::secret::Credential = std::secret::Credential { vault: "depot-s3-secret" };
+    }
+
+    fn configured() -> Bool {
+        return len(self.endpoint) > 0 && len(self.access_key_id) > 0;
+    }
+
+    fn healthy() -> Bool {
+        return self.configured();
+    }
+
+    /// Host header value used for signing: the port rides along when non-default.
+    fn host_header(u: std::http::Url) -> String {
+        if u.port == 80 || u.port == 443 || u.port == 0 {
+            return u.host;
+        }
+        return u.host + ":" + to_string(u.port);
+    }
+
+    fn check_key(bucket: String, key: String) fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+    }
+
+    fn endpoint_url(path: String) -> std::http::Url fallible(proto::DepotError) {
+        let u = std::http::parse_url(self.endpoint) or fail proto::DepotError::BackendDown(
+            "s3 endpoint invalid",
+        );
+        return std::http::Url { scheme: u.scheme, host: u.host, port: u.port, path: path };
+    }
+
+    /// Signed PUT. The revealed credential is consumed in the SAME statement as
+    /// the outbound wire write (Hale's single-statement reveal rule), so the whole
+    /// four-step HMAC key chain is nested inline in the `headers` expression.
+    fn put(
+        bucket: String,
+        key: String,
+        data: String,
+        content_type: String
+    ) -> String fallible(proto::DepotError) {
+        if !self.configured() {
+            fail proto::DepotError::BackendDown("s3 backend not configured");
+        }
+        self.check_key(bucket, key) or raise;
+        let path = "/" + bucket + "/" + key;
+        let url = self.endpoint_url(path) or raise;
+        let host = self.host_header(url);
+        let enc_path = uri_encode_path(path);
+        let payload_sha = proto::sha256_hex(data);
+        let (amz_date, stamp) = sigv4_now();
+        let (signed, scope, to_sign) = sigv4_parts(
+            "PUT",
+            host,
+            enc_path,
+            "",
+            payload_sha,
+            amz_date,
+            stamp,
+            self.region,
+        );
+        let resp = std::http::request(std::http::ClientRequest {
+            method: "PUT",
+            url: url,
+            headers: "Content-Type: " + content_type + "\r\n"
+                + "x-amz-date: " + amz_date + "\r\n"
+                + "x-amz-content-sha256: " + payload_sha + "\r\n"
+                + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
+                + ", SignedHeaders=" + signed
+                + ", Signature="
+                + hex_lower(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(stamp),
+                                    ),
+                                    std::bytes::from_string(self.region),
+                                ),
+                                std::bytes::from_string("s3"),
+                            ),
+                            std::bytes::from_string("aws4_request"),
+                        ),
+                        std::bytes::from_string(to_sign),
+                    ),
+                ),
+            body: std::bytes::from_string(data),
+            follow_redirects: 0,
+            ca_file: "",
+        }) or fail proto::DepotError::BackendDown("s3 put failed");
+        if resp.status < 200 || resp.status >= 300 {
+            fail proto::DepotError::BackendDown(
+                "s3 put rejected with status " + to_string(resp.status),
+            );
+        }
+        return payload_sha;
+    }
+
+    /// Signed GET.
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError) {
+        if !self.configured() {
+            fail proto::DepotError::BackendDown("s3 backend not configured");
+        }
+        self.check_key(bucket, key) or raise;
+        let path = "/" + bucket + "/" + key;
+        let url = self.endpoint_url(path) or raise;
+        let host = self.host_header(url);
+        let enc_path = uri_encode_path(path);
+        let payload_sha = proto::sha256_hex("");
+        let (amz_date, stamp) = sigv4_now();
+        let (signed, scope, to_sign) = sigv4_parts(
+            "GET",
+            host,
+            enc_path,
+            "",
+            payload_sha,
+            amz_date,
+            stamp,
+            self.region,
+        );
+        let resp = std::http::request(std::http::ClientRequest {
+            method: "GET",
+            url: url,
+            headers: "x-amz-date: " + amz_date + "\r\n"
+                + "x-amz-content-sha256: " + payload_sha + "\r\n"
+                + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
+                + ", SignedHeaders=" + signed
+                + ", Signature="
+                + hex_lower(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(stamp),
+                                    ),
+                                    std::bytes::from_string(self.region),
+                                ),
+                                std::bytes::from_string("s3"),
+                            ),
+                            std::bytes::from_string("aws4_request"),
+                        ),
+                        std::bytes::from_string(to_sign),
+                    ),
+                ),
+            body: std::bytes::from_string(""),
+            follow_redirects: 0,
+            ca_file: "",
+        }) or fail proto::DepotError::BackendDown("s3 get failed");
+        if resp.status == 404 {
+            fail proto::DepotError::NotFound("object not found on s3");
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            fail proto::DepotError::BackendDown(
+                "s3 get rejected with status " + to_string(resp.status),
+            );
+        }
+        return std::str::from_bytes(resp.body);
+    }
+
+    /// Signed DELETE.
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
+        if !self.configured() {
+            fail proto::DepotError::BackendDown("s3 backend not configured");
+        }
+        self.check_key(bucket, key) or raise;
+        let path = "/" + bucket + "/" + key;
+        let url = self.endpoint_url(path) or raise;
+        let host = self.host_header(url);
+        let enc_path = uri_encode_path(path);
+        let payload_sha = proto::sha256_hex("");
+        let (amz_date, stamp) = sigv4_now();
+        let (signed, scope, to_sign) = sigv4_parts(
+            "DELETE",
+            host,
+            enc_path,
+            "",
+            payload_sha,
+            amz_date,
+            stamp,
+            self.region,
+        );
+        let resp = std::http::request(std::http::ClientRequest {
+            method: "DELETE",
+            url: url,
+            headers: "x-amz-date: " + amz_date + "\r\n"
+                + "x-amz-content-sha256: " + payload_sha + "\r\n"
+                + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
+                + ", SignedHeaders=" + signed
+                + ", Signature="
+                + hex_lower(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(stamp),
+                                    ),
+                                    std::bytes::from_string(self.region),
+                                ),
+                                std::bytes::from_string("s3"),
+                            ),
+                            std::bytes::from_string("aws4_request"),
+                        ),
+                        std::bytes::from_string(to_sign),
+                    ),
+                ),
+            body: std::bytes::from_string(""),
+            follow_redirects: 0,
+            ca_file: "",
+        }) or fail proto::DepotError::BackendDown("s3 delete failed");
+        if resp.status == 404 {
+            fail proto::DepotError::NotFound("object not found on s3");
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            fail proto::DepotError::BackendDown(
+                "s3 delete rejected with status " + to_string(resp.status),
+            );
+        }
+    }
+}
