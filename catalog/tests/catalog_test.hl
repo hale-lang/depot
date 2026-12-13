@@ -1,0 +1,302 @@
+// catalog/ tests — bucket CRUD, PATCH optional fields, quota math (incl. overwrite
+// deltas), non-empty delete rejection, journal audit and atomic persistence reload.
+// SILENT STDOUT ON PASS; temp files are keyed by pid and cleaned in dissolve().
+
+import ".." as catalog;
+import "../../proto" as proto;
+
+/// Guard locus: removes the temp snapshot (and any leftover `.tmp`) on scope exit,
+/// even when an assertion fails and std::test exits non-zero.
+locus TempGuard {
+    params {
+        dir: String = "";
+        file: String = "";
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.file) or discard;
+        std::io::fs::unlink(self.file + ".tmp") or discard;
+        std::io::fs::unlink(self.dir) or discard;
+    }
+}
+
+/// Error-variant tag, so expected-failure assertions read `assert_eq_str(tag, "conflict", ...)`.
+fn error_tag(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(_) -> "not_found",
+        .Conflict(_) -> "conflict",
+        .Invalid(_) -> "invalid",
+        .QuotaExceeded(_) -> "quota_exceeded",
+        .BackendDown(_) -> "backend_down",
+        .Internal(_) -> "internal",
+    };
+}
+
+/// Placeholder values for the `or { tag = ...; <dummy> }` disposition idiom.
+fn dummy_bucket() -> proto::BucketConfig {
+    let now = std::time::current();
+    return proto::BucketConfig { name: "", created_at: now, updated_at: now };
+}
+
+fn dummy_meta() -> proto::ObjectMeta {
+    let now = std::time::current();
+    return proto::ObjectMeta {
+        id: "",
+        bucket: "",
+        key: "",
+        size: 0,
+        sha256: "",
+        content_type: "",
+        backend: proto::BackendKind::LocalFs,
+        created_at: now,
+        updated_at: now,
+    };
+}
+
+fn meta(bucket: String, key: String, size: Int) -> proto::ObjectMeta {
+    let now = std::time::current();
+    return proto::ObjectMeta {
+        id: proto::object_id(bucket, key),
+        bucket: bucket,
+        key: key,
+        size: size,
+        sha256: proto::sha256_hex("payload"),
+        content_type: "text/plain",
+        backend: proto::BackendKind::LocalFs,
+        created_at: now,
+        updated_at: now,
+    };
+}
+
+fn main() {
+    let pid = std::process::pid();
+    let dir = f"/tmp/depot-catalog-test-{pid}";
+    let file = f"{dir}/catalog.json";
+    std::io::fs::mkdir(dir) or discard;
+    let guard = TempGuard { dir: dir, file: file };
+
+    // ── 1. Bucket CRUD ───────────────────────────────────────────────────────
+    let cat = catalog::BucketCatalog { data_file: file, total_limit: 20 };
+
+    let alpha = cat.create_bucket(proto::CreateBucket {
+        name: "alpha",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::LocalFs,
+        max_bytes: 10,
+    }) or raise;
+    std::test::assert_eq_str(alpha.name, "alpha", "created bucket name");
+    std::test::assert_eq_int(alpha.max_bytes, 10, "created max_bytes");
+    std::test::assert_eq_int(alpha.used_bytes, 0, "new bucket is empty");
+    std::test::assert_eq_int(alpha.object_count, 0, "new bucket object_count");
+
+    // Defaults from CreateBucket flow through.
+    let beta = cat.create_bucket(proto::CreateBucket { name: "beta" }) or raise;
+    std::test::assert_eq_int(beta.max_bytes, 104857600, "default max_bytes");
+    std::test::assert_eq_str(proto::BackendKind::name(beta.backend), "local_fs", "default backend");
+
+    // Duplicate create is a Conflict.
+    let mut dup_tag = "ok";
+    let dup = cat.create_bucket(proto::CreateBucket { name: "alpha" }) or {
+        dup_tag = error_tag(err);
+        dummy_bucket()
+    };
+    std::test::assert_eq_str(dup_tag, "conflict", "duplicate create conflicts");
+    std::test::assert_eq_str(dup.name, "", "conflict yields the placeholder");
+
+    // Invalid names are rejected (uppercase, too short).
+    let mut bad_tag = "ok";
+    let bad = cat.create_bucket(proto::CreateBucket { name: "Alpha" }) or {
+        bad_tag = error_tag(err);
+        dummy_bucket()
+    };
+    std::test::assert_eq_str(bad_tag, "invalid", "uppercase bucket name rejected");
+    let mut short_tag = "ok";
+    let short = cat.create_bucket(proto::CreateBucket { name: "a" }) or {
+        short_tag = error_tag(err);
+        dummy_bucket()
+    };
+    std::test::assert_eq_str(short_tag, "invalid", "one-char bucket name rejected");
+
+    let got = cat.get_bucket(proto::BucketKey { name: "alpha" }) or raise;
+    std::test::assert_eq_str(got.name, "alpha", "get_bucket round-trip");
+
+    let mut missing_tag = "ok";
+    let missing = cat.get_bucket(proto::BucketKey { name: "nope" }) or {
+        missing_tag = error_tag(err);
+        dummy_bucket()
+    };
+    std::test::assert_eq_str(missing_tag, "not_found", "missing bucket is NotFound");
+    std::test::assert_eq_str(missing.name, "", "NotFound yields the placeholder");
+
+    let all = cat.list_buckets(proto::Empty { });
+    std::test::assert_eq_int(all.total, 2, "two buckets listed");
+    std::test::assert_eq_int(all.buckets.count(), 2, "bounded bucket list filled");
+
+    // ── 2. PatchBucket optional fields ───────────────────────────────────────
+    let patch = proto::PatchBucket::api_decode(
+        r#"{"name":"alpha","storage_class":"cold"}"#,
+    ) or raise;
+    std::test::assert(patch.has_storage_class, "storage_class present");
+    std::test::assert(!patch.has_backend, "backend absent");
+    std::test::assert(!patch.has_max_bytes, "max_bytes absent");
+    let patched = cat.patch_bucket(patch) or raise;
+    std::test::assert_eq_str(
+        proto::StorageClass::name(patched.storage_class),
+        "cold",
+        "storage class patched",
+    );
+    std::test::assert_eq_int(patched.max_bytes, 10, "max_bytes preserved by sparse patch");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(patched.backend),
+        "local_fs",
+        "backend preserved",
+    );
+
+    // ── 3. Quota math + overwrite deltas ─────────────────────────────────────
+    // Fresh key at 8 bytes into a 10-byte bucket: net delta 8.
+    let d1 = cat.check_quota("alpha", "a.txt", 8) or raise;
+    std::test::assert_eq_int(d1, 8, "new object delta is full size");
+    cat.record_put(meta("alpha", "a.txt", 8)) or raise;
+
+    // Overwrite the SAME key with 10 bytes: delta is only +2 (10 - 8), not 10.
+    let d2 = cat.check_quota("alpha", "a.txt", 10) or raise;
+    std::test::assert_eq_int(d2, 2, "overwrite delta subtracts old size");
+    cat.record_put(meta("alpha", "a.txt", 10)) or raise;
+
+    let after_overwrite = cat.get_bucket(proto::BucketKey { name: "alpha" }) or raise;
+    std::test::assert_eq_int(after_overwrite.used_bytes, 10, "used_bytes after overwrite");
+    std::test::assert_eq_int(after_overwrite.object_count, 1, "overwrite does not add an object");
+    std::test::assert_eq_int(cat.total_used_bytes(), 10, "catalog total_used after overwrite");
+
+    // Growing past the bucket cap is QuotaExceeded (10 + 1 > 10).
+    let mut q_tag = "ok";
+    let q = cat.check_quota("alpha", "a.txt", 11) or {
+        q_tag = error_tag(err);
+        0
+    };
+    std::test::assert_eq_str(q_tag, "quota_exceeded", "bucket quota exceeded on grow");
+    std::test::assert_eq_int(q, 0, "QuotaExceeded yields the placeholder delta");
+
+    // Shrinking an object yields a NEGATIVE delta and stays legal.
+    let d3 = cat.check_quota("alpha", "a.txt", 3) or raise;
+    std::test::assert_eq_int(d3, -7, "shrink yields negative delta");
+    cat.record_put(meta("alpha", "a.txt", 3)) or raise;
+    std::test::assert_eq_int(cat.total_used_bytes(), 3, "total_used after shrink");
+
+    // Global catalog limit (20): beta's bucket allows 100 MB, the catalog does not.
+    let d4 = cat.check_quota("beta", "big.bin", 12) or raise;
+    std::test::assert_eq_int(d4, 12, "beta delta");
+    cat.record_put(meta("beta", "big.bin", 12)) or raise;
+    // 3 + 12 = 15 used; another 6 bytes (total 21) crosses the catalog limit.
+    let mut g_tag = "ok";
+    let g = cat.check_quota("beta", "bigger.bin", 6) or {
+        g_tag = error_tag(err);
+        0
+    };
+    std::test::assert_eq_str(g_tag, "quota_exceeded", "catalog-wide quota exceeded");
+    std::test::assert_eq_int(g, 0, "catalog QuotaExceeded placeholder");
+
+    // Invalid keys never reach the backend: traversal is rejected up front.
+    let mut trav_tag = "ok";
+    let trav = cat.check_quota("alpha", "../etc/passwd", 1) or {
+        trav_tag = error_tag(err);
+        0
+    };
+    std::test::assert_eq_str(trav_tag, "invalid", "traversal key rejected by check_quota");
+    std::test::assert_eq_int(trav, 0, "Invalid placeholder");
+
+    // ── 4. Non-empty bucket delete rejection ────────────────────────────────
+    let mut del_tag = "ok";
+    let del = cat.delete_bucket(proto::BucketKey { name: "alpha" }) or {
+        del_tag = error_tag(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del_tag, "conflict", "non-empty bucket delete conflicts");
+    let _ = del;
+
+    // Shrinking max_bytes below used_bytes is also a Conflict.
+    let shrink = proto::PatchBucket::api_decode(r#"{"name":"alpha","max_bytes":2}"#) or raise;
+    std::test::assert(shrink.has_max_bytes, "max_bytes present in shrink patch");
+    let mut shrink_tag = "ok";
+    let shrunk = cat.patch_bucket(shrink) or {
+        shrink_tag = error_tag(err);
+        dummy_bucket()
+    };
+    std::test::assert_eq_str(shrink_tag, "conflict", "max_bytes cannot shrink below used_bytes");
+    let _ = shrunk;
+
+    // ── 5. Object reads, deletes and accounting ─────────────────────────────
+    let om = cat.get_object(proto::ObjectKeyReq { bucket: "alpha", key: "a.txt" }) or raise;
+    std::test::assert_eq_int(om.size, 3, "object size after shrink");
+    std::test::assert_eq_str(om.id, "alpha/a.txt", "canonical object id");
+
+    let objs = cat.list_objects(proto::ObjectKeyReq { bucket: "beta", key: "" });
+    std::test::assert_eq_int(objs.total, 1, "beta has one object");
+    std::test::assert_eq_int(objs.objects.count(), 1, "beta object list filled");
+    let alpha_objs = cat.list_objects(proto::ObjectKeyReq { bucket: "alpha", key: "" });
+    std::test::assert_eq_int(alpha_objs.total, 1, "alpha has one object");
+
+    cat.record_delete("alpha", "a.txt") or raise;
+    let mut gone_tag = "ok";
+    let gone = cat.get_object(proto::ObjectKeyReq { bucket: "alpha", key: "a.txt" }) or {
+        gone_tag = error_tag(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(gone_tag, "not_found", "deleted object is NotFound");
+    std::test::assert_eq_int(gone.size, 0, "NotFound yields the placeholder meta");
+    let after_del = cat.get_bucket(proto::BucketKey { name: "alpha" }) or raise;
+    std::test::assert_eq_int(after_del.used_bytes, 0, "used_bytes after delete");
+    std::test::assert_eq_int(after_del.object_count, 0, "object_count after delete");
+
+    // Deleting twice is NotFound.
+    let mut twice_tag = "ok";
+    cat.record_delete("alpha", "a.txt") or {
+        twice_tag = error_tag(err);
+    };
+    std::test::assert_eq_str(twice_tag, "not_found", "double delete is NotFound");
+
+    // ── 6. Journal audit trail ──────────────────────────────────────────────
+    let jl = cat.journal_len();
+    std::test::assert_eq_int(jl, 8, "journal recorded every mutation");
+    let first = cat.journal_at(0) or raise;
+    std::test::assert_eq_str(first.kind, "create_bucket", "first journal kind");
+    std::test::assert_eq_str(first.target, "alpha", "first journal target");
+    std::test::assert_eq_int(first.delta_bytes, 0, "bucket ops carry no byte delta");
+    let last = cat.journal_at(jl - 1) or raise;
+    std::test::assert_eq_str(last.kind, "delete", "last journal kind");
+    std::test::assert_eq_int(last.delta_bytes, -3, "last journal delta is negative size");
+
+    // Conservation: total_used == bytes_added - bytes_removed (the closure invariant).
+    let st = cat.stats(proto::Empty { });
+    std::test::assert_eq_int(st.buckets, 2, "stats bucket count");
+    std::test::assert_eq_int(st.objects, 1, "stats object count");
+    std::test::assert_eq_int(st.total_bytes, 12, "stats total_bytes");
+    std::test::assert(st.local_ok, "snapshot file exists after atomic saves");
+    std::test::assert(!st.nas_ok, "catalog owns no NAS backend");
+    std::test::assert(!st.s3_configured, "catalog owns no S3 backend");
+
+    // Empty bucket can now be deleted.
+    cat.delete_bucket(proto::BucketKey { name: "alpha" }) or raise;
+
+    // ── 7. Atomic persistence: no leftover .tmp, reload restores state ──────
+    std::test::assert(std::io::fs::file_exists(file), "snapshot file written");
+    std::test::assert(!std::io::fs::file_exists(file + ".tmp"), "atomic save left no .tmp");
+
+    let reloaded = catalog::BucketCatalog { data_file: file, total_limit: 20 };
+    let rb = reloaded.list_buckets(proto::Empty { });
+    std::test::assert_eq_int(rb.total, 1, "reload restored surviving bucket");
+    let rbeta = reloaded.get_bucket(proto::BucketKey { name: "beta" }) or raise;
+    std::test::assert_eq_int(rbeta.used_bytes, 12, "reload restored bucket bytes");
+    std::test::assert_eq_int(rbeta.object_count, 1, "reload restored object_count");
+    let robj = reloaded.get_object(proto::ObjectKeyReq { bucket: "beta", key: "big.bin" }) or raise;
+    std::test::assert_eq_int(robj.size, 12, "reload restored object");
+    std::test::assert_eq_int(reloaded.total_used_bytes(), 12, "reload restored total_used");
+    std::test::assert_eq_int(reloaded.object_count(), 1, "reload restored object count");
+
+    // A corrupt snapshot must not break birth: the catalog comes up empty.
+    let bad_file = f"{dir}/corrupt.json";
+    std::io::fs::write_file(bad_file, "not json at all") or discard;
+    let corrupt = catalog::BucketCatalog { data_file: bad_file };
+    std::test::assert_eq_int(corrupt.object_count(), 0, "corrupt snapshot starts empty");
+    std::io::fs::unlink(bad_file) or discard;
+}

@@ -1,0 +1,133 @@
+import ".." as proto;
+
+fn main() {
+    run_checks() or raise;
+}
+
+fn run_checks() fallible(JsonError) {
+    // ── Bucket name validation: lowercase ASCII [a-z0-9-], 2..48 chars ────────
+    std::test::assert(proto::validate_bucket_name("logs"), "plain name");
+    std::test::assert(proto::validate_bucket_name("a-b-0"), "dashes and digits");
+    std::test::assert(proto::validate_bucket_name("ab"), "min length 2");
+    std::test::assert(proto::validate_bucket_name(std::str::repeat("z", 48)), "max length 48");
+    std::test::assert(!proto::validate_bucket_name(""), "empty rejected");
+    std::test::assert(!proto::validate_bucket_name("a"), "too short");
+    std::test::assert(!proto::validate_bucket_name(std::str::repeat("z", 49)), "too long");
+    std::test::assert(!proto::validate_bucket_name("Logs"), "uppercase rejected");
+    std::test::assert(!proto::validate_bucket_name("my_bucket"), "underscore rejected");
+    std::test::assert(!proto::validate_bucket_name("a.b"), "dot rejected");
+
+    // ── Object key validation: 1..256 cp, no leading /, no .., no backslash ─────
+    std::test::assert(proto::validate_object_key("photo.jpg"), "plain key");
+    std::test::assert(proto::validate_object_key("a/b/c.txt"), "nested key");
+    std::test::assert(proto::validate_object_key(std::str::repeat("k", 256)), "max length 256");
+    std::test::assert(!proto::validate_object_key(""), "empty rejected");
+    std::test::assert(!proto::validate_object_key(std::str::repeat("k", 257)), "too long");
+    std::test::assert(!proto::validate_object_key("/abs"), "leading slash rejected");
+    std::test::assert(!proto::validate_object_key("../etc/passwd"), "parent traversal rejected");
+    std::test::assert(!proto::validate_object_key("a/../b"), "mid traversal rejected");
+    std::test::assert(!proto::validate_object_key("a//b"), "empty segment rejected");
+    std::test::assert(!proto::validate_object_key("trailing/"), "trailing slash rejected");
+    std::test::assert(!proto::validate_object_key("back\\slash"), "backslash rejected");
+    // Hale `String` is NUL-terminated C text: a NUL byte cannot even be spelled
+    // in a String literal (it would truncate), so NUL-in-key is rejected by
+    // construction. This test proves the truncation semantics.
+    let nul = std::bytes::from_int(0);
+    let with_nul = std::str::from_bytes(
+        std::bytes::concat(
+            std::bytes::from_string("a"),
+            std::bytes::concat(nul, std::bytes::from_string("b")),
+        ),
+    );
+    std::test::assert_eq_int(len(with_nul), 1, "NUL truncates the String (unspellable in source)");
+
+    // ── Canonical object id ────────────────────────────────────────────────────
+    std::test::assert_eq_str(
+        proto::object_id("logs", "2026/app.log"),
+        "logs/2026/app.log",
+        "object_id joins bucket and key",
+    );
+
+    // ── sha256_hex known vectors ───────────────────────────────────────────────
+    std::test::assert_eq_str(
+        proto::sha256_hex(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 of empty string",
+    );
+    std::test::assert_eq_str(
+        proto::sha256_hex("hello"),
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "sha256 of hello",
+    );
+
+    // ── @wire_case enums: parse / name round-trip ──────────────────────────────
+    std::test::assert_eq_str(
+        proto::BackendKind::name(proto::BackendKind::LocalFs),
+        "local_fs",
+        "BackendKind name",
+    );
+    std::test::assert_eq_str(proto::BackendKind::name(proto::BackendKind::S3), "s3", "S3 name");
+    std::test::assert_eq_str(
+        proto::StorageClass::name(proto::StorageClass::Hot),
+        "hot",
+        "StorageClass name",
+    );
+    let bk = proto::BackendKind::parse("nas") or proto::BackendKind::LocalFs;
+    std::test::assert_eq_str(proto::BackendKind::name(bk), "nas", "BackendKind parse nas");
+    let sc = proto::StorageClass::parse("cold") or proto::StorageClass::Hot;
+    std::test::assert_eq_str(proto::StorageClass::name(sc), "cold", "StorageClass parse cold");
+    let bad = proto::BackendKind::parse("azure") or proto::BackendKind::LocalFs;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(bad),
+        "local_fs",
+        "unknown wire string falls back",
+    );
+
+    // ── PatchBucket api_decode: optional-field presence ────────────────────────
+    let p1 = proto::PatchBucket::api_decode(r#"{"name":"logs","max_bytes":2048}"#) or raise;
+    std::test::assert_eq_str(p1.name, "logs", "patch name");
+    std::test::assert(!p1.has_storage_class, "storage_class absent");
+    std::test::assert(!p1.has_backend, "backend absent");
+    std::test::assert(p1.has_max_bytes, "max_bytes present");
+    std::test::assert_eq_int(p1.max_bytes, 2048, "max_bytes value");
+
+    let p2 = proto::PatchBucket::api_decode(
+        r#"{"name":"media","backend":"s3","storage_class":"cold"}"#,
+    ) or raise;
+    std::test::assert(p2.has_backend && p2.has_storage_class, "backend + storage_class present");
+    std::test::assert_eq_str(proto::BackendKind::name(p2.backend), "s3", "patch backend s3");
+    std::test::assert_eq_str(
+        proto::StorageClass::name(p2.storage_class),
+        "cold",
+        "patch storage_class cold",
+    );
+    std::test::assert(!p2.has_max_bytes, "max_bytes absent");
+
+    let p3 = proto::PatchBucket::api_decode(r#"{"name":"x"}"#) or raise;
+    std::test::assert(
+        !p3.has_backend && !p3.has_storage_class && !p3.has_max_bytes,
+        "all-optional body decodes",
+    );
+
+    // Defaults on CreateBucket / BucketConfig.
+    let cb = proto::CreateBucket::api_decode(r#"{"name":"logs"}"#) or raise;
+    std::test::assert_eq_int(cb.max_bytes, 104857600, "CreateBucket default max_bytes");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(cb.backend),
+        "local_fs",
+        "CreateBucket default backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(cb.storage_class),
+        "hot",
+        "CreateBucket default storage_class",
+    );
+
+    // DepotError annotations map to HTTP statuses in api surfaces.
+    let e = proto::DepotError::NotFound("gone");
+    let is_nf = match e {
+        .NotFound(m) -> len(m) > 0,
+        _ -> false,
+    };
+    std::test::assert(is_nf, "NotFound variant payload");
+}

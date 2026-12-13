@@ -1,0 +1,294 @@
+# SEAMS.md — Depot seam contracts (LOCKED)
+
+Layer-0 `proto/` is implemented and green (`check` / `test` / `verify` 0 findings / `fmt`).
+Every seed below MUST import `proto/` exactly as `import "../proto" as proto;` (tests: `import ".." as proto;`).
+Signatures here are **locked** — later stages implement to these names, parameters, and error types.
+If a compiler constraint forces a deviation, adapt minimally and record it in `HANDBOOK_GAPS.md`.
+
+## 0. What `proto/` exports (already written — do not change without reason)
+
+Types (all with `json:` tags, defaults BEFORE tags):
+- `Empty { }`
+- `@wire_case(snake) BackendKind = enum { LocalFs, Nas, S3 }` → wire: `"local_fs" | "nas" | "s3"`; auto `parse`/`name`/`variants`/`index`.
+- `@wire_case(snake) StorageClass = enum { Hot, Warm, Cold }` → wire: `"hot" | "warm" | "cold"`.
+- `BucketConfig { name; storage_class = Hot; backend = LocalFs; max_bytes = 104857600; used_bytes = 0; object_count = 0; created_at: Time; updated_at: Time }`
+- `CreateBucket { name; storage_class = Hot; backend = LocalFs; max_bytes = 104857600 }`
+- `PatchBucket { name; storage_class?; backend?; max_bytes? }` (auto `has_*`; decode with `api_decode`)
+- `BucketKey { name }`
+- `ObjectMeta { id; bucket; key; size: Int; sha256; content_type; backend; created_at; updated_at }` — `id == proto::object_id(bucket, key)` == `"<bucket>/<key>"`.
+- `PutObjectReq { bucket; key; content_type = "application/octet-stream"; body; idempotency_key? }`
+- `ObjectKeyReq { bucket; key }`
+- `ObjectResp { meta: ObjectMeta; body: String }`
+- `BucketList { total: Int; buckets: bounded[BucketConfig; 64] }`
+- `ObjectList { bucket; total: Int; objects: bounded[ObjectMeta; 256] }`
+- `DepotStats { buckets; objects; total_bytes; local_ok; nas_ok; s3_configured }` (all Int/Bool)
+- `DepotError = enum { @not_found NotFound(String), @conflict Conflict(String), Invalid(String), QuotaExceeded(String), BackendDown(String), Internal(String) }` — THE single error type for every Layer-1 method below (`fallible(proto::DepotError)`).
+- `ObjectEvent { bucket; key; kind; backend; size; sha256; priority = 5 }` — `kind` is `"put"` | `"deleted"`; `priority` `1` urgent, `5` scrub.
+- `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
+- `constitution DepotLaw { catalog_is_sealed; backends_are_sealed; router_is_sealed }` — groups `catalog_g`, `backends_g`, `router_g` are declared **locally in each adopting `main locus`**; `adopt DepotLaw;` BARE.
+
+Pure helpers (infallible, no state):
+- `fn validate_bucket_name(s: String) -> Bool` — `[a-z0-9-]`, 2..48 codepoints.
+- `fn validate_object_key(k: String) -> Bool` — 1..256 cp, no leading `/`, no empty/`..` segments, no `\`. (NUL unspellable in Hale String.)
+- `fn object_id(bucket: String, key: String) -> String` — `bucket + "/" + key`.
+- `fn sha256_hex(data: String) -> String` — lowercase hex (verified vs known vectors).
+
+`proto/` holds **ZERO loci** (no publishers, no `bus`) — replicator imports it freely.
+
+## 1. `catalog/` seam (CatalogDev)
+
+`import "../proto" as proto;` — MUST NOT touch `std::http::*` or `std::secret::*` (proven by gateway claims).
+
+```hale
+type JournalEntry {
+    kind: String;        // "create_bucket" | "patch_bucket" | "delete_bucket" | "put" | "delete"
+    target: String;      // bucket name or object id
+    delta_bytes: Int;    // +size on put (delta vs previous size on overwrite), -size on delete
+    at: Time;
+}
+
+@form(hashmap) locus BucketTable { capacity { pool entries of proto::BucketConfig indexed_by name; } }
+@form(hashmap) locus ObjectTable { capacity { pool entries of proto::ObjectMeta indexed_by id; } }
+@form(vec)     locus CatalogJournal { capacity { heap items of JournalEntry; } }
+
+@sealed locus BucketCatalog {
+    params {
+        data_file: String = "";
+        total_used: Int = 0;
+        total_limit: Int = 0;
+        buckets: BucketTable;
+        objects: ObjectTable;
+        journal: CatalogJournal;
+    }
+    // closure quota_non_negative (epoch tick) + on_failure restart policy in router
+
+    fn create_bucket(req: proto::CreateBucket) -> proto::BucketConfig fallible(proto::DepotError);
+    fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError);
+        // Conflict when shrinking max_bytes below current used_bytes; Conflict on duplicate create
+    fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError);
+    fn list_buckets(req: proto::Empty) -> proto::BucketList;                      // infallible, 0-arg api shape
+    fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError); // Conflict if non-empty
+    fn check_quota(bucket: String, key: String, new_size: Int) -> Int fallible(proto::DepotError);
+        // returns the NET byte delta (new_size, minus old size when overwriting);
+        // QuotaExceeded when used_bytes + delta > max_bytes OR total_used + delta > total_limit
+    fn record_put(meta: proto::ObjectMeta) -> () fallible(proto::DepotError);
+    fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectMeta fallible(proto::DepotError);
+    fn list_objects(req: proto::ObjectKeyReq) -> proto::ObjectList;               // infallible, 0-arg api shape
+    fn record_delete(bucket: String, key: String) -> () fallible(proto::DepotError);
+    fn stats(req: proto::Empty) -> proto::DepotStats;                             // infallible, 0-arg api shape
+}
+```
+
+Rules: atomic JSON save (`mkdir_all` + `.tmp` + `rename`), loaded in `birth()` when `data_file` non-empty;
+journal every mutation; `total_used` conserves `bytes_added - bytes_removed`.
+Tests: `catalog/tests/catalog_test.hl`, temp files under `/tmp` keyed by `std::process::pid()`, cleanup in `dissolve()`.
+
+## 2. `backends/` seam (BackendsDev)
+
+`import "../proto" as proto;`. All data-plane methods `fallible(proto::DepotError)`.
+
+```hale
+@sealed locus LocalFsBackend {
+    params { root_dir: String = "/tmp/depot-local"; }
+    fn healthy() -> Bool;                                                     // infallible
+    fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError); // returns sha256_hex
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
+    fn head_size(bucket: String, key: String) -> Int fallible(proto::DepotError);
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError); // STATEMENT-ONLY call: `b.remove(..) or fail ..;`
+}
+
+@sealed locus NasBackend {
+    params { mount_dir: String = ""; sentinel_file: String = ".depot-mounted"; }
+    fn healthy() -> Bool;   // len(mount_dir) > 0 && file_exists(mount_dir + "/" + sentinel_file)
+    fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError);
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError);
+    // EVERY data op: !healthy() -> fail proto::DepotError::BackendDown("nas mount unavailable")
+    // staging: <mount_dir>/.staging/<pid>-<seq>.tmp then rename (same-mount, no EXDEV)
+}
+
+@sealed locus S3Backend {
+    params {
+        endpoint: String = "";
+        region: String = "us-east-1";
+        access_key_id: String = "";
+        secret: std::secret::Credential = std::secret::Credential { vault: "depot-s3-secret" };
+    }
+    fn configured() -> Bool;   // len(endpoint) > 0 && len(access_key_id) > 0
+    fn healthy() -> Bool;      // == configured()
+    // PURE SigV4 helper (testable without network; secret passed as plain param, NOT revealed):
+    fn sigv4_auth_header(
+        method: String, host: String, path: String, query: String,
+        payload_sha256: String, amz_date: String, date_stamp: String,
+        region: String, access_key: String, secret_key: String,
+    ) -> String;
+        // -> "AWS4-HMAC-SHA256 Credential=<ak>/<stamp>/<region>/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=<64-hex>"
+    fn put(bucket: String, key: String, data: String, content_type: String) -> String fallible(proto::DepotError);
+    fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
+    fn remove(bucket: String, key: String) -> () fallible(proto::DepotError);
+    // !configured() -> fail proto::DepotError::BackendDown("s3 backend not configured")
+    // wire: std::http::ClientRequest via std::http::request(...); consume secret.reveal_text()
+    // ONLY in the same statement as the outbound headers build (single-statement wire rule)
+}
+```
+
+All backends validate via `proto::validate_bucket_name` / `proto::validate_object_key` first (`Invalid`).
+Tests: `backends/tests/backends_test.hl` — real LocalFs round-trip; Nas unmounted→`BackendDown` AND mounted round-trip;
+SigV4 determinism + `AWS4-HMAC-SHA256 ... Signature=<64 hex>` format (use a fake secret string via the pure helper).
+
+## 3. `router/` seam (Integrator)
+
+`import "../proto" as proto; import "../catalog" as catalog; import "../backends" as backends;`
+
+```hale
+@form(lru_cache, cap = 256) locus MetaCache { capacity { pool entries of proto::ObjectMeta indexed_by id; } }
+@form(lru_cache, cap = 256) locus IdemCache { capacity { pool entries of proto::ObjectKeyReq indexed_by idempotency_key; } }
+    // NOTE: for IdemCache, store a small record `type SeenPut { idempotency_key: String; object_id: String; }`
+    // (hashmap/lru `indexed_by` needs a String field on the stored record).
+
+@sealed locus StorageRouter {
+    params {
+        catalog: catalog::BucketCatalog;
+        local: backends::LocalFsBackend;
+        nas: backends::NasBackend;
+        s3: backends::S3Backend;
+        meta_cache: MetaCache;
+        idem: IdemCache;
+    }
+    bus { publish proto::ObjectChanged; }
+    on_failure(c: catalog::BucketCatalog, err: ClosureViolation) { restart(c) for 3; }
+
+    // ── api DepotApi surface (0-arg fns for no-path-param routes; req type for routed ones) ──
+    fn stats(req: proto::Empty) -> proto::DepotStats;
+    fn list_buckets(req: proto::Empty) -> proto::BucketList;
+    fn create_bucket(req: proto::CreateBucket) -> proto::BucketConfig fallible(proto::DepotError);
+    fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError);
+    fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError);
+    fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError);
+    fn list_objects(req: proto::ObjectKeyReq) -> proto::ObjectList;
+    fn put_object(req: proto::PutObjectReq) -> proto::ObjectMeta fallible(proto::DepotError);   // status 201
+    fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectResp fallible(proto::DepotError);
+    fn delete_object(req: proto::ObjectKeyReq) -> proto::Empty fallible(proto::DepotError);     // status 204
+}
+
+api DepotApi {
+    rpc StorageRouter::stats          at "GET /api/stats";
+    rpc StorageRouter::list_buckets   at "GET /api/buckets";
+    rpc StorageRouter::create_bucket  at "POST /api/buckets" status: 201;
+    rpc StorageRouter::get_bucket     at "GET /api/buckets/{name}";
+    rpc StorageRouter::patch_bucket   at "PATCH /api/buckets/{name}";
+    rpc StorageRouter::delete_bucket  at "DELETE /api/buckets/{name}" status: 204;
+    rpc StorageRouter::list_objects   at "GET /api/buckets/{name}/objects";
+    rpc StorageRouter::put_object     at "POST /api/objects" status: 201;
+    rpc StorageRouter::get_object     at "GET /api/objects/{bucket}/{key}";
+    rpc StorageRouter::delete_object  at "DELETE /api/objects/{bucket}/{key}" status: 204;
+}
+```
+
+Policy: route by bucket's `backend`; `catalog.check_quota` BEFORE backend write; verify `sha256_hex` on read;
+publish `proto::ObjectChanged <- ObjectEvent { .. }` after every successful put/delete (router is the ONE publisher).
+`PUT` path: `{bucket}/{key}` → `object_id` → MetaCache; delete invalidates.
+`GET /api/buckets/{name}/objects` maps `{name}` → `ObjectKeyReq { bucket: name, key: "" }` (list ignores key) — or
+have the Integrator adapt; keep the route string locked.
+
+Tests: `router/tests/router_test.hl` — in-process `StorageRouter { .. }` construction + direct method calls
+(no ports): LocalFs + Nas buckets, quota, idempotency duplicate → `Conflict`, cache invalidation, delete + 404.
+
+## 4. `gateway/` seam (Integrator) — Layer 2 binary #1
+
+`import "../proto" as proto; import "../catalog" as catalog; import "../backends" as backends; import "../router" as router;`
+
+- Local groups (constitution references these names — declare them HERE):
+  `group catalog_g = { catalog::BucketCatalog };`
+  `group backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend };`
+  `group router_g = { router::StorageRouter };`
+  `group edge_g = { DepotFallback };`
+  `group net_g = { std::http::* };`
+- `locus DepotFallback` with `@unbounded fn handle(req: std::http::Request) -> std::http::Response`
+  (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404). No catalog/backends access (claims prove it).
+- `main locus DepotGateway` claims (all six):
+  1. `adopt DepotLaw;` (BARE)
+  2. `edge_never_bypasses_router_to_backends: forbid reaches(edge_g, backends_g) avoiding router_g;`
+  3. `edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;`
+  4. `catalog_never_dials_http: forbid reaches(catalog_g, net_g);`
+  5. `edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));`
+  6. `one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;`
+- `params`: router, front, `bearer: std::api::NoBearer`, and
+  `web: api::Exposure = api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json, principals: self.bearer, anonymous: "public", fallback: self.front }, as: "web", receivers: { StorageRouter: self.router }, bound: 64, on_full: refuse);`
+- `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }`
+- `placement { router: cooperative(pool = work); web: cooperative(pool = edge) where async_io; front: cooperative(pool = edge) where async_io; }`
+  (NO `where async_io` on router — it does blocking `std::io::fs`!)
+- Gates: `Toolchain::verify ./gateway` (0 findings), `Toolchain::build ./gateway`.
+
+## 5. `replicator/` seam (ReplicatorDev) — Layer 2 binary #2
+
+`import "../proto" as proto;` ONLY — never catalog/ or backends/!
+
+```hale
+@form(heap) locus ReplicationQueue { capacity { heap jobs of proto::ObjectEvent ordered_by min priority; } }
+@form(ring_buffer, cap = 64) locus AuditRing { capacity { pool events of proto::ObjectEvent; } }
+
+@sealed locus Replicator {
+    params {
+        total_events: Int = 0;
+        put_events: Int = 0;
+        delete_events: Int = 0;
+        queued_jobs: Int = 0;
+        queue: ReplicationQueue;
+        ring: AuditRing;
+    }
+    bus { subscribe proto::ObjectChanged as on_object; }
+    fn on_object(ev: proto::ObjectEvent) { /* count, ring.push(ev) or discard; queue.push(ev) on "put" */ }
+}
+
+group rep_g = { Replicator };
+
+main locus ReplicatorWorker {
+    claims {
+        replicator_is_sealed: require sealed(all rep_g);
+        replicator_listens: require subscribes(some rep_g, topic proto::ObjectChanged);
+    }
+    params { rep: Replicator = Replicator { }; }
+    bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }
+    run() { while !self.draining { std::time::sleep(100ms); } }
+}
+fn main() { ReplicatorWorker { }; }
+```
+
+Gates: `Toolchain::verify ./replicator` (0 findings), `Toolchain::build ./replicator`.
+
+## 6. `fleet/` seam (Integrator) — Layer 3
+
+`import "../gateway" as gateway; import "../replicator" as replicator; import "../proto" as proto;`
+
+```hale
+fleet locus DepotFleet {
+    params { gw: gateway::DepotGateway; rep: replicator::ReplicatorWorker; }
+    placement { gw: replicas(1); rep: replicas(2); }
+    bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }
+    claims {
+        single_object_writer_across_fleet: count publishers(topic proto::ObjectChanged) == 1;
+        replicators_consume_events: require subscribes(some rep, topic proto::ObjectChanged);
+    }
+}
+```
+
+Gate: `hale fleet check ./fleet` (derived route `gw-0 -> rep-0, rep-1`). Socket path MUST be
+`/tmp/depot-events.sock` in all three `bindings` blocks.
+
+## 7. Hale gotchas already hit (all stages, don't re-litigate)
+
+1. **No `\u{...}` / `\xNN` escapes in Hale string literals** (lex errors). `\\` (escaped backslash) and `\"` ARE fine. Use codepoint checks (`cp_at` / `bytes_view.byte_at`) for control chars, never regex escapes.
+2. **`std::regex::matches(s, re)` is EXACT full-string match, and `std::regex::find` returned -1 even for plain literals in probing** — do NOT use `std::regex` for validation; use `cp_at` loops / `starts_with` / `split`.
+3. **Hale `String` is NUL-terminated**: a NUL byte truncates (`"a\0b"` constructed via Bytes reads back as `"a"`, len 1). NUL-in-key is unspellable — no runtime check needed.
+4. **`or fail X` only inside `fallible` fns**; test `main`s use `or raise` with a `fallible(JsonError)` helper (or value fallbacks like `or proto::BackendKind::LocalFs`).
+5. **Fallback values on cross-seed enums need the import prefix**: `or proto::BackendKind::LocalFs` (bare `BackendKind::LocalFs` is "not a type of this seed" in tests).
+6. **`fallible(A | B)` union syntax is rejected in fn signatures** (`parse error: expected ), got Pipe`) — pick one error type or nest.
+7. **`match` is an expression with `->`**; `matches e { ... }` postfix syntax does not parse.
+8. **`@form` loci: `.entries` (hashmap/lru), `.items` (vec), `.len()`, `push/set/insert` infallible, `get/remove/pop` fallible.** `bounded[T; N]`: `.count()`, `.push(v) or discard`.
+9. **`std::bytes::from_int(n)` yields ONE byte (low 8 bits)**, not a codepoint.
+10. **`std::crypto::sha256(Bytes) -> Bytes` (infallible), `std::hex::encode(Bytes) -> String` (infallible), `std::bytes::from_string(String) -> Bytes`** — that trio is `sha256_hex`.
+11. **`std::io::fs::mkdir` is single-level**; use the handbook `mkdir_all` pattern + `.tmp` + `rename` for atomic saves.
+12. **`std::secret::Credential::reveal_text()`**: consume in the SAME statement as the outbound wire write; never `let`-bind.
+13. **Tests print NOTHING to stdout on pass** (`eprintln` ok); isolate temp files by `std::process::pid()`; clean up in `dissolve()`.
+14. **`hale run` needs `fn main` in `main.hl` of the target dir**; `hale test`/`Toolchain::build` are the reliable runners.
