@@ -12,6 +12,7 @@
 // network loci and ride `cooperative(pool = edge) where async_io`.
 
 import "../proto" as proto;
+import "../policy" as policy;
 import "../catalog" as catalog;
 import "../backends" as backends;
 import "../router" as router;
@@ -58,31 +59,32 @@ locus DepotFallback {
     }
 }
 
-// ── Groups referenced by DepotLaw + the six claims (declared HERE, locally) ───
+// ── Local role-group bindings for the shared `policy/law.hl` constitution ─────
+// (`net_g` is imported from `../policy`; all architectural laws live in `policy/law.hl`.)
 
+/// All stateful domain loci inside the gateway binary.
+group domain_g = {
+    catalog::BucketCatalog,
+    backends::LocalFsBackend,
+    backends::NasBackend,
+    backends::S3Backend,
+    router::StorageRouter,
+};
+/// The metadata catalog locus.
 group catalog_g = { catalog::BucketCatalog };
+/// The storage backend drivers.
 group backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend };
+/// The single policy router mediating all edge traffic.
 group router_g = { router::StorageRouter };
+/// The unprivileged static HTTP edge fallback.
 group edge_g = { DepotFallback };
-group net_g = { std::http::* };
+/// Non-network domain loci forbidden from dialing outbound HTTP.
+group no_net_g = { catalog::BucketCatalog };
 
 main locus DepotGateway {
     claims {
-        // 1. Shared constitution (imported user constitutions are named BARE).
-        adopt DepotLaw;
-        // 2. The static edge may never reach a backend except through the router.
-        edge_never_bypasses_router_to_backends: forbid reaches(
-            edge_g,
-            backends_g
-        ) avoiding router_g;
-        // 3. ...nor reach the catalog except through the router.
-        edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;
-        // 4. The metadata catalog never dials HTTP outbound.
-        catalog_never_dials_http: forbid reaches(catalog_g, net_g);
-        // 5. The static edge never touches a secret.
-        edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
-        // 6. Exactly one publisher of ObjectChanged (the router).
-        one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;
+        // Shared constitution from `policy/law.hl` (extends `DepotBase` -> `std::law::Standard`).
+        adopt DepotGatewayLaw;
     }
 
     params {

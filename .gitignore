@@ -5,3 +5,5 @@ replicator/replicator
 .hale/
 bench/pinned/
 bench/work/
+bench/.work/
+.bench-work/

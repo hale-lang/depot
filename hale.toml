@@ -1,5 +1,22 @@
 [project]
 name = "depot"
 
+[claims]
+no_base = true
+
+[environments.depot]
+constitution = "DepotBase"
+entrypoints = ["gateway", "replicator"]
+
+[environments.recipes]
+entrypoints = [
+    "handbook/recipes/fleet/gateway",
+    "handbook/recipes/fleet/worker",
+    "handbook/recipes/rest_api",
+    "handbook/recipes/systems/app",
+    "handbook/recipes/tower/app",
+]
+source_only = true
+
 [fleets]
 local = "fleet"

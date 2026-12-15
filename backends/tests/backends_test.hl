@@ -161,11 +161,8 @@ fn main() {
     );
     let back = local.get("logs", "2026/app.log") or raise;
     std::test::assert_eq_str(back, "hello", "localfs get round-trip");
-    std::test::assert_eq_int(
-        local.head_size("logs", "2026/app.log") or - 1,
-        5,
-        "localfs head_size",
-    );
+    let lsz = local.head_size("logs", "2026/app.log") or - 1B;
+    std::test::assert(lsz == 5B, "localfs head_size");
     std::test::assert_eq_str(
         proto::sha256_hex(back),
         sha,
@@ -277,7 +274,8 @@ fn main() {
     let nsha = nas.put("media", "2026/pic.jpg", "nas payload") or raise;
     std::test::assert_eq_str(nsha, proto::sha256_hex("nas payload"), "nas put digest");
     std::test::assert_eq_str(nas.get("media", "2026/pic.jpg") or raise, "nas payload", "nas get");
-    std::test::assert_eq_int(nas.head_size("media", "2026/pic.jpg") or - 1, 11, "nas head_size");
+    let nsz = nas.head_size("media", "2026/pic.jpg") or - 1B;
+    std::test::assert(nsz == 11B, "nas head_size");
 
     // Same-mount staging: the .tmp lives under <mount>/.staging, and no .tmp
     // survives beside the object (the rename consumed it).

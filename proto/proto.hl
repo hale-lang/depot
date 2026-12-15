@@ -1,7 +1,28 @@
-// Layer 0 — PURE Σ-proto: types, distinct IDs, @wire_case enums, x?: T PATCH records,
-// topic ObjectChanged, constitution DepotLaw, and pure validation/SHA-256 helpers.
+// Layer 0 — PURE Σ-proto: types, units, distinct IDs, @wire_case enums, x?: T PATCH records,
+// topic ObjectChanged, and pure validation/SHA-256 helpers.
 // ZERO publishing loci — subscriber binaries (replicator/) import this seed without
 // pulling publisher declarations into their fleet topology!
+// Shared architectural constitutions live in `policy/law.hl`.
+
+// ── Compile-time units, quantities & bounded domain types ─────────────────────
+// Note: Hale's lexer reserves `0B`/`0b` for binary literals, so spell zero as
+// `0KiB` and positive quantities as `1B`, `4KiB`, `100MiB` (or `len(s) * 1B`).
+
+unit B;
+unit KiB = 1024 B;
+unit MiB = 1024 KiB;
+unit GiB = 1024 MiB;
+
+/// Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete
+/// deltas and encodes as a plain JSON integer on the wire).
+type ByteCount = quantity Int in B;
+
+/// Non-negative bucket / object counter (audited by `hale check --units`, fits in u32).
+type ItemCount = Int { range: 0..1_000_000_000; }
+
+/// Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;
+/// fits in u8 and rejects out-of-range values automatically during JSON decode).
+type PriorityLevel = Int { range: 1..=10; }
 
 // ── Wire enums (auto parse/name/variants/index) ────────────────────────────────
 
@@ -19,9 +40,9 @@ type BucketConfig {
     name: String `json:"name"`;
     storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
     backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
-    max_bytes: Int = 104857600 `json:"max_bytes"`;
-    used_bytes: Int = 0 `json:"used_bytes"`;
-    object_count: Int = 0 `json:"object_count"`;
+    max_bytes: ByteCount = 100MiB `json:"max_bytes"`;
+    used_bytes: ByteCount = 0KiB `json:"used_bytes"`;
+    object_count: ItemCount = 0 `json:"object_count"`;
     created_at: Time `json:"created_at"`;
     updated_at: Time `json:"updated_at"`;
 }
@@ -30,14 +51,14 @@ type CreateBucket {
     name: String `json:"name"`;
     storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
     backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
-    max_bytes: Int = 104857600 `json:"max_bytes"`;
+    max_bytes: ByteCount = 100MiB `json:"max_bytes"`;
 }
 
 type PatchBucket {
     name: String `json:"name"`;
     storage_class?: StorageClass;
     backend?: BackendKind;
-    max_bytes?: Int;
+    max_bytes?: ByteCount;
 }
 
 type BucketKey {
@@ -48,7 +69,7 @@ type ObjectMeta {
     id: String `json:"id"`;
     bucket: String `json:"bucket"`;
     key: String `json:"key"`;
-    size: Int `json:"size"`;
+    size: ByteCount `json:"size"`;
     sha256: String `json:"sha256"`;
     content_type: String `json:"content_type"`;
     backend: BackendKind `json:"backend"`;
@@ -75,20 +96,20 @@ type ObjectResp {
 }
 
 type BucketList {
-    total: Int `json:"total"`;
+    total: ItemCount `json:"total"`;
     buckets: bounded[BucketConfig; 64] `json:"buckets"`;
 }
 
 type ObjectList {
     bucket: String `json:"bucket"`;
-    total: Int `json:"total"`;
+    total: ItemCount `json:"total"`;
     objects: bounded[ObjectMeta; 256] `json:"objects"`;
 }
 
 type DepotStats {
-    buckets: Int `json:"buckets"`;
-    objects: Int `json:"objects"`;
-    total_bytes: Int `json:"total_bytes"`;
+    buckets: ItemCount `json:"buckets"`;
+    objects: ItemCount `json:"objects"`;
+    total_bytes: ByteCount `json:"total_bytes"`;
     local_ok: Bool `json:"local_ok"`;
     nas_ok: Bool `json:"nas_ok"`;
     s3_configured: Bool `json:"s3_configured"`;
@@ -112,22 +133,15 @@ type ObjectEvent {
     key: String `json:"key"`;
     kind: String `json:"kind"`;
     backend: BackendKind `json:"backend"`;
-    size: Int `json:"size"`;
+    size: ByteCount `json:"size"`;
     sha256: String `json:"sha256"`;
-    priority: Int = 5 `json:"priority"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    target_delay: Duration = 5s `json:"target_delay"`;
 }
 
 topic ObjectChanged {
     payload: ObjectEvent;
     subject: "depot.object.changed";
-}
-
-// ── Shared constitution (adopted BARE by gateway + fleet; groups declared locally) ──
-
-constitution DepotLaw {
-    catalog_is_sealed: require sealed(all catalog_g);
-    backends_are_sealed: require sealed(all backends_g);
-    router_is_sealed: require sealed(all router_g);
 }
 
 // ── Pure validation & hashing helpers (no state, no lifecycle) ─────────────────

@@ -1,7 +1,7 @@
 // Layer 1: @sealed BucketCatalog — bucket & object metadata, quotas, journal and
 // atomic JSON persistence. Imports ONLY ../proto (Layer 0).
-// NEVER touches std::http::* or std::secret::* — proven by the gateway claim
-// `catalog_never_dials_http: forbid reaches(catalog_g, net_g);`.
+// NEVER touches std::http::* or std::secret::* — proven by `policy/law.hl`
+// (`isolated_never_dials_http` in `DepotBase`).
 
 import "../proto" as proto;
 
@@ -10,16 +10,16 @@ import "../proto" as proto;
 type JournalEntry {
     kind: String `json:"kind"`; // "create_bucket" | "patch_bucket" | "delete_bucket" | "put" | "delete"
     target: String `json:"target"`; // bucket name, or canonical object id
-    delta_bytes: Int `json:"delta_bytes"`; // net bytes: +delta on put, -size on delete, 0 on bucket ops
+    delta_bytes: proto::ByteCount `json:"delta_bytes"`; // net bytes: +delta on put, -size on delete, 0KiB on bucket ops
     at: Time `json:"at"`;
 }
 
 // ── Persistence snapshot: the exact JSON written atomically to `data_file` ────
 
 type CatalogSnapshot {
-    total_used: Int = 0 `json:"total_used"`;
-    bytes_added: Int = 0 `json:"bytes_added"`;
-    bytes_removed: Int = 0 `json:"bytes_removed"`;
+    total_used: proto::ByteCount = 0KiB `json:"total_used"`;
+    bytes_added: proto::ByteCount = 0KiB `json:"bytes_added"`;
+    bytes_removed: proto::ByteCount = 0KiB `json:"bytes_removed"`;
     buckets: bounded[proto::BucketConfig; 64] `json:"buckets"`;
     objects: bounded[proto::ObjectMeta; 1024] `json:"objects"`;
 }
@@ -71,13 +71,13 @@ fn mkdir_all(dir: String) {
 locus BucketCatalog {
     params {
         data_file: String = "";
-        total_used: Int = 0;
-        total_limit: Int = 0;
-        // Conservation ledger: every put adds `delta` to `bytes_added` (delta > 0)
-        // or `bytes_removed` (delta < 0); every delete adds to `bytes_removed`.
+        total_used: proto::ByteCount = 0KiB;
+        total_limit: proto::ByteCount = 0KiB;
+        // Conservation ledger: every put adds `delta` to `bytes_added` (delta > 0KiB)
+        // or `bytes_removed` (delta < 0KiB); every delete adds to `bytes_removed`.
         // The closure below proves `total_used == bytes_added - bytes_removed`.
-        bytes_added: Int = 0;
-        bytes_removed: Int = 0;
+        bytes_added: proto::ByteCount = 0KiB;
+        bytes_removed: proto::ByteCount = 0KiB;
         buckets: BucketTable = BucketTable { };
         objects: ObjectTable = ObjectTable { };
         journal: CatalogJournal = CatalogJournal { };
@@ -89,7 +89,7 @@ locus BucketCatalog {
     // router's `on_failure(catalog, err: ClosureViolation) { restart(c) for 3; }`
     // turns into a supervised restart instead of silent quota drift.
     closure quota_conserved {
-        self.total_used ~~ self.bytes_added - self.bytes_removed within 0;
+        self.total_used ~~ self.bytes_added - self.bytes_removed within 0KiB;
         epoch tick;
     }
 
@@ -149,7 +149,7 @@ locus BucketCatalog {
     }
 
     /// Record one journal entry (in-memory audit trail of every mutation).
-    fn journalize(kind: String, target: String, delta: Int) {
+    fn journalize(kind: String, target: String, delta: proto::ByteCount) {
         self.journal.push(JournalEntry {
             kind: kind,
             target: target,
@@ -164,7 +164,7 @@ locus BucketCatalog {
         if !proto::validate_bucket_name(req.name) {
             fail proto::DepotError::Invalid("bucket name must be 2..48 chars of [a-z0-9-]");
         }
-        if req.max_bytes <= 0 {
+        if req.max_bytes <= 0KiB {
             fail proto::DepotError::Invalid("max_bytes must be positive");
         }
         if self.buckets.has(req.name) {
@@ -176,13 +176,13 @@ locus BucketCatalog {
             storage_class: req.storage_class,
             backend: req.backend,
             max_bytes: req.max_bytes,
-            used_bytes: 0,
+            used_bytes: 0KiB,
             object_count: 0,
             created_at: now,
             updated_at: now,
         };
         self.buckets.set(cfg);
-        self.journalize("create_bucket", req.name, 0);
+        self.journalize("create_bucket", req.name, 0KiB);
         self.save() or raise;
         return cfg;
     }
@@ -198,7 +198,7 @@ locus BucketCatalog {
             cur.backend = req.backend;
         }
         if req.has_max_bytes {
-            if req.max_bytes <= 0 {
+            if req.max_bytes <= 0KiB {
                 fail proto::DepotError::Invalid("max_bytes must be positive");
             }
             if req.max_bytes < cur.used_bytes {
@@ -208,7 +208,7 @@ locus BucketCatalog {
         }
         cur.updated_at = std::time::current();
         self.buckets.set(cur);
-        self.journalize("patch_bucket", req.name, 0);
+        self.journalize("patch_bucket", req.name, 0KiB);
         self.save() or raise;
         return cur;
     }
@@ -219,7 +219,7 @@ locus BucketCatalog {
 
     @bounded_by(buckets)
     fn list_buckets(req: proto::Empty) -> proto::BucketList {
-        let mut out = proto::BucketList { total: self.buckets.len() };
+        let mut out = proto::BucketList { total: proto::ItemCount(self.buckets.len()) or clamp };
         for b in self.buckets.entries {
             out.buckets.push(b) or discard;
         }
@@ -230,33 +230,37 @@ locus BucketCatalog {
         let cur = self.buckets.get(req.name) or fail proto::DepotError::NotFound(
             "bucket not found",
         );
-        if cur.object_count > 0 || cur.used_bytes > 0 {
+        if cur.object_count > 0 || cur.used_bytes > 0KiB {
             fail proto::DepotError::Conflict("bucket is not empty");
         }
         self.buckets.remove(req.name) or fail proto::DepotError::NotFound("bucket not found");
-        self.journalize("delete_bucket", req.name, 0);
+        self.journalize("delete_bucket", req.name, 0KiB);
         self.save() or raise;
         return proto::Empty { };
     }
 
     // ── Quota gate ────────────────────────────────────────────────────────────
 
-    /// Returns the NET byte delta for storing `key` at `new_size` (0 when the stored
+    /// Returns the NET byte delta for storing `key` at `new_size` (0KiB when the stored
     /// object is replaced at the same size; negative when it shrinks).
     /// QuotaExceeded when the bucket or the global limit would be crossed.
-    fn check_quota(bucket: String, key: String, new_size: Int) -> Int fallible(proto::DepotError) {
+    fn check_quota(
+        bucket: String,
+        key: String,
+        new_size: proto::ByteCount
+    ) -> proto::ByteCount fallible(proto::DepotError) {
         if !proto::validate_bucket_name(bucket) {
             fail proto::DepotError::Invalid("invalid bucket name");
         }
         if !proto::validate_object_key(key) {
             fail proto::DepotError::Invalid("invalid object key");
         }
-        if new_size < 0 {
+        if new_size < 0KiB {
             fail proto::DepotError::Invalid("size must be non-negative");
         }
         let b = self.buckets.get(bucket) or fail proto::DepotError::NotFound("bucket not found");
         let id = proto::object_id(bucket, key);
-        let mut old_size = 0;
+        let mut old_size: proto::ByteCount = 0KiB;
         if self.objects.has(id) {
             let prev = self.objects.get(id) or fail proto::DepotError::Internal(
                 "object table read failed",
@@ -267,10 +271,10 @@ locus BucketCatalog {
         if b.used_bytes + delta > b.max_bytes {
             fail proto::DepotError::QuotaExceeded("bucket quota exceeded");
         }
-        if self.total_limit > 0 && self.total_used + delta > self.total_limit {
+        if self.total_limit > 0KiB && self.total_used + delta > self.total_limit {
             fail proto::DepotError::QuotaExceeded("catalog quota exceeded");
         }
-        if self.total_used + delta < 0 {
+        if self.total_used + delta < 0KiB {
             fail proto::DepotError::Internal("quota accounting would go negative");
         }
         return delta;
@@ -285,7 +289,7 @@ locus BucketCatalog {
         let mut b = self.buckets.get(meta.bucket) or fail proto::DepotError::NotFound(
             "bucket not found",
         );
-        let mut old_size = 0;
+        let mut old_size: proto::ByteCount = 0KiB;
         let mut is_new = true;
         if self.objects.has(meta.id) {
             let prev = self.objects.get(meta.id) or fail proto::DepotError::Internal(
@@ -295,21 +299,21 @@ locus BucketCatalog {
             is_new = false;
         }
         let delta = meta.size - old_size;
-        if self.total_used + delta < 0 {
+        if self.total_used + delta < 0KiB {
             fail proto::DepotError::Internal("byte accounting would go negative");
         }
         if is_new {
-            b.object_count = b.object_count + 1;
+            b.object_count = proto::ItemCount(Int(b.object_count) + 1) or clamp;
         }
         b.used_bytes = b.used_bytes + delta;
         b.updated_at = std::time::current();
         self.objects.set(meta);
         self.buckets.set(b);
         self.total_used = self.total_used + delta;
-        if delta > 0 {
+        if delta > 0KiB {
             self.bytes_added = self.bytes_added + delta;
         }
-        if delta < 0 {
+        if delta < 0KiB {
             self.bytes_removed = self.bytes_removed - delta;
         }
         self.journalize("put", meta.id, delta);
@@ -327,7 +331,7 @@ locus BucketCatalog {
         for m in self.objects.entries {
             if m.bucket == req.bucket {
                 out.objects.push(m) or discard;
-                out.total = out.total + 1;
+                out.total = proto::ItemCount(Int(out.total) + 1) or clamp;
             }
         }
         return out;
@@ -339,12 +343,12 @@ locus BucketCatalog {
         let mut b = self.buckets.get(bucket) or fail proto::DepotError::NotFound(
             "bucket not found",
         );
-        if self.total_used - meta.size < 0 {
+        if self.total_used - meta.size < 0KiB {
             fail proto::DepotError::Internal("byte accounting would go negative");
         }
         self.objects.remove(id) or fail proto::DepotError::NotFound("object not found");
         b.used_bytes = b.used_bytes - meta.size;
-        b.object_count = b.object_count - 1;
+        b.object_count = proto::ItemCount(Int(b.object_count) - 1) or clamp;
         b.updated_at = std::time::current();
         self.buckets.set(b);
         self.total_used = self.total_used - meta.size;
@@ -360,8 +364,8 @@ locus BucketCatalog {
         // `local_ok` reports that the metadata file itself is reachable.
         let local_ok = len(self.data_file) == 0 || std::io::fs::file_exists(self.data_file);
         return proto::DepotStats {
-            buckets: self.buckets.len(),
-            objects: self.objects.len(),
+            buckets: proto::ItemCount(self.buckets.len()) or clamp,
+            objects: proto::ItemCount(self.objects.len()) or clamp,
             total_bytes: self.total_used,
             local_ok: local_ok,
             nas_ok: false,
@@ -369,19 +373,19 @@ locus BucketCatalog {
         };
     }
 
-    fn journal_len() -> Int {
-        return self.journal.len();
+    fn journal_len() -> proto::ItemCount {
+        return proto::ItemCount(self.journal.len()) or clamp;
     }
 
     fn journal_at(i: Int) -> JournalEntry fallible(proto::DepotError) {
         return self.journal.get(i) or fail proto::DepotError::NotFound("journal entry not found");
     }
 
-    fn total_used_bytes() -> Int {
+    fn total_used_bytes() -> proto::ByteCount {
         return self.total_used;
     }
 
-    fn object_count() -> Int {
-        return self.objects.len();
+    fn object_count() -> proto::ItemCount {
+        return proto::ItemCount(self.objects.len()) or clamp;
     }
 }

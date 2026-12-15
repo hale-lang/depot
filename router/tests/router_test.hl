@@ -26,7 +26,7 @@ fn dummy_meta() -> proto::ObjectMeta {
         id: "",
         bucket: "",
         key: "",
-        size: 0,
+        size: 0KiB,
         sha256: "",
         content_type: "",
         backend: proto::BackendKind::LocalFs,
@@ -61,10 +61,10 @@ fn main() {
         name: "media",
         storage_class: proto::StorageClass::Hot,
         backend: proto::BackendKind::LocalFs,
-        max_bytes: 1000,
+        max_bytes: 1000B,
     }) or raise;
     std::test::assert_eq_str(media.name, "media", "created bucket name");
-    std::test::assert_eq_int(media.used_bytes, 0, "fresh bucket used_bytes");
+    std::test::assert(media.used_bytes == 0KiB, "fresh bucket used_bytes");
 
     // ── LocalFs put/get round-trip + SHA-256 ──────────────────────────────────
     let m1 = r.put_object(proto::PutObjectReq {
@@ -73,14 +73,14 @@ fn main() {
         content_type: "text/plain",
         body: "hello",
     }) or raise;
-    std::test::assert_eq_int(m1.size, 5, "put size");
+    std::test::assert(m1.size == 5B, "put size");
     std::test::assert_eq_str(m1.sha256, proto::sha256_hex("hello"), "put sha256");
     std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
     std::test::assert(proto::BackendKind::name(m1.backend) == "local_fs", "routed to local_fs");
 
     // MetaCache: a fresh router (cold cache) reads through to the catalog first
     // (miss) and hits the cache on the second read.
-    std::test::assert_eq_int(r.cache_miss_count(), 0, "no misses before cold read");
+    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "no misses before cold read");
     let cold = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
         local: backends::LocalFsBackend { root_dir: root },
@@ -89,12 +89,12 @@ fn main() {
     };
     let got0 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
     std::test::assert_eq_str(got0.body, "hello", "cold read body");
-    std::test::assert_eq_int(cold.cache_miss_count(), 1, "first read misses MetaCache");
-    std::test::assert_eq_int(cold.cache_hit_count(), 0, "first read not a hit");
+    std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "first read misses MetaCache");
+    std::test::assert_eq_int(Int(cold.cache_hit_count()), 0, "first read not a hit");
     let got2 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
     std::test::assert_eq_str(got2.body, "hello", "second read body");
-    std::test::assert_eq_int(cold.cache_hit_count(), 1, "second read hits MetaCache");
-    std::test::assert_eq_int(cold.cache_miss_count(), 1, "second read adds no miss");
+    std::test::assert_eq_int(Int(cold.cache_hit_count()), 1, "second read hits MetaCache");
+    std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "second read adds no miss");
 
     // ── Idempotency key: duplicate → Conflict ─────────────────────────────────
     let idem = r.put_object(proto::PutObjectReq {
@@ -104,8 +104,8 @@ fn main() {
         body: "world",
         idempotency_key: "idem-1",
     }) or raise;
-    std::test::assert_eq_int(idem.size, 5, "idempotent put size");
-    std::test::assert_eq_int(r.idem_len(), 1, "one idempotency entry");
+    std::test::assert(idem.size == 5B, "idempotent put size");
+    std::test::assert_eq_int(Int(r.idem_len()), 1, "one idempotency entry");
     let mut dup_kind = "ok";
     let _dup = r.put_object(proto::PutObjectReq {
         bucket: "media",
@@ -118,19 +118,19 @@ fn main() {
         dummy_meta()
     };
     std::test::assert_eq_str(dup_kind, "conflict", "duplicate idempotency key is a Conflict");
-    std::test::assert_eq_int(r.idem_len(), 1, "rejected duplicate does not grow the cache");
+    std::test::assert_eq_int(Int(r.idem_len()), 1, "rejected duplicate does not grow the cache");
 
     // ── Quota gate + overwrite delta math ─────────────────────────────────────
     r.create_bucket(proto::CreateBucket {
         name: "tiny",
         storage_class: proto::StorageClass::Warm,
         backend: proto::BackendKind::LocalFs,
-        max_bytes: 10,
+        max_bytes: 10B,
     }) or raise;
     let tx = r.put_object(proto::PutObjectReq {
         bucket: "tiny", key: "x", content_type: "text/plain", body: "123456",
     }) or raise;
-    std::test::assert_eq_int(tx.size, 6, "tiny first put size");
+    std::test::assert(tx.size == 6B, "tiny first put size");
     let mut over_kind = "ok";
     let _over = r.put_object(proto::PutObjectReq {
         bucket: "tiny", key: "y", content_type: "text/plain", body: "abcdef",
@@ -143,24 +143,24 @@ fn main() {
     let shrink = r.put_object(proto::PutObjectReq {
         bucket: "tiny", key: "x", content_type: "text/plain", body: "1234",
     }) or raise;
-    std::test::assert_eq_int(shrink.size, 4, "overwrite size");
+    std::test::assert(shrink.size == 4B, "overwrite size");
     let tiny = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
-    std::test::assert_eq_int(tiny.used_bytes, 4, "overwrite nets delta (-2)");
-    std::test::assert_eq_int(tiny.object_count, 1, "overwrite does not add an object");
-    // Overwrite at a larger size stays within the cap (4 -> 9).
+    std::test::assert(tiny.used_bytes == 4B, "overwrite nets delta (-2B)");
+    std::test::assert_eq_int(Int(tiny.object_count), 1, "overwrite does not add an object");
+    // Overwrite at a larger size stays within the cap (4B -> 9B).
     let grow = r.put_object(proto::PutObjectReq {
         bucket: "tiny", key: "x", content_type: "text/plain", body: "123456789",
     }) or raise;
-    std::test::assert_eq_int(grow.size, 9, "grown overwrite size");
+    std::test::assert(grow.size == 9B, "grown overwrite size");
     let tiny2 = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
-    std::test::assert_eq_int(tiny2.used_bytes, 9, "grow nets delta (+5)");
+    std::test::assert(tiny2.used_bytes == 9B, "grow nets delta (+5B)");
 
     // ── Nas routing: mounted share ────────────────────────────────────────────
     r.create_bucket(proto::CreateBucket {
         name: "share",
         storage_class: proto::StorageClass::Cold,
         backend: proto::BackendKind::Nas,
-        max_bytes: 4096,
+        max_bytes: 4KiB,
     }) or raise;
     let nm = r.put_object(proto::PutObjectReq {
         bucket: "share", key: "docs/report.txt", content_type: "text/plain", body: "nas payload",
@@ -185,7 +185,7 @@ fn main() {
         name: "deadshare",
         storage_class: proto::StorageClass::Cold,
         backend: proto::BackendKind::Nas,
-        max_bytes: 4096,
+        max_bytes: 4KiB,
     }) or raise;
     let mut down_kind = "ok";
     let _down = rd.put_object(proto::PutObjectReq {
@@ -209,7 +209,7 @@ fn main() {
         name: "cloud",
         storage_class: proto::StorageClass::Hot,
         backend: proto::BackendKind::S3,
-        max_bytes: 4096,
+        max_bytes: 4KiB,
     }) or raise;
     let mut s3_kind = "ok";
     let _s3 = rd.put_object(proto::PutObjectReq {
@@ -222,7 +222,7 @@ fn main() {
 
     // ── Stats compose real backend liveness ───────────────────────────────────
     let st = r.stats(proto::Empty { });
-    std::test::assert_eq_int(st.buckets, 3, "stats bucket count");
+    std::test::assert_eq_int(Int(st.buckets), 3, "stats bucket count");
     std::test::assert(st.local_ok, "local backend healthy");
     std::test::assert(st.nas_ok, "mounted nas healthy");
     std::test::assert(!st.s3_configured, "s3 not configured");
@@ -231,15 +231,15 @@ fn main() {
 
     // ── list_objects (BucketKey adapter) + list_buckets ───────────────────────
     let objs = r.list_objects(proto::BucketKey { name: "tiny" });
-    std::test::assert_eq_int(objs.total, 1, "tiny has one object");
+    std::test::assert_eq_int(Int(objs.total), 1, "tiny has one object");
     let all = r.list_buckets(proto::Empty { });
-    std::test::assert_eq_int(all.total, 3, "list_buckets total");
+    std::test::assert_eq_int(Int(all.total), 3, "list_buckets total");
 
     // ── patch_bucket: cannot shrink below used_bytes ──────────────────────────
     let mut patch_kind = "ok";
     let _patched = r.patch_bucket(proto::PatchBucket {
         name: "tiny",
-        max_bytes: 5,
+        max_bytes: 5B,
     }) or {
         patch_kind = tag_of(err);
         proto::BucketConfig {
@@ -251,9 +251,9 @@ fn main() {
     std::test::assert_eq_str(patch_kind, "conflict", "shrink below used_bytes → Conflict");
     let grown = r.patch_bucket(proto::PatchBucket {
         name: "tiny",
-        max_bytes: 50,
+        max_bytes: 50B,
     }) or raise;
-    std::test::assert_eq_int(grown.max_bytes, 50, "patch grew max_bytes");
+    std::test::assert(grown.max_bytes == 50B, "patch grew max_bytes");
 
     // ── delete_bucket: non-empty → Conflict ───────────────────────────────────
     let mut del_kind = "ok";
@@ -264,7 +264,7 @@ fn main() {
     std::test::assert_eq_str(del_kind, "conflict", "non-empty bucket delete → Conflict");
 
     // ── Delete + 404 + cache invalidation ─────────────────────────────────────
-    let misses_before = r.cache_miss_count();
+    let misses_before = Int(r.cache_miss_count());
     r.delete_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
     let mut gone_kind = "ok";
     let _gone = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
@@ -273,7 +273,7 @@ fn main() {
     };
     std::test::assert_eq_str(gone_kind, "not_found", "deleted object → 404");
     std::test::assert_eq_int(
-        r.cache_miss_count(),
+        Int(r.cache_miss_count()),
         misses_before + 1,
         "delete invalidated the MetaCache entry",
     );

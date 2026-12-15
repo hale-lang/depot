@@ -1,20 +1,22 @@
-# `depot` — Unified Object Storage Gateway in Hale 0.41 (`LocalFs` + `NAS` + `S3`)
+# `depot` — Unified Object Storage Gateway in Hale 0.45 (`LocalFs` + `NAS` + `S3`)
 
-**Goal:** Build **Depot**, a real, idiomatic multi-seed + multi-binary Hale 0.41 object storage gateway that unifies **local drives (`LocalFs`)**, **mounted NAS shares (`Nas`)**, and **S3-compatible object stores (`S3`)** behind one canonical systems API and policy router — with compiler-proven architectural laws (`constitution`, `claims`, `@sealed`, `closure`, `fleet locus`).
+**Goal:** Build **Depot**, a real, idiomatic multi-seed + multi-binary Hale 0.45 object storage gateway that unifies **local drives (`LocalFs`)**, **mounted NAS shares (`Nas`)**, and **S3-compatible object stores (`S3`)** behind one canonical systems API and policy router — with compile-time unit types (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`) and a **single shared constitution** (`policy/law.hl` + `hale.toml` `--matrix`).
 
-> **Handbook:** Every engineer on this repo has the **Hale Agent Handbook (v2.2)** in `handbook/` (`handbook/HANDBOOK.md`, `handbook/topics/*.md`, `handbook/recipes/tower/`, `handbook/recipes/fleet/`). Read ONLY the relevant handbook nodes and use **`Toolchain::doc`** for exact stdlib signatures (`std::crypto`, `std::hex`, `std::io::fs`, `std::http`, `std::secret`, `std::bytes`, etc.). Always use **`Toolchain::check`**, **`Toolchain::verify`**, **`Toolchain::test`**, **`Toolchain::build`**, and **`Toolchain::fmt`** — avoid shell `hale` calls (only `hale fleet check ./fleet` needs `Ops::exec`).
+> **Single Source of Truth for Architectural Laws:** Do NOT copy architectural claims into prose or inline binary blocks — every law is declared once in [`policy/law.hl`](./policy/law.hl) (`hale doc ./policy`) and enforced across every binary entrypoint via [`hale.toml`](./hale.toml) (`hale check --matrix .`).
+> **Handbook:** Every engineer on this repo has the **Hale Agent Handbook (v3.1)** in `handbook/` (`handbook/HANDBOOK.md`, `handbook/topics/*.md`, `handbook/recipes/`). Read ONLY the relevant handbook nodes and use **`Toolchain::doc`** for exact stdlib signatures. Always use **`Toolchain::check`**, **`Toolchain::verify`**, **`Toolchain::test`**, **`Toolchain::build`**, and **`Toolchain::fmt`**.
 
 ---
 
 ## Architecture (`%DESIGN v1` Layered Multi-Binary Tower)
 
 ```text
-Layer 0 (pure Σ-proto):  proto/        Types, distinct IDs, @wire_case enums, x?: T, topic ObjectChanged, constitution DepotLaw
-Layer 1 (domain Σ):      catalog/      @sealed BucketCatalog (@form(hashmap), @form(vec) journal, closure quota_valid, atomic save)
+Layer 0 (pure Σ-proto):  proto/        Compile-time units (`ByteCount`), bounded ranges (`ItemCount`, `PriorityLevel`), `@wire_case` enums, `x?: T`, `topic ObjectChanged`
+                         policy/       Shared constitutions (`DepotBase extends std::law::Standard` -> `DepotGatewayLaw`, `DepotReplicatorLaw`) + `net_g`
+Layer 1 (domain Σ):      catalog/      @sealed BucketCatalog (@form(hashmap), @form(vec) journal, `ByteCount` conservation closure, atomic save)
                          backends/     @sealed LocalFsBackend, @sealed NasBackend (mount sentinel + same-mount .tmp), @sealed S3Backend (SigV4 + std::secret::Credential)
                          router/       @sealed StorageRouter (@form(lru_cache), policy routing, quota gate, bus publisher, api DepotApi)
-Layer 2 (binaries ⊥):    gateway/      main locus DepotGateway (adopt DepotLaw, avoiding router_g, http::Rest + fallback: S3 data plane, unix bus binding)
-                         replicator/   main locus ReplicatorWorker (@form(heap) mirror/scrub queue, @form(ring_buffer) audit trail, unix bus binding)
+Layer 2 (binaries ⊥):    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:, unix bus binding)
+                         replicator/   main locus ReplicatorWorker (`adopt DepotReplicatorLaw`, @form(heap) `Duration` queue, @form(ring_buffer) audit trail, unix bus binding)
 Layer 3 (Multi-Σ):       fleet/        fleet locus DepotFleet (composes gateway + replicator over unix route, verified by `hale fleet check ./fleet`)
 ```
 
@@ -24,27 +26,28 @@ Layer 3 (Multi-Σ):       fleet/        fleet locus DepotFleet (composes gateway
 
 ### 1. `proto/` (Layer 0 — PURE `Σ-proto` ONLY! NO publishing loci!)
 Keep `proto/` free of publishing loci so subscriber binaries (`replicator/`) importing `proto/` never pull publisher declarations into their fleet topology!
+- **Compile-time units & bounded types (no raw `Int` for domain quantities/counts/priorities):**
+  - `unit B; unit KiB = 1024 B; unit MiB = 1024 KiB; unit GiB = 1024 MiB; type ByteCount = quantity Int in B;` (`0KiB` for zero bytes; `100MiB` default quota).
+  - `type ItemCount = Int { range: 0..1_000_000_000; }` (`fits in: u32`).
+  - `type PriorityLevel = Int { range: 1..=10; }` (`fits in: u8`, validated automatically on JSON decode).
 - `BackendKind`: `@wire_case(snake) type BackendKind = enum { LocalFs, Nas, S3 };`
 - `StorageClass`: `@wire_case(snake) type StorageClass = enum { Hot, Warm, Cold };`
-- `BucketConfig`: `name: String`, `storage_class: StorageClass = StorageClass::Hot`, `backend: BackendKind = BackendKind::LocalFs`, `max_bytes: Int = 104857600`, `used_bytes: Int = 0`, `object_count: Int = 0`, `created_at: Time`, `updated_at: Time`.
-- `CreateBucket`: `name: String`, `storage_class: StorageClass = StorageClass::Hot`, `backend: BackendKind = BackendKind::LocalFs`, `max_bytes: Int = 104857600`.
-- `PatchBucket`: `name: String`, `storage_class?: StorageClass`, `backend?: BackendKind`, `max_bytes?: Int`.
+- `BucketConfig`: `name: String`, `storage_class: StorageClass = StorageClass::Hot`, `backend: BackendKind = BackendKind::LocalFs`, `max_bytes: ByteCount = 100MiB`, `used_bytes: ByteCount = 0KiB`, `object_count: ItemCount = 0`, `created_at: Time`, `updated_at: Time`.
+- `CreateBucket`: `name: String`, `storage_class: StorageClass = StorageClass::Hot`, `backend: BackendKind = BackendKind::LocalFs`, `max_bytes: ByteCount = 100MiB`.
+- `PatchBucket`: `name: String`, `storage_class?: StorageClass`, `backend?: BackendKind`, `max_bytes?: ByteCount`.
 - `BucketKey`: `name: String`.
-- `ObjectMeta`: `id: String` (canonical `"<bucket>/<key>"`), `bucket: String`, `key: String`, `size: Int`, `sha256: String`, `content_type: String`, `backend: BackendKind`, `created_at: Time`, `updated_at: Time`.
+- `ObjectMeta`: `id: String` (canonical `"<bucket>/<key>"`), `bucket: String`, `key: String`, `size: ByteCount`, `sha256: String`, `content_type: String`, `backend: BackendKind`, `created_at: Time`, `updated_at: Time`.
 - `PutObjectReq`: `bucket: String`, `key: String`, `content_type: String = "application/octet-stream"`, `body: String`, `idempotency_key?: String`.
 - `ObjectKeyReq`: `bucket: String`, `key: String`.
 - `ObjectResp`: `meta: ObjectMeta`, `body: String`.
-- `BucketList`: `total: Int`, `buckets: bounded[BucketConfig; 64]`.
-- `ObjectList`: `bucket: String`, `total: Int`, `objects: bounded[ObjectMeta; 256]`.
-- `DepotStats`: `buckets: Int`, `objects: Int`, `total_bytes: Int`, `local_ok: Bool`, `nas_ok: Bool`, `s3_configured: Bool`.
+- `BucketList`: `total: ItemCount`, `buckets: bounded[BucketConfig; 64]`.
+- `ObjectList`: `bucket: String`, `total: ItemCount`, `objects: bounded[ObjectMeta; 256]`.
+- `DepotStats`: `buckets: ItemCount`, `objects: ItemCount`, `total_bytes: ByteCount`, `local_ok: Bool`, `nas_ok: Bool`, `s3_configured: Bool`.
 - `Empty { }`
 - `DepotError`: `@not_found NotFound(String)`, `@conflict Conflict(String)`, `Invalid(String)`, `QuotaExceeded(String)`, `BackendDown(String)`, `Internal(String)`.
-- `ObjectEvent`: `bucket: String`, `key: String`, `kind: String` (`"put" | "deleted"`), `backend: BackendKind`, `size: Int`, `sha256: String`, `priority: Int` (`1` = urgent/hot mirror, `5` = normal scrub).
+- `ObjectEvent`: `bucket: String`, `key: String`, `kind: String` (`"put" | "deleted"`), `backend: BackendKind`, `size: ByteCount`, `sha256: String`, `priority: PriorityLevel = 5`, `target_delay: Duration = 5s`.
 - `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
-- `constitution DepotLaw`:
-  - `catalog_is_sealed: require sealed(all catalog_g);`
-  - `backends_are_sealed: require sealed(all backends_g);`
-  - `router_is_sealed: require sealed(all router_g);`
+- **Shared policy seed (`policy/law.hl`):** imports ONLY `../proto` and owns the entire constitution hierarchy (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotReplicatorLaw`) + shared `net_g`. Enforced across every binary via `hale.toml` + `hale check --matrix .`.
 - Pure validation helpers in `proto/`: `validate_bucket_name(s)` (lowercase ASCII `[a-z0-9-]`, 2..48 chars), `validate_object_key(k)` (1..256 codepoints, rejects leading `/`, `..`, `\0`, `\` to block path traversal!), `object_id(bucket, key) -> String`, `sha256_hex(data: String) -> String`.
 - Tests in `proto/tests/proto_test.hl`: verify bucket/key validation (rejects `../etc/passwd`, `/abs`, empty), `sha256_hex` known SHA-256 vector (`""` -> `"e3b0c442..."`, `"hello"` -> `"2cf24dba..."`), `@wire_case` enum `parse`/`name`, `PatchBucket` `api_decode`.
 
@@ -102,38 +105,32 @@ Imports `../proto`, `../catalog`, `../backends`.
 - Tests in `router/tests/router_test.hl`: end-to-end tests across `LocalFs` and `Nas` buckets, quota enforcement, idempotency key duplicate rejection, cache hit/invalidation, delete + 404.
 
 ### 5. `gateway/` (Layer 2 — Binary #1: `main locus DepotGateway`)
-Imports `../proto`, `../catalog`, `../backends`, `../router`.
+Imports `../proto`, `../policy`, `../catalog`, `../backends`, `../router`.
 - `DepotFallback` (`@unbounded fn handle(req: std::http::Request) -> std::http::Response`):
   - `GET /healthz` -> `200 application/json {"ok":true,"service":"depot"}`
   - `GET /` -> `200 text/html` compact Depot status & API index page
   - `404` otherwise.
-  *(Never touches `catalog` or `backends` directly — proven by `claims`!)*
-- Groups: `edge_g = { DepotFallback }`, `catalog_g = { catalog::BucketCatalog }`, `backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend }`, `router_g = { router::StorageRouter }`, `net_g = { std::http::* }`.
+- Local role-group bindings (`domain_g`, `edge_g`, `catalog_g`, `backends_g`, `router_g`, `no_net_g`; `net_g` is imported from `policy/law.hl`).
 - `main locus DepotGateway`:
-  - **`claims { ... }`** (all compiler-proven!):
-    1. `adopt DepotLaw;` *(named BARE!)*
-    2. `edge_never_bypasses_router_to_backends: forbid reaches(edge_g, backends_g) avoiding router_g;`
-    3. `edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;`
-    4. `catalog_never_dials_http: forbid reaches(catalog_g, net_g);`
-    5. `edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));`
-    6. `one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;`
+  - **`claims { adopt DepotGatewayLaw; }`** — ZERO inline claims; all laws come from [`policy/law.hl`](./policy/law.hl) and are enforced by `hale check --matrix .`.
   - Serves `router::DepotApi` over `http::Rest` (`bind: "127.0.0.1:8095"`, `codec: json`, `anonymous: "public"`, `fallback: self.front`).
   - `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }`
   - `placement`: `router: cooperative(pool = work);` (plain pool — NO `where async_io` because it touches blocking `std::io::fs`!), `web: cooperative(pool = edge) where async_io;`, `front: cooperative(pool = edge) where async_io;`.
-- Must pass **`Toolchain::verify ./gateway`** (`0 findings`!) and `Toolchain::build ./gateway`!
+- Must pass **`hale check --matrix .`**, **`Toolchain::verify ./gateway`** (`0 findings`!), and `Toolchain::build ./gateway`!
 
 ### 6. `replicator/` (Layer 2 — Binary #2: `main locus ReplicatorWorker`)
-Imports ONLY `../proto` as `proto` (strictly independent binary — zero direct dependency on `catalog/` or `backends/`!).
-- `@form(heap)` `ReplicationQueue` (`heap jobs of proto::ObjectEvent ordered_by min priority;`).
+Imports ONLY `../proto` and `../policy` (strictly independent binary — zero direct dependency on `catalog/` or `backends/`!).
+- `@form(heap)` `ReplicationQueue` (`heap jobs of proto::ObjectEvent ordered_by min target_delay;`).
 - `@form(ring_buffer, cap = 64)` `AuditRing` (`pool events of proto::ObjectEvent;`).
 - `@sealed locus Replicator`:
   - `bus { subscribe proto::ObjectChanged as on_object; }`
-  - Tracks `total_events`, `put_events`, `delete_events`, `queued_jobs`, pushes into `AuditRing` and `ReplicationQueue` on `"put"`.
+  - Tracks `ItemCount` counters (`total_events`, `put_events`, `delete_events`, `queued_jobs`), pushes into `AuditRing` and `ReplicationQueue` on `"put"`.
+- Local role-group bindings: `domain_g = { Replicator }`, `no_net_g = { Replicator }`, `edge_g = { } may_be_empty;` (`net_g` imported from `policy/law.hl`).
 - `main locus ReplicatorWorker`:
-  - `claims`: `replicator_is_sealed: require sealed(all rep_g);` and `replicator_listens: require subscribes(some rep_g, topic proto::ObjectChanged);`.
+  - **`claims { adopt DepotReplicatorLaw; }`** — ZERO inline claims; all laws come from [`policy/law.hl`](./policy/law.hl).
   - `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }`
   - `run() { while !self.draining { std::time::sleep(100ms); } }`
-- Must pass **`Toolchain::verify ./replicator`** (`0 findings`!) and `Toolchain::build ./replicator`!
+- Must pass **`hale check --matrix .`**, **`Toolchain::verify ./replicator`** (`0 findings`!), and `Toolchain::build ./replicator`!
 
 ### 7. `fleet/` (Layer 3 — `fleet locus DepotFleet`)
 Imports `../gateway`, `../replicator`, `../proto`.
@@ -148,9 +145,9 @@ Imports `../gateway`, `../replicator`, `../proto`.
 ---
 
 ## Global Verification Gate (Every Stage Must Keep Green)
-1. `Toolchain::check` on `./proto`, `./catalog`, `./backends`, `./router`, `./gateway`, `./replicator`
+1. **`hale check --matrix .`** (enforces `policy/law.hl` across every binary entrypoint in `hale.toml`) & **`hale check --units ./proto`**
 2. `Toolchain::test` on `./proto`, `./catalog`, `./backends`, `./router` (all tests pass, zero stdout!)
 3. **`Toolchain::verify`** on `./gateway` and `./replicator` (**`0 findings`**!)
 4. `Toolchain::build` on `./gateway` and `./replicator`
 5. **`hale fleet check ./fleet`** (proving `gw-0 -> rep-0, rep-1` + cross-binary claims!)
-6. Live HTTP E2E smoke test against the built `./gateway/gateway` binary + `HANDBOOK_GAPS.md` friction report!
+6. Live HTTP E2E smoke test (`sh smoke_e2e.sh`) + `sh handbook/verify_handbook.sh`!

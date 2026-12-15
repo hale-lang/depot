@@ -7,13 +7,14 @@
 // min-priority-first `@form(heap)` replication queue for the scrub/mirror loop.
 
 import "../proto" as proto;
+import "../policy" as policy;
 
-// ── Priority mirror queue: min priority (1 = urgent hot mirror) pops first ────
+// ── Priority mirror queue: shortest target_delay (100ms hot mirror) pops first ─
 
 @form(heap)
 locus ReplicationQueue {
     capacity {
-        heap jobs of proto::ObjectEvent ordered_by min priority;
+        heap jobs of proto::ObjectEvent ordered_by min target_delay;
     }
 }
 
@@ -31,10 +32,10 @@ locus AuditRing {
 @sealed
 locus Replicator {
     params {
-        total_events: Int = 0;
-        put_events: Int = 0;
-        delete_events: Int = 0;
-        queued_jobs: Int = 0;
+        total_events: proto::ItemCount = 0;
+        put_events: proto::ItemCount = 0;
+        delete_events: proto::ItemCount = 0;
+        queued_jobs: proto::ItemCount = 0;
         queue: ReplicationQueue = ReplicationQueue { };
         ring: AuditRing = AuditRing { };
     }
@@ -47,25 +48,33 @@ locus Replicator {
     // `ReplicationQueue` heap and `AuditRing`; nothing here grows unboundedly.
     @bounded_by(queue)
     fn on_object(ev: proto::ObjectEvent) {
-        self.total_events = self.total_events + 1;
+        self.total_events = proto::ItemCount(Int(self.total_events) + 1) or clamp;
         // Bounded audit trail: full ring sheds the oldest slot (push -> Bool).
         let _ = self.ring.push(ev);
         if ev.kind == "put" {
-            self.put_events = self.put_events + 1;
+            self.put_events = proto::ItemCount(Int(self.put_events) + 1) or clamp;
             self.queue.push(ev);
-            self.queued_jobs = self.queued_jobs + 1;
+            self.queued_jobs = proto::ItemCount(Int(self.queued_jobs) + 1) or clamp;
         } else if ev.kind == "deleted" {
-            self.delete_events = self.delete_events + 1;
+            self.delete_events = proto::ItemCount(Int(self.delete_events) + 1) or clamp;
         }
     }
 }
 
-group rep_g = { Replicator };
+// ── Local role-group bindings for the shared `policy/law.hl` constitution ─────
+// (`net_g` is imported from `../policy`; this worker has no HTTP edge surface.)
+
+/// Stateful domain loci inside the replicator binary.
+group domain_g = { Replicator };
+/// Non-network domain loci forbidden from dialing outbound HTTP.
+group no_net_g = { Replicator };
+/// The replicator binary exposes no HTTP edge surface.
+group edge_g = { } may_be_empty;
 
 main locus ReplicatorWorker {
     claims {
-        replicator_is_sealed: require sealed(all rep_g);
-        replicator_listens: require subscribes(some rep_g, topic proto::ObjectChanged);
+        // Shared constitution from `policy/law.hl` (extends `DepotBase` -> `std::law::Standard`).
+        adopt DepotReplicatorLaw;
     }
 
     params {

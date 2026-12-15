@@ -8,14 +8,8 @@
 // (`<mount>/.staging/...`) so the final `rename` never crosses a filesystem (EXDEV).
 //
 // S3Backend implements real AWS Signature Version 4 with
-// std::crypto::hmac_sha256 / std::crypto::sha256 / std::hex::encode. Hale's
-// secret-taint checker admits a revealed `Credential.reveal_text()` only in the
-// statement that sends it AND only through primitives that "compute their result
-// from their arguments alone" — `std::hex::encode` is classified as a retaining
-// text sink, so the production path renders the signature with the pure
-// `hex_lower` helper (arithmetic + builtin slicing) inside that one wire
-// statement. The pure seam `sigv4_auth_header` keeps `std::hex::encode` for the
-// test vectors, where the secret is a plain argument and no reveal happens.
+// std::crypto::hmac_sha256 / std::crypto::sha256 / std::hex::encode directly
+// inside the single-statement `Credential.reveal_text()` wire call (Hale 0.44+).
 
 import "../proto" as proto;
 
@@ -116,7 +110,7 @@ locus LocalFsBackend {
         );
     }
 
-    fn head_size(bucket: String, key: String) -> Int fallible(proto::DepotError) {
+    fn head_size(bucket: String, key: String) -> proto::ByteCount fallible(proto::DepotError) {
         if !proto::validate_bucket_name(bucket) {
             fail proto::DepotError::Invalid("invalid bucket name");
         }
@@ -127,9 +121,10 @@ locus LocalFsBackend {
         if !std::io::fs::file_exists(full) {
             fail proto::DepotError::NotFound("object not found on local fs");
         }
-        return std::io::fs::file_size(full) or fail proto::DepotError::Internal(
+        let sz = std::io::fs::file_size(full) or fail proto::DepotError::Internal(
             "local stat failed",
         );
+        return sz * 1B;
     }
 
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
@@ -154,7 +149,7 @@ locus NasBackend {
     params {
         mount_dir: String = "";
         sentinel_file: String = ".depot-mounted";
-        seq: Int = 0;
+        seq: proto::ItemCount = 0;
     }
 
     /// A share is alive only when the mount point exists AND carries the sentinel.
@@ -201,8 +196,8 @@ locus NasBackend {
         self.check_key(bucket, key) or raise;
         let staging = self.mount_dir + "/.staging";
         mkdir_all(staging);
-        self.seq = self.seq + 1;
-        let tmp = staging + "/" + to_string(std::process::pid()) + "-" + to_string(self.seq)
+        self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
+        let tmp = staging + "/" + to_string(std::process::pid()) + "-" + to_string(Int(self.seq))
             + ".tmp";
         std::io::fs::write_file(tmp, data) or fail proto::DepotError::Internal(
             "nas staging write failed",
@@ -226,14 +221,17 @@ locus NasBackend {
         return std::io::fs::read_file(full) or fail proto::DepotError::Internal("nas read failed");
     }
 
-    fn head_size(bucket: String, key: String) -> Int fallible(proto::DepotError) {
+    fn head_size(bucket: String, key: String) -> proto::ByteCount fallible(proto::DepotError) {
         self.ensure_mounted() or raise;
         self.check_key(bucket, key) or raise;
         let full = self.obj_path(bucket, key);
         if !std::io::fs::file_exists(full) {
             fail proto::DepotError::NotFound("object not found on nas");
         }
-        return std::io::fs::file_size(full) or fail proto::DepotError::Internal("nas stat failed");
+        let sz = std::io::fs::file_size(full) or fail proto::DepotError::Internal(
+            "nas stat failed",
+        );
+        return sz * 1B;
     }
 
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
@@ -349,25 +347,11 @@ fn sigv4_auth_header(
 /// `(amz_date, date_stamp)` for the current instant: `YYYYMMDDTHHMMSSZ`, `YYYYMMDD`.
 fn sigv4_now() -> (String, String) {
     let iso = std::time::iso8601(std::time::current());
-    let compact = std::str::replace(std::str::replace(iso, "-", ""), ":", "");
+    // Strip sub-second microsecond precision (`YYYY-MM-DDTHH:MM:SS.ffffffZ` -> `YYYYMMDDTHHMMSSZ`).
+    let whole = iso[0..19] + "Z";
+    let compact = std::str::replace(std::str::replace(whole, "-", ""), ":", "");
     let stamp = std::str::substring(compact, 0, 8);
     return (compact, stamp);
-}
-
-/// Lowercase hex built from pure arithmetic and the builtin slice operator only
-/// (no retaining stdlib sink), so a secret-derived digest can be rendered inside
-/// the single wire statement that sends it.
-fn hex_lower(b: Bytes) -> String {
-    let table = "0123456789abcdef";
-    let mut out: String = "";
-    for i in 0..len(b) {
-        let v = std::bytes::at(b, i) or 0;
-        let hi = v / 16;
-        let lo = v - hi * 16;
-        out += table[hi..hi + 1];
-        out += table[lo..lo + 1];
-    }
-    return out;
 }
 
 // ── S3Backend ─────────────────────────────────────────────────────────────────
@@ -451,7 +435,7 @@ locus S3Backend {
                 + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
                 + ", SignedHeaders=" + signed
                 + ", Signature="
-                + hex_lower(
+                + std::hex::encode(
                     std::crypto::hmac_sha256(
                         std::crypto::hmac_sha256(
                             std::crypto::hmac_sha256(
@@ -511,7 +495,7 @@ locus S3Backend {
                 + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
                 + ", SignedHeaders=" + signed
                 + ", Signature="
-                + hex_lower(
+                + std::hex::encode(
                     std::crypto::hmac_sha256(
                         std::crypto::hmac_sha256(
                             std::crypto::hmac_sha256(
@@ -574,7 +558,7 @@ locus S3Backend {
                 + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
                 + ", SignedHeaders=" + signed
                 + ", Signature="
-                + hex_lower(
+                + std::hex::encode(
                     std::crypto::hmac_sha256(
                         std::crypto::hmac_sha256(
                             std::crypto::hmac_sha256(

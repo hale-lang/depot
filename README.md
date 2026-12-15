@@ -16,28 +16,32 @@ In local-first and hybrid clusters (workstations, home/lab NAS mounts, and S3-co
 `depot` establishes the Hale-native pattern for infrastructure storage services:
 
 - **One typed surface, three storage tiers:** `LocalFs` (hot local disk), `Nas` (warm mounted share with mandatory mount-sentinel liveness checks and same-mount atomic staging to prevent `EXDEV` and root-disk leaks), and `S3` (cold/remote object store with native AWS SigV4 signing and `std::secret::Credential` taint isolation).
-- **Architecture enforced by the compiler, not by code review:** Every security and isolation boundary — `@sealed` state ownership, *edge never bypasses router*, *catalog never dials HTTP*, *edge never touches secrets*, *single event publisher across the fleet* — is declared in `constitution` / `claims` blocks and proven by `hale verify` and `hale fleet check` at compile time.
-- **Lateral decoupling across binaries:** The HTTP gateway (`gateway/`) publishes `proto::ObjectChanged` events over a `unix` bus socket to independent `replicator/` worker binaries (`gw-0 -> rep-0, rep-1`) that share only pure Layer-0 `proto/` types — zero shared database locks or direct coupling.
+- **Architecture enforced by one shared constitution, not Markdown prose:** Every isolation and confinement boundary lives in a single Layer-0 policy seed ([`policy/law.hl`](./policy/law.hl), rendered via `hale doc ./policy`) and is enforced across every binary entrypoint by [`hale.toml`](./hale.toml) + **`hale check --matrix .`**, alongside `hale verify` (`0 findings`) and `hale fleet check`.
+- **Compile-time units & bounded domain types:** Byte quotas, sizes, deltas, counters, and mirror priorities use Hale's compile-time `ByteCount` (`quantity Int in B`, `100MiB`, `0KiB`), `ItemCount`, `PriorityLevel` (`1..=10`), and native `Duration` — audited in CI with `hale check --units ./proto`.
+- **Lateral decoupling across binaries:** The HTTP gateway (`gateway/`) publishes `proto::ObjectChanged` events over a `unix` bus socket to independent `replicator/` worker binaries (`gw-0 -> rep-0, rep-1`) that share only pure Layer-0 `proto/` and `policy/` seeds — zero shared database locks or direct coupling.
 
 ---
 
 ## 2. Architecture (`%DESIGN v1` Layered Multi-Binary Tower)
 
 ```text
-Layer 0 (pure Σ-proto)  proto/        Wire types, @wire_case enums, x?: T PATCH, validation, SHA-256,
-                                      topic ObjectChanged, constitution DepotLaw (ZERO publishing loci)
+Layer 0 (pure Σ-proto)  proto/        Compile-time units (`ByteCount`), bounded ranges (`ItemCount`,
+                                      `PriorityLevel`), `@wire_case` enums, `x?: T` PATCH, SHA-256,
+                                      `topic ObjectChanged` (ZERO publishing loci)
+                        policy/       Shared architectural constitutions (`DepotBase extends std::law::Standard`
+                                      -> `DepotGatewayLaw`, `DepotReplicatorLaw`) + shared `net_g`
 
 Layer 1 (domain Σ)      catalog/      @sealed BucketCatalog (@form(hashmap) buckets & objects,
-                                      @form(vec) journal, closure conservation invariant, atomic save)
+                                      @form(vec) journal, `ByteCount` conservation closure, atomic save)
                         backends/     @sealed LocalFsBackend, @sealed NasBackend (sentinel + .staging/),
-                                      @sealed S3Backend (AWS SigV4 + std::secret::Credential)
+                                      @sealed S3Backend (AWS SigV4 + `std::secret::Credential` + `std::hex::encode`)
                         router/       @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
                                       policy routing, quota gate, on_failure restart, api DepotApi)
 
-Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (adopt DepotLaw, 6 claims, http::Rest +
+Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
                                       fallback:, unix bus publisher, split work/edge placement pools)
-                        replicator/   main locus ReplicatorWorker (@form(heap) priority queue,
-                                      @form(ring_buffer) audit trail, unix bus subscriber)
+                        replicator/   main locus ReplicatorWorker (`adopt DepotReplicatorLaw`, `@form(heap)`
+                                      `Duration`-ordered queue, `@form(ring_buffer)` audit trail, unix subscriber)
 
 Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2× replicator over unix route,
                                       verified end-to-end by `hale fleet check ./fleet`)
@@ -45,28 +49,25 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 
 ### Seed Inventory
 
-| Seed | Layer | Source | Tests | Key Hale Constructs | Gate |
-|---|---|---:|---:|---|---|
-| `proto/` | 0 (`Σ-proto`) | 189 LOC | 133 LOC | `@wire_case(snake)`, `x?: T`, `topic`, `constitution DepotLaw`, SHA-256 | `hale check` · `hale test` |
-| `catalog/` | 1 (`Σ`) | 387 LOC | 302 LOC | `@sealed`, `@form(hashmap)`, `@form(vec)`, `closure`, atomic JSON save | `hale check` · `hale test` |
-| `backends/` | 1 (`Σ`) | 608 LOC | 505 LOC | `@sealed`, mount sentinel, `.staging/` rename, AWS SigV4, `std::secret::Credential` | `hale check` · `hale test` |
-| `router/` | 1 (`Σ`) | 321 LOC | 308 LOC | `@sealed`, `@form(lru_cache)`, `on_failure`, `bus publish`, `api DepotApi` | `hale check` · `hale test` |
-| `gateway/` | 2 (`Σ.root`) | 138 LOC | — | `main locus`, `adopt DepotLaw`, 6 `claims`, `http::Rest` + `fallback:`, `placement` | `hale verify` (`0 findings`) · `hale build` |
-| `replicator/` | 2 (`Σ.root`) | 88 LOC | — | `main locus`, `@form(heap)`, `@form(ring_buffer)`, `bus subscribe`, 2 `claims` | `hale verify` (`0 findings`) · `hale build` |
-| `fleet/` | 3 (`Multi-Σ`) | 29 LOC | — | `fleet locus`, `replicas(1)` + `replicas(2)`, `unix` binding, 2 fleet `claims` | `hale fleet check ./fleet` |
-| **Total** | **7 seeds** | **1,760 LOC** | **1,248 LOC** | **3,008 LOC + `smoke_e2e.sh` (79 checks)** | **All green** |
+| Seed | Layer | Key Hale Constructs | Gate |
+|---|---|---|---|
+| `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, `topic`, SHA-256 | `hale check --units` · `hale test` |
+| `policy/` | 0 (`Law`) | `DepotBase extends std::law::Standard`, `DepotGatewayLaw`, `DepotReplicatorLaw`, shared `net_g` | `hale doc ./policy` · `hale check --matrix .` |
+| `catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)`, `@form(vec)`, `ByteCount` `closure`, atomic JSON save | `hale check` · `hale test` |
+| `backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
+| `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, `on_failure`, `bus publish`, `api DepotApi` | `hale check` · `hale test` |
+| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:`, split `placement` pools | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `replicator/` | 2 (`Σ.root`) | `main locus`, `adopt DepotReplicatorLaw`, `may_be_empty`, `@form(heap)` (`Duration`), `@form(ring_buffer)` | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `unix` binding, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
-### Compiler-Proven Architectural Laws
+### Compiler-Proven Shared Constitution (`policy/law.hl`)
 
-Declared in `proto/proto.hl`, `gateway/main.hl`, `replicator/main.hl`, and `fleet/main.hl` — verified as hard compile gates:
+Architectural laws are defined **once** in [`policy/law.hl`](./policy/law.hl) and bound to every binary entrypoint in [`hale.toml`](./hale.toml) (`[environments.depot]` enforces `DepotBase`, which extends `std::law::Standard`). Neither `gateway/main.hl` nor `replicator/main.hl` duplicates inline claims; inspect the rendered constitution straight from source with:
 
-1. **`adopt DepotLaw`** — `BucketCatalog`, all three backends (`LocalFsBackend`, `NasBackend`, `S3Backend`), and `StorageRouter` are `@sealed`.
-2. **`edge_never_bypasses_router_to_backends`** — `forbid reaches(edge_g, backends_g) avoiding router_g;`
-3. **`edge_never_bypasses_router_to_catalog`** — `forbid reaches(edge_g, catalog_g) avoiding router_g;`
-4. **`catalog_never_dials_http`** — `forbid reaches(catalog_g, net_g);`
-5. **`edge_never_touches_secrets`** — `forbid reaches(edge_g, effects(secret_use));`
-6. **`one_object_event_publisher`** / **`single_object_writer_across_fleet`** — `count publishers(topic proto::ObjectChanged) == 1;`
-7. **`replicator_is_sealed`** & **`replicators_consume_events`** — `require sealed(all rep_g);` and `require subscribes(some rep, topic proto::ObjectChanged);`
+```sh
+hale doc ./policy
+hale check --matrix .
+```
 
 ---
 
@@ -75,22 +76,29 @@ Declared in `proto/proto.hl`, `gateway/main.hl`, `replicator/main.hl`, and `flee
 ### Run Every Compiler Gate & Unit Test Suite
 
 ```sh
-# 1. Typecheck & unit-test all Layer 0/1 seeds (silent stdout on pass)
+# 1. Verify the shared constitution matrix across every entrypoint + audit compile-time units
+hale check --matrix .
+hale check --units ./proto
+
+# 2. Typecheck & unit-test all Layer 0/1 seeds (silent stdout on pass)
 hale test ./proto
 hale test ./catalog
 hale test ./backends
 hale test ./router
 
-# 2. Strict architecture & law verification (MUST report 0 findings)
+# 3. Strict architecture & law verification (MUST report 0 findings)
 hale verify ./gateway
 hale verify ./replicator
 
-# 3. Build native binaries
+# 4. Build native binaries
 hale build ./gateway
 hale build ./replicator
 
-# 4. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> rep-0, rep-1)
+# 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> rep-0, rep-1)
 hale fleet check ./fleet
+
+# 6. Verify the Hale Agent Handbook (v3.1) recipes, units, matrix & hat token budgets
+sh handbook/verify_handbook.sh
 ```
 
 ### Run the Live 2-Binary Fleet Locally
@@ -150,7 +158,6 @@ sh smoke_e2e.sh
 2. **Active Tiering & Background Scrubbing in `replicator/`:** Turn the `ReplicationQueue` (`@form(heap)`) into an active background worker that mirrors `Hot` objects across tiers (`LocalFs` → `Nas` → `S3`), executes lifecycle transitions (`Hot` → `Warm` → `Cold`), and runs periodic SHA-256 bit-rot verification.
 3. **Resilient Failover & Read-Through Caching:** Configurable primary + mirror backends per bucket so reads survive an offline NAS share or cold-tier latency via local cache promotion.
 4. **Live Web Console on `fallback:`:** Replace the minimal HTML index in `gateway/main.hl` with an interactive browser console showing bucket utilization, live `LocalFs`/`Nas`/`S3` mount health, object browser, and recent replication activity.
-5. **Native `std::hex::encode` in SigV4 Signing:** Replace the pure-Hale `hex_lower()` workaround in `backends/backends.hl` with direct `std::hex::encode` inside `reveal_text()` once Hale `v0.44.0` ships (`hale #2422` / PR #2423).
 
 ---
 
@@ -195,7 +202,9 @@ Running agents on `depot` directly drove measurable improvements up the entire s
 
 ## Key Files
 
-- [`SPEC.md`](./SPEC.md) — Canonical 7-seed architectural & functional specification
-- [`SEAMS.md`](./SEAMS.md) — Stage 1 locked cross-seed contracts & signatures
+- [`policy/law.hl`](./policy/law.hl) — Shared compiler-enforced constitutional law (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotReplicatorLaw`; rendered with `hale doc ./policy`)
+- [`handbook/`](./handbook/HANDBOOK.md) — Hale Agent Handbook v3.1 (Hale 0.45.0) + self-verifying CI gate (`sh handbook/verify_handbook.sh`)
+- [`bench/results/OVERNIGHT_REPORT_20261215.md`](./bench/results/OVERNIGHT_REPORT_20261215.md) — Controlled 4-way model & handbook benchmark report (`depot-bench-v1`)
+- [`SPEC.md`](./SPEC.md) & [`SEAMS.md`](./SEAMS.md) — Architectural specification & cross-seed contracts
 - [`smoke_e2e.sh`](./smoke_e2e.sh) — 79-assertion live HTTP + NAS + `unix` bus E2E verification script
-- [`HANDBOOK_GAPS.md`](./HANDBOOK_GAPS.md) — Empirical friction log harvested from the reference build into Handbook v3.0
+- [`HANDBOOK_GAPS.md`](./HANDBOOK_GAPS.md) — Empirical friction log harvested from the reference build into Handbook v3.0/v3.1

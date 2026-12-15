@@ -19,7 +19,7 @@ import urllib.request
 BENCH_ROOT = os.path.dirname(os.path.abspath(__file__))
 DEPOT_ROOT = os.path.dirname(BENCH_ROOT)
 PINNED_ROOT = os.path.join(BENCH_ROOT, "pinned")
-WORK_ROOT = os.path.join(BENCH_ROOT, "work")
+WORK_ROOT = os.path.join(BENCH_ROOT, ".work")
 RESULTS_ROOT = os.path.join(BENCH_ROOT, "results")
 
 sys.path.insert(0, BENCH_ROOT)

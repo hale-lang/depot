@@ -50,8 +50,8 @@ locus StorageRouter {
         meta_cache: MetaCache = MetaCache { };
         idem: IdemCache = IdemCache { };
         // Observability for the cache-law tests (hit/invalidation behaviour).
-        cache_hits: Int = 0;
-        cache_misses: Int = 0;
+        cache_hits: proto::ItemCount = 0;
+        cache_misses: proto::ItemCount = 0;
     }
 
     bus {
@@ -64,9 +64,9 @@ locus StorageRouter {
         restart(c) for 3;
     }
 
-    // ── Policy: storage class -> mirror priority ──────────────────────────────
+    // ── Policy: storage class -> mirror priority & target replication delay ───
 
-    fn event_priority(sc: proto::StorageClass) -> Int {
+    fn event_priority(sc: proto::StorageClass) -> proto::PriorityLevel {
         if sc == proto::StorageClass::Hot {
             return 1;
         }
@@ -74,6 +74,16 @@ locus StorageRouter {
             return 3;
         }
         return 5;
+    }
+
+    fn event_target_delay(sc: proto::StorageClass) -> Duration {
+        if sc == proto::StorageClass::Hot {
+            return 100ms;
+        }
+        if sc == proto::StorageClass::Warm {
+            return 1s;
+        }
+        return 10s;
     }
 
     // ── Backend dispatch (policy routing by bucket `backend`) ─────────────────
@@ -129,12 +139,12 @@ locus StorageRouter {
     fn load_meta(req: proto::ObjectKeyReq) -> proto::ObjectMeta fallible(proto::DepotError) {
         let id = proto::object_id(req.bucket, req.key);
         if self.meta_cache.contains(id) {
-            self.cache_hits = self.cache_hits + 1;
+            self.cache_hits = proto::ItemCount(Int(self.cache_hits) + 1) or clamp;
             return self.meta_cache.get(id) or fail proto::DepotError::Internal(
                 "meta cache read failed",
             );
         }
-        self.cache_misses = self.cache_misses + 1;
+        self.cache_misses = proto::ItemCount(Int(self.cache_misses) + 1) or clamp;
         let meta = self.catalog.get_object(req) or raise;
         self.meta_cache.put(meta);
         return meta;
@@ -223,7 +233,7 @@ locus StorageRouter {
             }
         }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
-        let size = len(req.body);
+        let size: proto::ByteCount = len(req.body) * 1B;
         let keyreq = proto::ObjectKeyReq { bucket: req.bucket, key: req.key };
         // Quota gate BEFORE any backend write (net delta accounts for overwrites).
         self.catalog.check_quota(req.bucket, req.key, size) or raise;
@@ -256,6 +266,7 @@ locus StorageRouter {
             size: size,
             sha256: sha,
             priority: self.event_priority(cfg.storage_class),
+            target_delay: self.event_target_delay(cfg.storage_class),
         };
         return meta;
     }
@@ -286,22 +297,23 @@ locus StorageRouter {
             size: meta.size,
             sha256: meta.sha256,
             priority: 5,
+            target_delay: 5s,
         };
         return proto::Empty { };
     }
 
     // ── Cache observability (test seam) ───────────────────────────────────────
 
-    fn cache_hit_count() -> Int {
+    fn cache_hit_count() -> proto::ItemCount {
         return self.cache_hits;
     }
 
-    fn cache_miss_count() -> Int {
+    fn cache_miss_count() -> proto::ItemCount {
         return self.cache_misses;
     }
 
-    fn idem_len() -> Int {
-        return self.idem.len();
+    fn idem_len() -> proto::ItemCount {
+        return proto::ItemCount(self.idem.len()) or clamp;
     }
 }
 

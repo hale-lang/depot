@@ -89,7 +89,7 @@ fn run_checks() fallible(JsonError) {
     std::test::assert(!p1.has_storage_class, "storage_class absent");
     std::test::assert(!p1.has_backend, "backend absent");
     std::test::assert(p1.has_max_bytes, "max_bytes present");
-    std::test::assert_eq_int(p1.max_bytes, 2048, "max_bytes value");
+    std::test::assert(p1.max_bytes == 2KiB, "max_bytes value (2KiB)");
 
     let p2 = proto::PatchBucket::api_decode(
         r#"{"name":"media","backend":"s3","storage_class":"cold"}"#,
@@ -109,9 +109,9 @@ fn run_checks() fallible(JsonError) {
         "all-optional body decodes",
     );
 
-    // Defaults on CreateBucket / BucketConfig.
+    // Defaults on CreateBucket / BucketConfig + ByteCount & PriorityLevel range checks.
     let cb = proto::CreateBucket::api_decode(r#"{"name":"logs"}"#) or raise;
-    std::test::assert_eq_int(cb.max_bytes, 104857600, "CreateBucket default max_bytes");
+    std::test::assert(cb.max_bytes == 100MiB, "CreateBucket default max_bytes is 100MiB");
     std::test::assert_eq_str(
         proto::BackendKind::name(cb.backend),
         "local_fs",
@@ -122,6 +122,23 @@ fn run_checks() fallible(JsonError) {
         "hot",
         "CreateBucket default storage_class",
     );
+
+    // Out-of-range PriorityLevel (outside 1..=10) is rejected automatically on JSON decode.
+    let mut oob_rejected = false;
+    let _ = proto::ObjectEvent::api_decode(
+        r#"{"bucket":"logs","key":"a","kind":"put","backend":"local_fs","size":5,"sha256":"00","priority":99,"target_delay":1000}"#,
+    ) or {
+        oob_rejected = true;
+        proto::ObjectEvent {
+            bucket: "",
+            key: "",
+            kind: "",
+            backend: proto::BackendKind::LocalFs,
+            size: 0KiB,
+            sha256: "",
+        }
+    };
+    std::test::assert(oob_rejected, "out-of-range PriorityLevel rejected on wire decode");
 
     // DepotError annotations map to HTTP statuses in api surfaces.
     let e = proto::DepotError::NotFound("gone");

@@ -1,0 +1,47 @@
+// Layer 0 (Policy Seed): Single source of truth for Depot's architectural law.
+//
+// Imports ONLY `../proto` (never publishing seeds like `router/`) so subscriber
+// binaries (`replicator/`) adopt the shared law without pulling publisher
+// declarations into their fleet topology.
+//
+// Every binary entrypoint in the repository is bound to `DepotBase` through
+// `hale.toml` (`[claims] base = "DepotBase"`) and checked in one command via
+// `hale check --matrix .` — architectural laws live here and are proven by the
+// compiler, never merely copied across Markdown files.
+
+import "../proto" as proto;
+
+/// Outbound HTTP client calls (`std::http::*`).
+group net_g = { std::http::* };
+
+/// Base architectural constitution enforced on every Depot binary via `hale.toml`.
+/// Extends `std::law::Standard` so every binary routes output through `std::log::*`
+/// rather than raw `stdio`.
+constitution DepotBase extends std::law::Standard {
+    /// Every binary's stateful domain loci must be `@sealed`.
+    domain_is_sealed: require sealed(all domain_g);
+    /// Edge/HTTP fallback surfaces never touch secrets directly.
+    edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
+    /// Non-network domain loci (catalog, replicator) never dial outbound HTTP.
+    isolated_never_dials_http: forbid reaches(no_net_g, net_g);
+}
+
+/// Architectural constitution for the Depot HTTP gateway binary.
+constitution DepotGatewayLaw extends DepotBase {
+    /// The static edge never reaches storage backends except through the policy router.
+    edge_never_bypasses_router_to_backends: forbid reaches(edge_g, backends_g) avoiding router_g;
+    /// The static edge never reaches the metadata catalog except through the policy router.
+    edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;
+    /// Exactly one locus in the gateway publishes `proto::ObjectChanged` (the router).
+    one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;
+}
+
+/// Architectural constitution for the Depot replication worker binary.
+constitution DepotReplicatorLaw extends DepotBase {
+    /// The replicator subscribes to `proto::ObjectChanged` events from the bus.
+    replicator_listens: require subscribes(some domain_g, topic proto::ObjectChanged);
+    /// The replicator process never touches secrets (it holds no backend credentials).
+    replicator_never_touches_secrets: forbid reaches(program, effects(secret_use));
+    /// The replicator process never dials outbound HTTP directly.
+    replicator_never_dials_http: forbid reaches(program, net_g);
+}

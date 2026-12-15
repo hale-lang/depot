@@ -5,27 +5,30 @@ Every seed below MUST import `proto/` exactly as `import "../proto" as proto;` (
 Signatures here are **locked** — later stages implement to these names, parameters, and error types.
 If a compiler constraint forces a deviation, adapt minimally and record it in `HANDBOOK_GAPS.md`.
 
-## 0. What `proto/` exports (already written — do not change without reason)
+## 0. What `proto/` & `policy/` export (Layer 0 — single source of truth)
 
-Types (all with `json:` tags, defaults BEFORE tags):
+Units & strong types (`proto/proto.hl`, audited by `hale check --units ./proto`):
+- `unit B; unit KiB = 1024 B; unit MiB = 1024 KiB; unit GiB = 1024 MiB; type ByteCount = quantity Int in B;` (use `0KiB` for zero — `0B` lexes as binary prefix!)
+- `type ItemCount = Int { range: 0..1_000_000_000; }` (`fits in: u32`)
+- `type PriorityLevel = Int { range: 1..=10; }` (`fits in: u8`, auto-validated on JSON decode)
 - `Empty { }`
 - `@wire_case(snake) BackendKind = enum { LocalFs, Nas, S3 }` → wire: `"local_fs" | "nas" | "s3"`; auto `parse`/`name`/`variants`/`index`.
 - `@wire_case(snake) StorageClass = enum { Hot, Warm, Cold }` → wire: `"hot" | "warm" | "cold"`.
-- `BucketConfig { name; storage_class = Hot; backend = LocalFs; max_bytes = 104857600; used_bytes = 0; object_count = 0; created_at: Time; updated_at: Time }`
-- `CreateBucket { name; storage_class = Hot; backend = LocalFs; max_bytes = 104857600 }`
-- `PatchBucket { name; storage_class?; backend?; max_bytes? }` (auto `has_*`; decode with `api_decode`)
+- `BucketConfig { name; storage_class = Hot; backend = LocalFs; max_bytes: ByteCount = 100MiB; used_bytes: ByteCount = 0KiB; object_count: ItemCount = 0; created_at: Time; updated_at: Time }`
+- `CreateBucket { name; storage_class = Hot; backend = LocalFs; max_bytes: ByteCount = 100MiB }`
+- `PatchBucket { name; storage_class?: StorageClass; backend?: BackendKind; max_bytes?: ByteCount }` (auto `has_*`; decode with `api_decode`)
 - `BucketKey { name }`
-- `ObjectMeta { id; bucket; key; size: Int; sha256; content_type; backend; created_at; updated_at }` — `id == proto::object_id(bucket, key)` == `"<bucket>/<key>"`.
+- `ObjectMeta { id; bucket; key; size: ByteCount; sha256; content_type; backend; created_at; updated_at }` — `id == proto::object_id(bucket, key)` == `"<bucket>/<key>"`.
 - `PutObjectReq { bucket; key; content_type = "application/octet-stream"; body; idempotency_key? }`
 - `ObjectKeyReq { bucket; key }`
 - `ObjectResp { meta: ObjectMeta; body: String }`
-- `BucketList { total: Int; buckets: bounded[BucketConfig; 64] }`
-- `ObjectList { bucket; total: Int; objects: bounded[ObjectMeta; 256] }`
-- `DepotStats { buckets; objects; total_bytes; local_ok; nas_ok; s3_configured }` (all Int/Bool)
+- `BucketList { total: ItemCount; buckets: bounded[BucketConfig; 64] }`
+- `ObjectList { bucket; total: ItemCount; objects: bounded[ObjectMeta; 256] }`
+- `DepotStats { buckets: ItemCount; objects: ItemCount; total_bytes: ByteCount; local_ok; nas_ok; s3_configured }`
 - `DepotError = enum { @not_found NotFound(String), @conflict Conflict(String), Invalid(String), QuotaExceeded(String), BackendDown(String), Internal(String) }` — THE single error type for every Layer-1 method below (`fallible(proto::DepotError)`).
-- `ObjectEvent { bucket; key; kind; backend; size; sha256; priority = 5 }` — `kind` is `"put"` | `"deleted"`; `priority` `1` urgent, `5` scrub.
+- `ObjectEvent { bucket; key; kind; backend; size: ByteCount; sha256; priority: PriorityLevel = 5; target_delay: Duration = 5s }` — `kind` is `"put"` | `"deleted"`.
 - `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
-- `constitution DepotLaw { catalog_is_sealed; backends_are_sealed; router_is_sealed }` — groups `catalog_g`, `backends_g`, `router_g` are declared **locally in each adopting `main locus`**; `adopt DepotLaw;` BARE.
+- **Shared constitution (`policy/law.hl`):** Single source of truth for ALL architectural laws (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotReplicatorLaw` + shared `net_g`). Inspect with `hale doc ./policy` and enforce across all binaries with `hale check --matrix .`!
 
 Pure helpers (infallible, no state):
 - `fn validate_bucket_name(s: String) -> Bool` — `[a-z0-9-]`, 2..48 codepoints.
@@ -196,66 +199,30 @@ Tests: `router/tests/router_test.hl` — in-process `StorageRouter { .. }` const
 
 ## 4. `gateway/` seam (Integrator) — Layer 2 binary #1
 
-`import "../proto" as proto; import "../catalog" as catalog; import "../backends" as backends; import "../router" as router;`
+`import "../proto" as proto; import "../policy" as policy; import "../catalog" as catalog; import "../backends" as backends; import "../router" as router;`
 
-- Local groups (constitution references these names — declare them HERE):
-  `group catalog_g = { catalog::BucketCatalog };`
-  `group backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend };`
-  `group router_g = { router::StorageRouter };`
-  `group edge_g = { DepotFallback };`
-  `group net_g = { std::http::* };`
+- Local role-group bindings (`net_g` is imported from `policy/law.hl`; ALL architectural laws live in `policy/law.hl`, NOT inline here):
+  `domain_g`, `catalog_g`, `backends_g`, `router_g`, `edge_g`, `no_net_g`.
 - `locus DepotFallback` with `@unbounded fn handle(req: std::http::Request) -> std::http::Response`
-  (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404). No catalog/backends access (claims prove it).
-- `main locus DepotGateway` claims (all six):
-  1. `adopt DepotLaw;` (BARE)
-  2. `edge_never_bypasses_router_to_backends: forbid reaches(edge_g, backends_g) avoiding router_g;`
-  3. `edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;`
-  4. `catalog_never_dials_http: forbid reaches(catalog_g, net_g);`
-  5. `edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));`
-  6. `one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;`
+  (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404).
+- `main locus DepotGateway`: **`claims { adopt DepotGatewayLaw; }`** (BARE; enforced across the repo by `hale check --matrix .`).
 - `params`: router, front, `bearer: std::api::NoBearer`, and
   `web: api::Exposure = api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json, principals: self.bearer, anonymous: "public", fallback: self.front }, as: "web", receivers: { StorageRouter: self.router }, bound: 64, on_full: refuse);`
 - `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }`
 - `placement { router: cooperative(pool = work); web: cooperative(pool = edge) where async_io; front: cooperative(pool = edge) where async_io; }`
   (NO `where async_io` on router — it does blocking `std::io::fs`!)
-- Gates: `Toolchain::verify ./gateway` (0 findings), `Toolchain::build ./gateway`.
+- Gates: `hale check --matrix .`, `Toolchain::verify ./gateway` (0 findings), `Toolchain::build ./gateway`.
 
 ## 5. `replicator/` seam (ReplicatorDev) — Layer 2 binary #2
 
-`import "../proto" as proto;` ONLY — never catalog/ or backends/!
+`import "../proto" as proto; import "../policy" as policy;` ONLY — never catalog/ or backends/!
 
-```hale
-@form(heap) locus ReplicationQueue { capacity { heap jobs of proto::ObjectEvent ordered_by min priority; } }
-@form(ring_buffer, cap = 64) locus AuditRing { capacity { pool events of proto::ObjectEvent; } }
-
-@sealed locus Replicator {
-    params {
-        total_events: Int = 0;
-        put_events: Int = 0;
-        delete_events: Int = 0;
-        queued_jobs: Int = 0;
-        queue: ReplicationQueue;
-        ring: AuditRing;
-    }
-    bus { subscribe proto::ObjectChanged as on_object; }
-    fn on_object(ev: proto::ObjectEvent) { /* count, ring.push(ev) or discard; queue.push(ev) on "put" */ }
-}
-
-group rep_g = { Replicator };
-
-main locus ReplicatorWorker {
-    claims {
-        replicator_is_sealed: require sealed(all rep_g);
-        replicator_listens: require subscribes(some rep_g, topic proto::ObjectChanged);
-    }
-    params { rep: Replicator = Replicator { }; }
-    bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }
-    run() { while !self.draining { std::time::sleep(100ms); } }
-}
-fn main() { ReplicatorWorker { }; }
-```
-
-Gates: `Toolchain::verify ./replicator` (0 findings), `Toolchain::build ./replicator`.
+- `ReplicationQueue`: `@form(heap)` `heap jobs of proto::ObjectEvent ordered_by min target_delay;`
+- `AuditRing`: `@form(ring_buffer, cap = 64)` `pool events of proto::ObjectEvent;`
+- `@sealed locus Replicator`: `ItemCount` counters, subscribes `proto::ObjectChanged as on_object`.
+- Local role-group bindings (`net_g` imported from `policy/law.hl`): `domain_g = { Replicator }`, `no_net_g = { Replicator }`, `edge_g = { } may_be_empty;`.
+- `main locus ReplicatorWorker`: **`claims { adopt DepotReplicatorLaw; }`** (ZERO inline claims!).
+- Gates: `hale check --matrix .`, `Toolchain::verify ./replicator` (0 findings), `Toolchain::build ./replicator`.
 
 ## 6. `fleet/` seam (Integrator) — Layer 3
 
