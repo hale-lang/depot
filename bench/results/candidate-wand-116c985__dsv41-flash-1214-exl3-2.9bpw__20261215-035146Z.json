@@ -1,0 +1,291 @@
+{
+  "run_id": "candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw__20261215-035146Z",
+  "label": "candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw",
+  "started_at_utc": "2026-12-15T03:51:47Z",
+  "finished_at_utc": "2026-12-15T04:59:07Z",
+  "suite_version": "depot-bench-v1",
+  "suite_fingerprint": "04523da03ea05740574570ec67296cbf44297720aa6416908e923d5ff418140a",
+  "pairing": {
+    "harness": {
+      "tag": "wand-116c985",
+      "name": "wand",
+      "git_short": "116c985",
+      "wand_agent_sha256": "6366094026d043ea6730ba5f71714a71745ff3186925dd5e06bf90f826fabf5d",
+      "hale_version": "hale 0.44.0",
+      "hale_sha256": "2976900b1f171c3e71296fea297abb5abc7b6fa5b0a644da6ec4c076a9e98823",
+      "hat_name": "hale",
+      "hat_sha256": "56e951c2a2896c1fa20027236cb8f997f19d5239b47ddbc043599bc1fffe1dcb",
+      "depot_commit": "96f92d7",
+      "depot_snapshot_sha256": "2edf983c05eb64fbab9367eeed94bd27b976b23f1f0ea50258165947fd9a1b2f",
+      "workflow": "bare",
+      "mode": "chat",
+      "pure_single_model": true,
+      "max_rounds": 150
+    },
+    "model": {
+      "gateway": "voice://local",
+      "alias": "coding",
+      "catalog_model": "dsv41-flash-1214",
+      "recipe": "deepseek-v4.1-flash-1214-p1",
+      "variant": "exl3-2.9bpw",
+      "runtime": "tensorfold-0.7.5",
+      "nodes": [
+        "spark",
+        "flare"
+      ],
+      "cache_tokens": 32768,
+      "reserved_bytes": 119995022328,
+      "hardware": {
+        "spark": {
+          "platform": null,
+          "memory_bytes": null,
+          "accelerators": []
+        },
+        "flare": {
+          "platform": null,
+          "memory_bytes": null,
+          "accelerators": []
+        }
+      },
+      "all_placements": [
+        {
+          "id": "qwen-on-ember",
+          "model": "qwen",
+          "recipe": "qwen4-35b-a3b",
+          "variant": "gguf-q8_0",
+          "runtime": "llama-server-b12977-cuda",
+          "nodes": [
+            "ember"
+          ],
+          "cache_tokens": 524288
+        },
+        {
+          "id": "decision-keep",
+          "model": "decision",
+          "recipe": "jev-style-2b-decision-v3",
+          "variant": "mlx-bf16",
+          "runtime": "decision-0.3.0-mlx",
+          "nodes": [
+            "keep"
+          ],
+          "cache_tokens": 25600
+        },
+        {
+          "id": "qwen-9b-lin1",
+          "model": "qwen-9b",
+          "recipe": "mimo-v2.6-distill-qwen-9b",
+          "variant": "gguf-q8_0",
+          "runtime": "llama-server-b12977-rocm",
+          "nodes": [
+            "lin1"
+          ],
+          "cache_tokens": 91392
+        },
+        {
+          "id": "coder-1214",
+          "model": "dsv41-flash-1214",
+          "recipe": "deepseek-v4.1-flash-1214-p1",
+          "variant": "exl3-2.9bpw",
+          "runtime": "tensorfold-0.7.5",
+          "nodes": [
+            "spark",
+            "flare"
+          ],
+          "cache_tokens": 32768
+        }
+      ]
+    }
+  },
+  "results": {
+    "T1": {
+      "task": "T1-catalog",
+      "telemetry": {
+        "finish_reason": "turn_done",
+        "wall_seconds": 877.74,
+        "run_state": "active",
+        "work_done_clean": true,
+        "rounds": 59,
+        "tokens_in": 5919347,
+        "tokens_out": 54196,
+        "model_seconds": 0.0,
+        "effective_tok_s": 61.74,
+        "tool_calls_total": 87,
+        "tool_errors_total": 8,
+        "toolchain_calls": 24,
+        "compile_errors": 8,
+        "edit_calls": 13,
+        "edit_misses": 0,
+        "doc_lookups": 3,
+        "empty_stops": 0,
+        "loc_written": 879,
+        "models_seen": {
+          "do.standard \u2192 voice/coding": 120
+        },
+        "threads_seen": {
+          "main": 120
+        },
+        "single_model_verified": true,
+        "request_models": {
+          "coding": 59
+        }
+      },
+      "oracle": {
+        "seam_integrity": true,
+        "unexpected_edits": [],
+        "tests_passed": true,
+        "test_details": {
+          "./catalog": {
+            "ok": true,
+            "rc": 0,
+            "output": "ok   ./catalog/tests/catalog_test.hl\n\n1 passed, 0 failed"
+          }
+        },
+        "verify_passed": true,
+        "verify_details": {
+          "./gateway": {
+            "ok": true,
+            "rc": 0,
+            "output": "verified: 1 file(s), 0 findings"
+          }
+        },
+        "fleet_passed": true,
+        "build_passed": true,
+        "smoke_pass": 79,
+        "smoke_fail": 0,
+        "smoke_total": 79,
+        "smoke_passed": true,
+        "all_passed": true
+      },
+      "work_dir": "bench/work/candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw__20261215-035146Z/T1"
+    },
+    "T2": {
+      "task": "T2-backends",
+      "telemetry": {
+        "finish_reason": "timeout",
+        "wall_seconds": 2401.99,
+        "run_state": "active",
+        "work_done_clean": false,
+        "rounds": 55,
+        "tokens_in": 4957529,
+        "tokens_out": 159491,
+        "model_seconds": 0.0,
+        "effective_tok_s": 66.4,
+        "tool_calls_total": 94,
+        "tool_errors_total": 3,
+        "toolchain_calls": 0,
+        "compile_errors": 0,
+        "edit_calls": 0,
+        "edit_misses": 0,
+        "doc_lookups": 32,
+        "empty_stops": 0,
+        "loc_written": 0,
+        "models_seen": {
+          "do.standard \u2192 voice/coding": 112
+        },
+        "threads_seen": {
+          "main": 112
+        },
+        "single_model_verified": true,
+        "request_models": {
+          "coding": 56
+        }
+      },
+      "oracle": {
+        "seam_integrity": true,
+        "unexpected_edits": [],
+        "tests_passed": true,
+        "test_details": {
+          "./backends": {
+            "ok": true,
+            "rc": 0,
+            "output": "no `_test.hl` files found under ./backends"
+          }
+        },
+        "verify_passed": false,
+        "verify_details": {
+          "./gateway": {
+            "ok": false,
+            "rc": 1,
+            "output": "import \"../backends\": imported directory ./gateway/../backends contains no .hl files"
+          }
+        },
+        "fleet_passed": true,
+        "build_passed": false,
+        "smoke_pass": 0,
+        "smoke_fail": 0,
+        "smoke_total": 79,
+        "smoke_passed": false,
+        "all_passed": false,
+        "build_output": "import \"../backends\": imported directory ./gateway/../backends contains no .hl files\n\nbuilt: ./replicator/replicator (tuned for this host's CPU, apple-m1; --target-cpu portable for a binary that runs elsewhere)\n"
+      },
+      "work_dir": "bench/work/candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw__20261215-035146Z/T2"
+    },
+    "T3": {
+      "task": "T3-integrate",
+      "telemetry": {
+        "finish_reason": "turn_done",
+        "wall_seconds": 735.5,
+        "run_state": "active",
+        "work_done_clean": true,
+        "rounds": 50,
+        "tokens_in": 3454199,
+        "tokens_out": 47272,
+        "model_seconds": 0.0,
+        "effective_tok_s": 64.27,
+        "tool_calls_total": 76,
+        "tool_errors_total": 1,
+        "toolchain_calls": 20,
+        "compile_errors": 1,
+        "edit_calls": 4,
+        "edit_misses": 0,
+        "doc_lookups": 11,
+        "empty_stops": 0,
+        "loc_written": 810,
+        "models_seen": {
+          "do.standard \u2192 voice/coding": 102
+        },
+        "threads_seen": {
+          "main": 102
+        },
+        "single_model_verified": true,
+        "request_models": {
+          "coding": 50
+        }
+      },
+      "oracle": {
+        "seam_integrity": true,
+        "unexpected_edits": [],
+        "tests_passed": true,
+        "test_details": {
+          "./router": {
+            "ok": true,
+            "rc": 0,
+            "output": "ok   ./router/tests/router_test.hl\n\n1 passed, 0 failed"
+          }
+        },
+        "verify_passed": true,
+        "verify_details": {
+          "./gateway": {
+            "ok": true,
+            "rc": 0,
+            "output": "verified: 1 file(s), 0 findings"
+          },
+          "./replicator": {
+            "ok": true,
+            "rc": 0,
+            "output": "verified: 1 file(s), 0 findings"
+          }
+        },
+        "fleet_passed": true,
+        "build_passed": true,
+        "smoke_pass": 79,
+        "smoke_fail": 0,
+        "smoke_total": 79,
+        "smoke_passed": true,
+        "all_passed": true,
+        "fleet_output": "component `gw` runs `gateway::DepotGateway` from bench/work/candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw__20261215-035146Z/T3/gateway (shape ec0b1ed8ed4b1b26): gw-0\n  subscribes __api.rpc.event as `__ApiRpcEventT`, in process\n  subscribes __api.rpc.ingress as `__ApiRpcIngressT`, in process\n  subscribes __api.rpc.lost as `__ApiRpcLostT`, in process\n  subscr"
+      },
+      "work_dir": "bench/work/candidate-wand-116c985__dsv41-flash-1214-exl3-2.9bpw__20261215-035146Z/T3"
+    }
+  }
+}

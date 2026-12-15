@@ -1,0 +1,156 @@
+{
+  "run_id": "verify-v1-wand-116c985-hb3__qwen4-35b-q8__20261215-064639Z",
+  "label": "verify-v1-wand-116c985-hb3__qwen4-35b-q8",
+  "started_at_utc": "2026-12-15T06:46:39Z",
+  "finished_at_utc": "2026-12-15T06:58:54Z",
+  "suite_version": "depot-bench-v1",
+  "suite_fingerprint": "04523da03ea05740574570ec67296cbf44297720aa6416908e923d5ff418140a",
+  "pairing": {
+    "harness": {
+      "tag": "wand-116c985-hb3",
+      "name": "wand",
+      "git_short": "116c985",
+      "wand_agent_sha256": "6366094026d043ea6730ba5f71714a71745ff3186925dd5e06bf90f826fabf5d",
+      "hale_version": "hale 0.44.0",
+      "hale_sha256": "2976900b1f171c3e71296fea297abb5abc7b6fa5b0a644da6ec4c076a9e98823",
+      "hat_name": "hale",
+      "hat_sha256": "2a9fd7f4fdfcf101da3bb056dbe318bd26d2fc274d385f81a6da19814765914c",
+      "depot_commit": "a77b828",
+      "depot_snapshot_sha256": "80a31d60ae728517529cb87334d27b650e9f742937872ab5bdd893fb370c844f",
+      "workflow": "bare",
+      "mode": "chat",
+      "pure_single_model": true,
+      "max_rounds": 150
+    },
+    "model": {
+      "gateway": "voice://local",
+      "alias": "general",
+      "catalog_model": "qwen",
+      "recipe": "qwen4-35b-a3b",
+      "variant": "gguf-q8_0",
+      "runtime": "llama-server-b12977-cuda",
+      "nodes": [
+        "ember"
+      ],
+      "cache_tokens": 524288,
+      "reserved_bytes": 64882912000,
+      "hardware": {
+        "ember": {
+          "platform": null,
+          "memory_bytes": null,
+          "accelerators": []
+        }
+      },
+      "all_placements": [
+        {
+          "id": "qwen-on-ember",
+          "model": "qwen",
+          "recipe": "qwen4-35b-a3b",
+          "variant": "gguf-q8_0",
+          "runtime": "llama-server-b12977-cuda",
+          "nodes": [
+            "ember"
+          ],
+          "cache_tokens": 524288
+        },
+        {
+          "id": "decision-keep",
+          "model": "decision",
+          "recipe": "jev-style-2b-decision-v3",
+          "variant": "mlx-bf16",
+          "runtime": "decision-0.3.0-mlx",
+          "nodes": [
+            "keep"
+          ],
+          "cache_tokens": 25600
+        },
+        {
+          "id": "qwen-9b-lin1",
+          "model": "qwen-9b",
+          "recipe": "mimo-v2.6-distill-qwen-9b",
+          "variant": "gguf-q8_0",
+          "runtime": "llama-server-b12977-rocm",
+          "nodes": [
+            "lin1"
+          ],
+          "cache_tokens": 91392
+        },
+        {
+          "id": "coder-1214",
+          "model": "dsv41-flash-1214",
+          "recipe": "deepseek-v4.1-flash-1214-p1",
+          "variant": "exl3-2.9bpw",
+          "runtime": "tensorfold-0.7.5",
+          "nodes": [
+            "spark",
+            "flare"
+          ],
+          "cache_tokens": 32768
+        }
+      ]
+    }
+  },
+  "results": {
+    "T1": {
+      "task": "T1-catalog",
+      "telemetry": {
+        "finish_reason": "turn_done",
+        "wall_seconds": 728.74,
+        "run_state": "active",
+        "work_done_clean": true,
+        "rounds": 39,
+        "tokens_in": 2193768,
+        "tokens_out": 30340,
+        "model_seconds": 0.0,
+        "effective_tok_s": 41.63,
+        "tool_calls_total": 56,
+        "tool_errors_total": 6,
+        "toolchain_calls": 13,
+        "compile_errors": 6,
+        "edit_calls": 9,
+        "edit_misses": 0,
+        "doc_lookups": 9,
+        "empty_stops": 0,
+        "loc_written": 851,
+        "models_seen": {
+          "do.standard \u2192 voice/general": 80
+        },
+        "threads_seen": {
+          "main": 80
+        },
+        "single_model_verified": true,
+        "request_models": {
+          "general": 39
+        }
+      },
+      "oracle": {
+        "seam_integrity": true,
+        "unexpected_edits": [],
+        "tests_passed": true,
+        "test_details": {
+          "./catalog": {
+            "ok": true,
+            "rc": 0,
+            "output": "ok   ./catalog/tests/catalog_test.hl\n\n1 passed, 0 failed"
+          }
+        },
+        "verify_passed": true,
+        "verify_details": {
+          "./gateway": {
+            "ok": true,
+            "rc": 0,
+            "output": "verified: 1 file(s), 0 findings"
+          }
+        },
+        "fleet_passed": true,
+        "build_passed": true,
+        "smoke_pass": 79,
+        "smoke_fail": 0,
+        "smoke_total": 79,
+        "smoke_passed": true,
+        "all_passed": true
+      },
+      "work_dir": "bench/work/verify-v1-wand-116c985-hb3__qwen4-35b-q8__20261215-064639Z/T1"
+    }
+  }
+}

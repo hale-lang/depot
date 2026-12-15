@@ -3,3 +3,5 @@
 gateway/gateway
 replicator/replicator
 .hale/
+bench/pinned/
+bench/work/
