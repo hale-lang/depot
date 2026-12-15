@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.0.0",
-  "hale_version": "0.44.0",
+  "handbook_version": "3.1.0",
+  "hale_version": "0.45.0",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -10,7 +10,7 @@
       "path": "HAT.md",
       "extract_fenced_block": true,
       "max_approx_tokens": 1600,
-      "summary": "Tier-0 always-on Hale 0.44.0 builder hat: %DESIGN v1 worldview, idiomatic defaults, top instant-fail gotchas, and fast compiler-oracle hygiene."
+      "summary": "Tier-0 always-on Hale 0.45.0 builder hat: %DESIGN v1 worldview, strong units & shared constitutions, idiomatic defaults, top instant-fail gotchas, and fast compiler-oracle hygiene."
     },
     {
       "id": "hale-planner",
@@ -42,9 +42,17 @@
       "id": "architecture-and-laws",
       "path": "topics/architecture-and-laws.md",
       "title": "Architecture as Law: The Locus Tower, main locus, claims & fleet",
-      "summary": "%DESIGN v1 layered locus tower, core/app split, configured main locus, claims, constitution/adopt, closure/on_failure, placement pools, fleet locus, and unix bus boot order.",
-      "keywords": ["%DESIGN v1", "main locus", "configured main", "claims", "group", "constitution", "adopt", "@sealed", "bus", "topic", "placement", "closure", "on_failure", "fleet locus", "unix boot order"],
-      "links": ["loci-and-packages", "http-and-api", "systems-and-secrets", "dna-and-habitat"]
+      "summary": "%DESIGN v1 layered locus tower, shared policy/law.hl constitution seed, extends std::law::Standard, may_be_empty, program group, hale.toml --matrix, configured main locus, closure/on_failure, placement pools, fleet locus, and unix bus boot order.",
+      "keywords": ["%DESIGN v1", "main locus", "configured main", "policy/law.hl", "claims", "group", "constitution", "adopt", "std::law::Standard", "may_be_empty", "program", "hale.toml", "--matrix", "@sealed", "bus", "topic", "placement", "closure", "on_failure", "fleet locus", "unix boot order"],
+      "links": ["units-and-strong-types", "loci-and-packages", "http-and-api", "systems-and-secrets", "dna-and-habitat"]
+    },
+    {
+      "id": "units-and-strong-types",
+      "path": "topics/units-and-strong-types.md",
+      "title": "Strong Types: Units, Quantities, Bounded Ranges & distinct IDs",
+      "summary": "Compile-time units & quantities (ByteCount, Fee, basis points), 0KiB vs 0B lexer trap, distinct Int/U64 IDs, bounded { range: ... } with auto JSON validation & narrowing policies, Duration/Time, closure compatibility, @form(heap) limits, and hale check --units.",
+      "keywords": ["unit", "quantity", "ByteCount", "0KiB", "0B trap", "distinct", "range", "or clamp", "or wrap", "round", "point", "U64", "Duration", "hale check --units"],
+      "links": ["data-and-codecs", "collections-and-state", "architecture-and-laws"]
     },
     {
       "id": "systems-and-secrets",
@@ -126,8 +134,10 @@
       "check_seeds": ["recipes/tower/core", "recipes/tower/app"],
       "test_seeds": ["recipes/tower/core"],
       "verify_seeds": ["recipes/tower/core", "recipes/tower/app"],
+      "units_seeds": ["recipes/tower/core"],
+      "matrix_root": "",
       "fleet_seed": "",
-      "summary": "Default multi-seed service: core/ (@sealed @form(hashmap), x?: T, api surface, tests) + app/ (main locus, http::Rest + fallback, 5 compiler-proven claims)."
+      "summary": "Default multi-seed service: core/ (CardId distinct Int, EventCount range, @sealed @form(hashmap), x?: T, api surface, tests) + app/ (main locus, http::Rest + fallback, 5 compiler-proven claims)."
     },
     {
       "id": "systems",
@@ -135,17 +145,21 @@
       "check_seeds": ["recipes/systems/client", "recipes/systems/app"],
       "test_seeds": ["recipes/systems/client"],
       "verify_seeds": ["recipes/systems/client", "recipes/systems/app"],
+      "units_seeds": ["recipes/systems/client"],
+      "matrix_root": "",
       "fleet_seed": "",
-      "summary": "Hale 0.44.0 systems & secrets: @sealed Credential.reveal_text() + hmac_sha256 + std::hex::encode + std::http::request, mount-sentinel atomic fs, configured main locus."
+      "summary": "Hale 0.45.0 systems & secrets: ByteCount & HttpStatus strong types, @sealed Credential.reveal_text() + hmac_sha256 + std::hex::encode + std::http::request, mount-sentinel atomic fs, configured main locus."
     },
     {
       "id": "fleet",
       "path": "recipes/fleet",
-      "check_seeds": ["recipes/fleet/proto", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
+      "check_seeds": ["recipes/fleet/proto", "recipes/fleet/policy", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
       "test_seeds": [],
-      "verify_seeds": ["recipes/fleet/proto", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
+      "verify_seeds": ["recipes/fleet/proto", "recipes/fleet/policy", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
+      "units_seeds": ["recipes/fleet/proto"],
+      "matrix_root": "recipes/fleet",
       "fleet_seed": "recipes/fleet/fleet",
-      "summary": "Multi-binary platform: shared constitution/adopt, forbid reaches avoiding gate, closure/on_failure, @form(heap)/@form(lru_cache), and fleet locus."
+      "summary": "Multi-binary platform: strong Fee/JobId/PriorityLevel/JobCount units, shared policy/law.hl constitution (PlatformBase extends std::law::Standard -> GatewayLaw & WorkerLaw), hale.toml --matrix, closure/on_failure, @form(heap)/@form(lru_cache), and fleet locus."
     },
     {
       "id": "crud",

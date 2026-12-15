@@ -2,13 +2,16 @@
 // with path/body assembly, HTTP status annotations, @not_found error classes,
 // x?: T optional PATCH fields, and a static-asset fallback on the same port.
 
+/// Nominal note identifier (`distinct Int` prevents accidental arithmetic on IDs).
+type NoteId = distinct Int;
+
 @wire_case(snake)
 type Priority = enum { Low, Medium, High };
 
 type Empty { }
 
 type Note {
-    id: Int `json:"id"`;
+    id: NoteId `json:"id"`;
     title: String `json:"title"`;
     priority: Priority = Priority::Medium `json:"priority"`;
     updated_at: Time `json:"updated_at"`;
@@ -24,11 +27,11 @@ type CreateNote {
 }
 
 type NoteKey {
-    id: Int `json:"id"`;
+    id: NoteId `json:"id"`;
 }
 
 type PatchNote {
-    id: Int `json:"id"`;
+    id: NoteId `json:"id"`;
     title?: String `json:"title"`;
     priority?: Priority `json:"priority"`;
 }
@@ -70,7 +73,7 @@ locus Notes {
             fail NoteError::Invalid("title is required");
         }
         let note = Note {
-            id: self.next_id,
+            id: NoteId(self.next_id),
             title: title,
             priority: req.priority,
             updated_at: std::time::current(),

@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.0 · Hale 0.44.0)
+# Hale Agent Handbook (v3.1 · Hale 0.45.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -28,8 +28,9 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 
 | Layer | Seed | What lives here | Verified by |
 |---|---|---|---|
-| **0–1. Domain (`Σ-proto` + `Σ`)** | `core/` (or `proto/` + `store/`) | `type` records, `x?: T`, `@wire_case` enums, `topic`s, `constitution`s, `@sealed` `@form` loci, `api` surface, `tests/*_test.hl` | `hale check ./core && hale test ./core` |
-| **2. Entrypoint (`main locus` `⊥`)** | `app/` (or `gateway/`) | `import "../core" as core;`, `main locus App { claims { ... } params { ... } placement { ... } }`, env injection in `fn main()` | `hale check ./app && hale verify ./app && hale build ./app` |
+| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/` + `policy/` | `proto/`: pure `type`s, units (`ByteCount`, `Fee`), `distinct` IDs, `{ range: ... }`, `x?: T`, `@wire_case` enums, `topic`s (NO publishing loci!). `policy/law.hl`: shared `group`s & `constitution`s (`extends std::law::Standard`) | `hale check --units ./proto && hale doc ./policy` |
+| **1. Domain (`Σ`)** | `core/` (or `catalog/`, `backends/`, `router/`) | `@sealed` `@form` loci, `closure` invariants, `api` surface, `tests/*_test.hl` | `hale check ./core && hale test ./core` |
+| **2. Entrypoint (`main locus` `⊥`)** | `app/` (or `gateway/`, `worker/`) | `import "../policy" as policy;`, local role groups (`may_be_empty` if omitted), `main locus App { claims { adopt ...; } params placement }`, env injection in `fn main()` | `hale check --matrix . && hale verify ./app && hale build ./app` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` *(when >1 binary)* | `fleet locus` composing multiple entrypoints + cross-binary `bindings` & `claims` | `hale fleet check ./fleet` |
 
 *(Only use a single seed with plain `fn main()` for tiny throwaway scripts or when a task spec explicitly requires a single directory.)*
@@ -40,7 +41,8 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 
 | If you're about to write… | Reach for this in Hale instead | Read node |
 |---|---|---|
-| One monolithic `fn main()` with comments about boundaries | **`core/` + `app/` `main locus` + `@sealed` + `claims { ... }`** (compiler-proven laws!) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
+| One monolithic `fn main()` or laws in `.md` prose | **`policy/law.hl` shared `constitution` + `hale.toml` `--matrix` + `@sealed` + `claims { adopt ...; }`** | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
+| Bare `Int` for IDs, sizes, money, priorities, counts, ports | **`distinct Int`/`U64`**, **`quantity Int in B`** (`100MiB`, `0KiB`), **`Int { range: 1..=10; }`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
 | Manual `is_route` + 405 + JSON error escaping | **`api` surface + `http::Rest`** (`at "PATCH /api/x/{id}"`, `status:`, `@not_found`, `fallback:`) | [topics/http-and-api.md](topics/http-and-api.md) |
 | Sibling components calling each other directly | **`topic` + `bus { publish; subscribe; }`** (`Topic <- ev;`) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
 | Manual `has_title`/`has_tags` PATCH struct + `find_string_field` | **`x?: T` optional fields** + **`Type::api_decode` / `Type::api_encode`** (auto `has_x`!) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
@@ -56,7 +58,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 
 ## 3. Top 16 Instant-Fail Gotchas
 
-1. **Field defaults BEFORE tags:** `next_id: Int = 1 \`json:"next_id"\`;` — never tag before default.
+1. **Field defaults BEFORE tags & `0B` lexer trap:** `max_bytes: ByteCount = 100MiB \`json:"max_bytes"\`;` — never tag before default. Never write `0B` or `0byte` (lexes as binary prefix `0b`/`0B`!) — spell zero bytes as **`0KiB`** (or `0 * 1B`).
 2. **`bounded[T; N]` takes NO default** (starts empty) and uses **`xs.count()`** (NOT `len(xs)`), **`xs.at(i) or ...`**, **`xs.set(i, v) or ...`** (NOT `xs[i]`).
 3. **Optional fields (`x?: T`) codec:** Use **`Type::api_decode` / `Type::api_encode`** (or `api` surfaces) so `has_x` flags are populated/omitted! Guard all-optional raw bodies with **`std::json::valid_object(req.body)`** before `api_decode`.
 4. **`or` is mandatory on `fallible(E)` calls and forbidden on infallible calls:** NEVER bind a `() fallible(E)` call (`remove`, `write_file`, `rename`) with `let _ = ...;` — write it as a statement (`self.table.remove(id) or fail ...;`), and **always end `or { ... };` with a trailing semicolon**.
@@ -77,7 +79,8 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 
 ## 4. Knowledge Graph Index (Read On Demand · Machine Manifest: [index.json](index.json))
 
-- **[topics/architecture-and-laws.md](topics/architecture-and-laws.md)** `[%DESIGN v1, main locus, configured main, claims, group, constitution, @sealed, bus, topic, placement, fleet locus, unix boot order]`
+- **[topics/architecture-and-laws.md](topics/architecture-and-laws.md)** `[%DESIGN v1, main locus, configured main, policy/law.hl, constitution, extends std::law::Standard, may_be_empty, program, hale.toml --matrix, @sealed, bus, topic, placement, fleet locus, unix boot order]`
+- **[topics/units-and-strong-types.md](topics/units-and-strong-types.md)** `[unit, quantity, ByteCount, 0KiB vs 0B trap, distinct Int/U64, { range: low..=high }, or clamp/wrap, boundary { round: }, point, Duration, hale check --units]`
 - **[topics/systems-and-secrets.md](topics/systems-and-secrets.md)** `[std::secret::Credential/Signer, reveal_text taint, SigV4, std::crypto, std::hex, base64, std::http::request, ClientRequest, Bytes, BytesBuilder, std::io::fs, mount sentinel]`
 - **[topics/data-and-codecs.md](topics/data-and-codecs.md)** `[type, x?: T, has_x, clearable, api_decode/api_encode, valid_object, JsonError, @wire_case, E::parse/name, Time microsecond RFC3339, distinct, @display]`
 - **[topics/collections-and-state.md](topics/collections-and-state.md)** `[@form(hashmap|vec|set|lru_cache|heap|ring_buffer), indexed_by, wrapper records, lru no-iteration, hot-path copy, bounded[T; N], [T; N]]`
@@ -90,7 +93,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 - **Compiler-Verified Recipes (checked, tested, formatted & verified with 0 findings via [verify_handbook.sh](verify_handbook.sh)):**
   - **[recipes/tower/](recipes/tower/app/main.hl)** *(Recommended default for a service!)* — Multi-seed layered tower (`core/` + `app/` `main locus`, `http::Rest` + `fallback:`, 5 `claims`, `hale verify` 0 findings).
   - **[recipes/systems/](recipes/systems/app/main.hl)** *(Secrets, crypto, outbound HTTP & atomic fs!)* — `@sealed` `Credential.reveal_text()` + `hmac_sha256` + `std::hex::encode` + `std::http::request`, atomic `std::io::fs` + mount sentinel, configured `main locus` env injection, `hale verify` 0 findings!
-  - **[recipes/fleet/](recipes/fleet/fleet/main.hl)** *(Multi-binary platform & constitutions!)* — `constitution`/`adopt`, `forbid reaches ... avoiding ...`, `closure`/`on_failure`, `@form(heap)`/`@form(lru_cache)`, `hale fleet check`.
+  - **[recipes/fleet/](recipes/fleet/policy/law.hl)** *(Multi-binary platform, shared constitution & strong units!)* — Pure `proto/` (`Fee`, `JobId`, `PriorityLevel`, `JobCount`, `Duration`), shared `policy/law.hl` (`PlatformBase extends std::law::Standard` → `GatewayLaw`/`WorkerLaw`), `hale.toml` + `hale check --matrix`, `closure`/`on_failure`, `@form(heap)`/`@form(lru_cache)`, `hale fleet check`.
   - **[recipes/crud/main.hl](recipes/crud/main.hl)** + **[recipes/crud/tests/crud_test.hl](recipes/crud/tests/crud_test.hl)** — Single-seed `std::http::Server` fallback for exact custom error JSON/status codes.
 - **Role Hats for Agent Harnesses (`wand` / MCP):**
   - **[HAT.md](HAT.md)** — Tier-0 always-on `hale` builder hat (`main`, `<= 1.5K` tokens).

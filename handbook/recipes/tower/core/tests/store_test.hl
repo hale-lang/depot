@@ -5,7 +5,7 @@ fn main() {
     let c1 = store.create(
         core::CreateCard { title: " Build tower ", priority: core::Priority::High },
     ) or raise;
-    std::test::assert_eq_int(c1.id, 1, "first id");
+    std::test::assert_eq_int(Int(c1.id), 1, "first id");
     std::test::assert_eq_str(c1.title, "Build tower", "trimmed title");
     std::test::assert_eq_str(core::Priority::name(c1.priority), "high", "priority");
 
@@ -16,8 +16,8 @@ fn main() {
     std::test::assert_eq_str(c2.title, "Build tower", "title preserved");
     std::test::assert_eq_str(core::Column::name(c2.column), "doing", "column moved");
 
-    let _ = store.remove(core::CardKey { id: 1 }) or raise;
+    let _ = store.remove(core::CardKey { id: core::CardId(1) }) or raise;
     let b = store.board(core::Empty { });
     std::test::assert_eq_int(b.cards.count(), 0, "empty after delete");
-    std::test::assert_eq_int(b.next_id, 2, "id monotonic");
+    std::test::assert_eq_int(Int(b.next_id), 2, "id monotonic");
 }

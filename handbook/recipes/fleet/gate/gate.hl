@@ -1,13 +1,14 @@
-// Verified multi-binary Hale 0.41 recipe — Layer 1: Domain loci (`gate/`).
-// Demonstrates `@form(heap)`, `@form(lru_cache)`, `@sealed`, `closure` + `on_failure`,
-// lateral `topic` publishing, and declarative `api` with 0-arg GET!
+// Verified multi-binary Hale 0.45 recipe — Layer 1: Domain loci (`gate/`).
+// Demonstrates `@form(heap)` ordered by `Duration`, `@form(lru_cache)`, `@sealed`,
+// unit-typed `Fee` conservation `closure` + `on_failure`, lateral `topic` publishing,
+// and declarative `api` with 0-arg GET!
 
 import "../proto" as proto;
 
 @form(heap)
 locus JobHeap {
     capacity {
-        heap jobs of proto::Job ordered_by min priority;
+        heap jobs of proto::Job ordered_by min target_delay;
     }
 }
 
@@ -21,21 +22,25 @@ locus IdemCache {
 @sealed
 locus Ledger {
     params {
-        debits: Int = 0;
-        credits: Int = 0;
+        debits: proto::Fee = 0cent;
+        credits: proto::Fee = 0cent;
     }
 
     closure balanced {
-        self.debits ~~ self.credits within 0;
+        self.debits ~~ self.credits within 0cent;
         epoch tick;
     }
 
-    fn record(amount: Int) fallible(proto::ApiError) {
-        if amount <= 0 {
+    fn record(amount: proto::Fee) fallible(proto::ApiError) {
+        if amount <= 0cent {
             fail proto::ApiError::Invalid("amount must be positive");
         }
         self.debits = self.debits + amount;
         self.credits = self.credits + amount;
+    }
+
+    fn total_credits() -> proto::Fee {
+        return self.credits;
     }
 }
 
@@ -43,7 +48,7 @@ locus Ledger {
 locus AdmissionGate {
     params {
         next_id: Int = 1;
-        accepted: Int = 0;
+        accepted: proto::JobCount = 0;
         ledger: Ledger = Ledger { };
         idem: IdemCache = IdemCache { };
         queue: JobHeap = JobHeap { };
@@ -58,7 +63,11 @@ locus AdmissionGate {
     }
 
     fn stats() -> proto::QueueStats {
-        return proto::QueueStats { queued: self.queue.len(), accepted: self.accepted };
+        return proto::QueueStats {
+            queued: proto::JobCount(self.queue.len()) or clamp,
+            accepted: self.accepted,
+            total_fees: self.ledger.total_credits(),
+        };
     }
 
     @bounded_by(jobs)
@@ -71,13 +80,26 @@ locus AdmissionGate {
         if self.idem.contains(key) {
             fail proto::ApiError::Conflict("duplicate idempotency key");
         }
-        self.ledger.record(1) or raise;
-        let job = proto::Job { id: self.next_id, key: key, priority: req.priority, title: title };
+        let fee: proto::Fee = 1USD;
+        self.ledger.record(fee) or raise;
+        let id = proto::JobId(self.next_id);
+        let job = proto::Job {
+            id: id,
+            key: key,
+            priority: req.priority,
+            target_delay: req.target_delay,
+            fee: fee,
+            title: title,
+        };
         self.next_id = self.next_id + 1;
-        self.accepted = self.accepted + 1;
+        self.accepted = proto::JobCount(Int(self.accepted) + 1) or clamp;
         self.idem.put(proto::SeenKey { key: key, job_id: job.id });
         self.queue.push(job);
-        proto::JobChanged <- proto::JobEvent { id: job.id, kind: "submitted" };
+        proto::JobChanged <- proto::JobEvent {
+            id: job.id,
+            kind: "submitted",
+            priority: job.priority,
+        };
         return job;
     }
 }

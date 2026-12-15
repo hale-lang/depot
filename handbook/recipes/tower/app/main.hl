@@ -7,7 +7,7 @@ import "../core" as core;
 
 locus AuditLog {
     params {
-        events: Int = 0;
+        events: core::EventCount = 0;
     }
 
     bus {
@@ -15,7 +15,7 @@ locus AuditLog {
     }
 
     fn on_changed(ev: core::CardEvent) {
-        self.events = self.events + 1;
+        self.events = core::EventCount(Int(self.events) + 1) or clamp;
     }
 }
 

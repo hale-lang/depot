@@ -4,6 +4,16 @@
 //   - Pure testable SigV4 helper beside the live @sealed wire path
 //   - Atomic std::io::fs write (same-mount .staging/ + rename) & mount-sentinel liveness
 
+unit B;
+unit KiB = 1024 B;
+unit MiB = 1024 KiB;
+
+/// Exact payload byte count (`quantity Int in B`; note `0KiB` for zero since `0B` is binary prefix).
+type ByteCount = quantity Int in B;
+
+/// Standard HTTP response status code (`fits in: u16`).
+type HttpStatus = Int { range: 100..=599; }
+
 type ClientError = enum {
     @not_found NotFound(String),
     BadUrl(String),
@@ -15,7 +25,7 @@ type ClientError = enum {
 type PutResult {
     path: String `json:"path"`;
     sha256: String `json:"sha256"`;
-    bytes: Int `json:"bytes"`;
+    bytes: ByteCount `json:"bytes"`;
 }
 
 /// Recursively create directory levels (`std::io::fs::mkdir` is single-level POSIX mkdir).
@@ -105,7 +115,7 @@ locus LocalStore {
         return PutResult {
             path: dst,
             sha256: std::hex::encode(std::crypto::sha256(data)),
-            bytes: len(data),
+            bytes: len(data) * 1B,
         };
     }
 
@@ -136,7 +146,11 @@ locus SignedRelay {
         return self.secret.ready();
     }
 
-    fn push_signed(path: String, amz_date: String, body: Bytes) -> Int fallible(ClientError) {
+    fn push_signed(
+        path: String,
+        amz_date: String,
+        body: Bytes
+    ) -> HttpStatus fallible(ClientError) {
         let parsed = std::http::parse_url(self.endpoint + path) or fail ClientError::BadUrl(
             err.detail,
         );
@@ -186,6 +200,6 @@ locus SignedRelay {
                 body: body,
             },
         ) or fail ClientError::Transport(err.detail);
-        return resp.status;
+        return HttpStatus(resp.status) or clamp;
     }
 }

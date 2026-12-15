@@ -1,39 +1,55 @@
-// Verified multi-binary Hale 0.41 recipe — Layer 0: Pure Σ-proto seed (`proto/`).
-// Keep `proto/` pure (types, `topic`s, `constitution`s — NO publishing loci!) so
-// subscriber binaries (`worker/`) can import `proto/` without pulling publisher declarations
-// into their fleet topology!
+// Verified multi-binary Hale 0.45 recipe — Layer 0: Pure Σ-proto seed (`proto/`).
+// Uses idiomatic compile-time units, bounded ranges, and `distinct` IDs instead of raw `Int`.
+// Keep `proto/` pure (types & `topic`s — NO publishing loci!) so subscriber binaries
+// (`worker/`) import `proto/` without pulling publisher declarations into their fleet topology.
+// Shared architectural laws live in `../policy/law.hl`.
 
+unit cent;
+unit USD = 100 cent;
+
+/// Exact admission fee / ledger amount in cents (no float drift, audited by `hale check --units`).
+type Fee = quantity Int in cent;
+
+/// Nominal job identifier (`distinct Int` prevents accidental arithmetic on IDs).
 type JobId = distinct Int;
 
-@wire_case(snake)
-type Priority = enum { High, Normal, Low };
+/// Bounded queue priority (`1` = urgent .. `10` = background; validated automatically on JSON decode).
+type PriorityLevel = Int { range: 1..=10; }
+
+/// Non-negative job / event counter (`fits in: u32`).
+type JobCount = Int { range: 0..1_000_000; }
 
 type Job {
-    id: Int `json:"id"`;
+    id: JobId `json:"id"`;
     key: String `json:"key"`;
-    priority: Int `json:"priority"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    target_delay: Duration = 5s `json:"target_delay"`;
+    fee: Fee = 1USD `json:"fee"`;
     title: String `json:"title"`;
 }
 
 type SubmitJob {
     key: String `json:"key"`;
-    priority: Int = 5 `json:"priority"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    target_delay: Duration = 5s `json:"target_delay"`;
     title: String `json:"title"`;
 }
 
 type SeenKey {
     key: String;
-    job_id: Int;
+    job_id: JobId;
 }
 
 type QueueStats {
-    queued: Int = 0 `json:"queued"`;
-    accepted: Int = 0 `json:"accepted"`;
+    queued: JobCount = 0 `json:"queued"`;
+    accepted: JobCount = 0 `json:"accepted"`;
+    total_fees: Fee = 0cent `json:"total_fees"`;
 }
 
 type JobEvent {
-    id: Int;
+    id: JobId;
     kind: String;
+    priority: PriorityLevel = 5;
 }
 
 topic JobChanged {
@@ -46,9 +62,3 @@ type ApiError = enum {
     @conflict Conflict(String),
     Invalid(String),
 };
-
-/// Shared architectural constitution adopted by every entrypoint that holds a ledger & gate.
-constitution PlatformLaw {
-    ledger_is_sealed: require sealed(all ledger_g);
-    gate_is_sealed: require sealed(all gate_g);
-}

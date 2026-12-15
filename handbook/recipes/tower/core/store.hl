@@ -2,6 +2,12 @@
 // Pure wire types, @wire_case enums, x?: T optional PATCH fields, native Time,
 // @form(hashmap), @sealed domain store, and declarative `api` surface.
 
+/// Nominal card identifier (`distinct Int` prevents accidental arithmetic on IDs).
+type CardId = distinct Int;
+
+/// Non-negative event counter (`fits in: u32`).
+type EventCount = Int { range: 0..1_000_000; }
+
 @wire_case(snake)
 type Column = enum { Todo, Doing, Done };
 
@@ -11,7 +17,7 @@ type Priority = enum { Low, Medium, High };
 type Empty { }
 
 type Card {
-    id: Int `json:"id"`;
+    id: CardId `json:"id"`;
     title: String `json:"title"`;
     column: Column = Column::Todo `json:"column"`;
     priority: Priority = Priority::Medium `json:"priority"`;
@@ -21,7 +27,7 @@ type Card {
 }
 
 type Board {
-    next_id: Int = 1 `json:"next_id"`;
+    next_id: CardId = 1 `json:"next_id"`;
     cards: bounded[Card; 128] `json:"cards"`;
 }
 
@@ -33,11 +39,11 @@ type CreateCard {
 }
 
 type CardKey {
-    id: Int `json:"id"`;
+    id: CardId `json:"id"`;
 }
 
 type PatchCard {
-    id: Int `json:"id"`;
+    id: CardId `json:"id"`;
     title?: String;
     column?: Column;
     priority?: Priority;
@@ -45,7 +51,7 @@ type PatchCard {
 }
 
 type CardEvent {
-    id: Int;
+    id: CardId;
     action: String;
 }
 
@@ -115,7 +121,7 @@ locus CardStore {
     }
 
     fn board(req: Empty) -> Board {
-        let mut out = Board { next_id: self.next_id };
+        let mut out = Board { next_id: CardId(self.next_id) };
         for c in self.table.entries {
             out.cards.push(copy_card(c)) or discard;
         }
@@ -137,7 +143,7 @@ locus CardStore {
         }
         let now = std::time::current();
         let card = Card {
-            id: self.next_id,
+            id: CardId(self.next_id),
             title: title,
             column: req.column,
             priority: req.priority,

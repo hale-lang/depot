@@ -1,0 +1,12 @@
+[project]
+name = "platform-fleet-recipe"
+
+[claims]
+base = "PlatformBase"
+
+[environments.local]
+entrypoints = ["gateway", "worker"]
+source_only = true
+
+[fleets]
+local = "fleet"

@@ -1,7 +1,9 @@
 // Verified multi-binary recipe — Binary #2: Worker (`main locus Worker`).
-// Subscribes laterally to `proto::JobChanged` with a bounded ring buffer.
+// Subscribes laterally to `proto::JobChanged` with a bounded ring buffer and adopts
+// the shared `WorkerLaw` from `../policy/law.hl` (zero inline claims).
 
 import "../proto" as proto;
+import "../policy" as policy;
 
 @form(ring_buffer, cap = 64)
 locus RecentEvents {
@@ -13,7 +15,7 @@ locus RecentEvents {
 @sealed
 locus Auditor {
     params {
-        seen: Int = 0;
+        seen: proto::JobCount = 0;
         recent: RecentEvents = RecentEvents { };
     }
 
@@ -22,17 +24,21 @@ locus Auditor {
     }
 
     fn on_job(ev: proto::JobEvent) {
-        self.seen = self.seen + 1;
+        self.seen = proto::JobCount(Int(self.seen) + 1) or clamp;
         let _ = self.recent.push(ev);
     }
 }
 
-group auditor_g = { Auditor };
+/// Stateful domain loci inside the worker binary.
+group domain_g = { Auditor };
+/// Non-network domain loci forbidden from dialing outbound HTTP.
+group no_net_g = { Auditor };
+/// Worker exposes no HTTP edge surface.
+group edge_g = { } may_be_empty;
 
 main locus Worker {
     claims {
-        auditor_is_sealed: require sealed(all auditor_g);
-        auditor_listens: require subscribes(some auditor_g, topic proto::JobChanged);
+        adopt WorkerLaw;
     }
 
     params {

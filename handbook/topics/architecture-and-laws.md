@@ -1,6 +1,6 @@
 # Architecture as Law: The Locus Tower, `main locus`, `claims` & `fleet`
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [systems-and-secrets.md](systems-and-secrets.md) · [dna-and-habitat.md](dna-and-habitat.md) · [recipes/tower/](../recipes/tower/app/main.hl)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](units-and-strong-types.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [systems-and-secrets.md](systems-and-secrets.md) · [dna-and-habitat.md](dna-and-habitat.md) · [recipes/tower/](../recipes/tower/app/main.hl) · [recipes/fleet/](../recipes/fleet/policy/law.hl)
 
 Hale is not "Go with `locus` instead of `struct`." Every non-trivial Hale program is a **layered locus tower** (`%DESIGN v1`) with compiler-checked architectural boundaries.
 
@@ -8,9 +8,9 @@ Hale is not "Go with `locus` instead of `struct`." Every non-trivial Hale progra
 
 | Layer | Seed(s) | What lives here | Verified by |
 |---|---|---|---|
-| **0. Values (`Σ-proto`)** | `core/` | Pure `type` records, `x?: T`, `@wire_case` enums, `Time`, `distinct` IDs, `topic` declarations | `hale check ./core` |
+| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/`, `policy/` | `proto/`: pure `type`s, units, `distinct` IDs, ranges, `x?: T`, `@wire_case` enums, `topic`s. `policy/`: shared `group`s and `constitution`s (single source of truth for all binaries!) | `hale check --units ./proto` & `hale doc ./policy` |
 | **1. Domain Loci (`Σ`)** | `core/`, `store/` | `@sealed` state loci, `@form(...)` capacity pools, `closure` invariants, business methods, unit tests (`tests/*_test.hl`) | `hale test ./core` |
-| **2. Entrypoint (`⊥` = `main locus`)** | `app/` (or `server/`) | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), `main locus App { params placement bindings claims }` | `hale check ./app` & `hale verify ./app` |
+| **2. Entrypoint (`⊥` = `main locus`)** | `app/` (or `gateway/`, `worker/`) | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), local role-group bindings, `main locus App { claims { adopt ...; } params placement bindings }` | `hale check --matrix .` & `hale verify ./app` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` | Multiple `main locus` binaries composed across hosts with cross-binary `bindings` and `claims` | `hale fleet check ./fleet` |
 
 **Why split `core/` (testable domain seed) from `app/` (`main locus` + `claims`)?**
@@ -107,25 +107,65 @@ fn main() {
 ```
 *(Unmentioned `main locus` params keep their defaults. This is the only place a nested child-locus literal is needed for runtime injection.)*
 
-### Shared Laws (`constitution` & `adopt`)
-Define reusable laws in a shared policy/proto seed and adopt them in each `main locus`:
+### Shared Constitutions: One Policy Seed + `hale.toml` `--matrix` (Never Laws in Markdown!)
+
+In any multi-binary codebase, **never scatter architectural laws in Markdown docs or copy inline `claims { }` blocks across binaries**. Place shared `group`s (`net_g`) and the full `constitution` hierarchy in a **pure Layer-0 `policy/law.hl` seed** (documented with `///` comments so `hale doc ./policy` renders the entire constitutional spec!) and bind every binary entrypoint in **`hale.toml`** so **`hale check --matrix .`** enforces the base law across the whole repository (see compiler-verified [recipes/fleet/policy/law.hl](../recipes/fleet/policy/law.hl) and [recipes/fleet/hale.toml](../recipes/fleet/hale.toml)):
+
 ```hale
-constitution PlatformLaw {
-    // Every path from edge to ledger MUST pass through gate:
-    gated_mutations: forbid reaches(edge_g, ledger_g) avoiding gate_g;
-    sealed_ledger:   require sealed(all ledger_g);
+// policy/law.hl — imports ONLY `../proto` (NEVER publishing seeds!)
+import "../proto" as proto;
+
+/// Outbound HTTP client calls (`std::http::*`).
+group net_g = { std::http::* };
+
+/// Base law enforced on EVERY binary via `hale.toml` `[claims] base`.
+/// Extending `std::law::Standard` forbids raw `stdio` outside `std::log::*`.
+constitution PlatformBase extends std::law::Standard {
+    /// Every binary's stateful domain loci must be `@sealed`.
+    domain_is_sealed: require sealed(all domain_g);
+    /// Edge/HTTP fallback surfaces never touch secrets directly.
+    edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
+    /// Non-network domain loci never dial outbound HTTP.
+    isolated_never_dials_http: forbid reaches(no_net_g, net_g);
 }
-// Optional inheritance (strictly additive — cannot weaken base claims):
-constitution StrictLaw extends PlatformLaw {
-    no_unconfined_secrets: forbid reaches(edge_g, effects(secret_use));
+
+/// Additive extensions (union-only — cannot override or weaken base claims):
+constitution GatewayLaw extends PlatformBase {
+    edge_never_bypasses_gate: forbid reaches(edge_g, ledger_g) avoiding gate_g;
+    one_job_publisher: count publishers(topic proto::JobChanged) == 1;
 }
-// Inside any `main locus` (imported user constitutions are named BARE, NOT `proto::PlatformLaw`;
-// only stdlib constitutions take a path like `adopt std::law::Standard;`).
-// Declare any groups referenced by the constitution locally in the adopting entrypoint!
-claims {
-    adopt PlatformLaw;
+
+constitution WorkerLaw extends PlatformBase {
+    worker_listens: require subscribes(some domain_g, topic proto::JobChanged);
+    // Built-in `program` group resolves to all loci/fns in the adopting entrypoint's own seed!
+    worker_never_touches_secrets: forbid reaches(program, effects(secret_use));
+    worker_never_dials_http: forbid reaches(program, net_g);
 }
 ```
+
+Bind every binary in `hale.toml` so adding an unlisted binary or dropping the base law is a **hard compile error**:
+
+```toml
+[project]
+name = "platform"
+
+[claims]
+base = "PlatformBase"          # Enforced in EVERY environment (or `no_base = true` + per-env `constitution = "..."`)
+
+[environments.local]
+entrypoints = ["gateway", "worker"]
+source_only = true             # Base + source `adopt` claims (diamond-deduplicated automatically!)
+```
+
+Critical constitution & matrix rules (compiler-verified on Hale 0.45):
+- **Keep `policy/` pure:** Import ONLY `../proto` (never a seed that declares `bus { publish ...; }`), otherwise subscriber binaries importing `../policy` inherit the publisher declaration and trigger an ambiguous bus-binding role error.
+- **Bare `adopt` for imported user constitutions:** Write `claims { adopt GatewayLaw; }` (NOT `policy::GatewayLaw`; only stdlib constitutions take a path like `std::law::Standard`).
+- **Omitted subsystems use `may_be_empty`:** If a binary (like `worker/`) has no HTTP edge surface, declare `group edge_g = { } may_be_empty;` locally so `PlatformBase` still evaluates cleanly across all binaries.
+- **Built-in `program` group:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed.
+- **Matrix & workspace CI commands:**
+  - `hale check --matrix .` — verifies every `(entrypoint, environment)` pair in `hale.toml` AND fails if any `main locus` directory under `.` is unlisted! (Keep untracked scratch worktrees in dot-directories like `.bench-work/`, which `hale` skips alongside `vendor/` and `target/`.)
+  - `hale check --workspace .` — checks every seed and `*_test.hl` independently.
+  - `hale doc ./policy` — renders all documented groups, constitutions, and claims straight from source.
 
 ### Runtime Invariants & Supervision (`closure`, `violate`, `on_failure`)
 Use `fallible(E)` for bad caller input; use `closure` + `on_failure` for broken structural invariants:

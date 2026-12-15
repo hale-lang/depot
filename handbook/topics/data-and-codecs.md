@@ -1,14 +1,16 @@
 # Data, Enums, Optional Fields & JSON Codecs
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [collections-and-state.md](collections-and-state.md) · [strings-and-json.md](strings-and-json.md) · [http-and-api.md](http-and-api.md)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](units-and-strong-types.md) · [collections-and-state.md](collections-and-state.md) · [strings-and-json.md](strings-and-json.md) · [http-and-api.md](http-and-api.md)
 
 ## 1. Records (`type`)
 
 Records are pure, value-copied data declared at top level (never inside a `locus`; cannot hold a `locus` field).
 
 ```hale
+type CardId = distinct Int;
+
 type Card {
-    id: Int `json:"id"`;
+    id: CardId `json:"id"`;
     title: String `json:"title"`;
     priority: Priority = Priority::Medium `json:"priority"`;  // default BEFORE tag!
     tags: bounded[String; 8] `json:"tags"`;                   // bounded takes NO default
@@ -73,7 +75,7 @@ type Column = enum { Todo, Doing, Done };
 
 - **`Time`:** native UTC nanosecond instant (`std::time::current()`). Serializes/parses automatically as RFC 3339 **with microsecond precision** (e.g. `"2026-12-13T22:58:16.747946Z"` — **27 chars**, NOT whole-second 20 chars!) in `to_json`/`from_json`, `api_encode`/`api_decode`, and `std::time::iso8601(t)`. Format to String with **`std::time::iso8601(t)`** or `to_string(t)` (NOT `t.iso8601()` — `Time` has no method-chaining!). If a wire protocol (like AWS SigV4) needs whole seconds, slice `iso[0..19] + "Z"` or build from `std::time::unix(t)`. Arithmetic: `Time ± Duration -> Time`, `Time - Time -> Duration` (e.g., `50ms`, `2s`, `1min`).
 - **`Decimal<S>`:** exact fixed-scale decimal (`42.50d`), serializes without float drift.
-- **`distinct Int` / `distinct U64`:** nominal IDs (`type CardId = distinct Int;`, convert with `CardId(n)` / `Int(id)`).
+- **`distinct` IDs, units & bounded ranges:** Prefer `type CardId = distinct Int;`, `type ByteCount = quantity Int in B;`, and `type PriorityLevel = Int { range: 1..=10; }` over raw `Int` (wire-validated automatically on `api_decode`/`from_json` and audited by `hale check --units`). See [units-and-strong-types.md](units-and-strong-types.md).
 - **`@display(...)`:** declare display templates on records or enum variants (`@display("${dollars}.{cents:0>2}")`) used automatically by `println`, `to_string`, `+`, and f-strings.
 
 ## 5. Codec Quick Comparison

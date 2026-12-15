@@ -1,0 +1,38 @@
+// Verified multi-binary Hale 0.45 recipe — Layer 0: Shared policy seed (`policy/`).
+// Single source of truth for architectural laws enforced across EVERY binary via
+// `hale.toml` (`[claims] base = "PlatformBase"`) and `hale check --matrix`.
+// Imports ONLY `../proto` (never publishing seeds like `../gate`).
+
+import "../proto" as proto;
+
+/// Outbound HTTP client calls (`std::http::*`).
+group net_g = { std::http::* };
+
+/// Base architectural law enforced on every binary in the fleet via `hale.toml`.
+/// Extends `std::law::Standard` so all output flows through `std::log::*`.
+constitution PlatformBase extends std::law::Standard {
+    /// Every binary's stateful domain loci must be `@sealed`.
+    domain_is_sealed: require sealed(all domain_g);
+    /// Edge/HTTP fallback surfaces never touch secrets directly.
+    edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
+    /// Isolated domain loci (ledger, worker auditor) never dial outbound HTTP.
+    isolated_never_dials_http: forbid reaches(no_net_g, net_g);
+}
+
+/// Architectural constitution for the Gateway binary.
+constitution GatewayLaw extends PlatformBase {
+    /// The HTTP edge never bypasses the admission gate to reach the ledger.
+    edge_never_bypasses_gate: forbid reaches(edge_g, ledger_g) avoiding gate_g;
+    /// Exactly one locus in the gateway publishes `proto::JobChanged`.
+    one_job_publisher: count publishers(topic proto::JobChanged) == 1;
+}
+
+/// Architectural constitution for the background Worker binary.
+constitution WorkerLaw extends PlatformBase {
+    /// The worker subscribes to `proto::JobChanged`.
+    worker_listens: require subscribes(some domain_g, topic proto::JobChanged);
+    /// The worker process never touches secrets.
+    worker_never_touches_secrets: forbid reaches(program, effects(secret_use));
+    /// The worker process never dials outbound HTTP.
+    worker_never_dials_http: forbid reaches(program, net_g);
+}

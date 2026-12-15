@@ -1,7 +1,9 @@
 // Verified multi-binary recipe — Binary #1: Gateway (`main locus Gateway`).
-// Adopts shared `PlatformLaw` + proves `avoiding gate_g` and single-publisher claims.
+// Adopts the shared `GatewayLaw` from `../policy/law.hl` (which extends `PlatformBase`
+// -> `std::law::Standard`) — zero inline claims, zero duplicated `net_g`.
 
 import "../proto" as proto;
+import "../policy" as policy;
 import "../gate" as gate;
 
 locus HealthFront {
@@ -20,19 +22,21 @@ locus HealthFront {
     }
 }
 
+/// Stateful domain loci inside the gateway binary.
+group domain_g = { gate::Ledger, gate::AdmissionGate };
+/// Unprivileged HTTP edge fallback surface.
 group edge_g = { HealthFront };
+/// Financial ledger locus gated by `AdmissionGate`.
 group ledger_g = { gate::Ledger };
+/// Admission gate mediating all edge traffic.
 group gate_g = { gate::AdmissionGate };
-group net_g = { std::http::* };
+/// Domain loci forbidden from dialing outbound HTTP.
+group no_net_g = { gate::Ledger };
 
 main locus Gateway {
     claims {
-        // Adopted user constitutions are named BARE (`PlatformLaw`);
-        // each adopting entrypoint declares the groups the constitution references.
-        adopt PlatformLaw;
-        edge_never_bypasses_gate: forbid reaches(edge_g, ledger_g) avoiding gate_g;
-        ledger_never_dials_http: forbid reaches(ledger_g, net_g);
-        one_job_publisher: count publishers(topic proto::JobChanged) == 1;
+        // Adopted user constitutions are named BARE; all laws live in `../policy/law.hl`.
+        adopt GatewayLaw;
     }
 
     params {

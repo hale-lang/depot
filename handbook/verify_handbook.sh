@@ -1,9 +1,9 @@
 #!/bin/sh
-# Self-verifying CI gate for the Hale Agent Handbook (v3.0 · Hale 0.44.0).
+# Self-verifying CI gate for the Hale Agent Handbook (v3.1 · Hale 0.45.0).
 # Verifies:
 #   1. index.json schema, paths, relative markdown links, and hat token budgets
-#   2. Every recipe seed passes `hale check`, `hale test`, `hale verify` (0 findings),
-#      `hale fmt --check`, and `hale fleet check`
+#   2. Every recipe seed passes `hale check`, `hale check --units`, `hale check --matrix`,
+#      `hale test`, `hale verify` (0 findings), `hale fmt --check`, and `hale fleet check`
 set -eu
 
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -107,14 +107,22 @@ for rec in manifest.get("recipes", []):
         run([hale, "test", os.path.join(root, seed)])
     for seed in rec.get("verify_seeds", []):
         run([hale, "verify", os.path.join(root, seed)])
+    for seed in rec.get("units_seeds", []):
+        ok_u, out_u = run([hale, "check", "--units", os.path.join(root, seed)])
+        if ok_u and "no quantity is declared" in out_u:
+            errors.append("Expected unit/range/distinct declarations in " + seed)
+    if rec.get("matrix_root"):
+        run([hale, "check", "--matrix", os.path.join(root, rec["matrix_root"])])
     if rec.get("fleet_seed"):
         run([hale, "fleet", "check", os.path.join(root, rec["fleet_seed"])])
-    print("  recipe %-10s  fmt=%s check=%d test=%d verify=%d fleet=%s" % (
+    print("  recipe %-10s  fmt=%s check=%d test=%d verify=%d units=%d matrix=%s fleet=%s" % (
         rid,
         "ok" if ok_fmt else "FAIL",
         len(rec.get("check_seeds", [])),
         len(rec.get("test_seeds", [])),
         len(rec.get("verify_seeds", [])),
+        len(rec.get("units_seeds", [])),
+        "yes" if rec.get("matrix_root") else "no",
         "yes" if rec.get("fleet_seed") else "no",
     ))
 

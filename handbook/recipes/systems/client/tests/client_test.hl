@@ -89,7 +89,7 @@ fn main() {
         std::test::assert(false, "mounted put should succeed");
         return;
     };
-    std::test::assert_eq_int(put_res.bytes, len(payload), "put byte count matches");
+    std::test::assert(put_res.bytes == len(payload) * 1B, "put byte count matches");
     std::test::assert_eq_str(
         put_res.sha256,
         std::hex::encode(std::crypto::sha256(payload)),

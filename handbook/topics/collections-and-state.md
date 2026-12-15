@@ -1,6 +1,6 @@
 # Collections & Stateful Storage
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [loci-and-packages.md](loci-and-packages.md) · [recipes/crud/main.hl](../recipes/crud/main.hl)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](units-and-strong-types.md) · [data-and-codecs.md](data-and-codecs.md) · [loci-and-packages.md](loci-and-packages.md) · [recipes/crud/main.hl](../recipes/crud/main.hl)
 
 Hale has no `Vec<T>` or `HashMap<K, V>` value types. Choose by where the collection lives:
 - **Inside a `locus` (stateful store, dynamic table, queue):** use a `@form(...)` locus.
@@ -37,7 +37,8 @@ for item in self.table.entries { ... }             // O(cap) single-pass iterati
 ```
 
 - **Infallible vs fallible:** `hashmap.set(v)`, `vec.push(x)`, `heap.push(v)`, `set.insert(v)`, `lru.put(v)`, `ring.push(x) -> Bool` are **INFALLIBLE** (drop any `or` clause!). Only `*`-marked methods (`get`, `remove`, `pop`, `peek`, `vec.set(i, x)`) are `fallible` and require `or`.
-- **Keys & wrapper records:** `indexed_by` requires an `Int` (or `distinct Int`) or `String` field on the stored record. When caching or indexing a value that lacks its own key field, wrap it: `type SeenPut { idempotency_key: String; object_id: String; }`.
+- **Keys & wrapper records:** `indexed_by` requires an `Int`, `distinct Int`, or `String` field on the stored record. When caching or indexing a value that lacks its own key field, wrap it: `type SeenPut { idempotency_key: String; object_id: String; }`.
+- **Heap ordering (`@form(heap)` `ordered_by`):** Currently accepts `Int`, `Float`, `String`, `Time`, or `Duration` (not a `range` or `distinct Int` — use `Duration` or `Time` for priority/deadline queues!).
 - **Iteration asymmetry (`lru_cache` / `set`):** Only `hashmap` (`.entries`) and `vec` (`.items`) support `for`-iteration (ALWAYS `.entries`/`.items` regardless of slot name). **`@form(lru_cache)` has NO iteration** — you cannot sweep/invalidate by prefix; invalidate per exact key (or track keys separately).
 - **Avoid `hot-path copy` warnings under `hale verify`:** Pushing a loop variable aliasing a `@form` cell (`for c in self.table.entries { out.cards.push(c) or discard; }`) triggers `hale verify`'s `hot-path copy` advisory because `c` is still reachable by the map. Hand `push`/`set` a **fresh helper call result** instead (`fn copy_card(c: Card) -> Card { return Card { id: c.id, ... }; }` then `out.cards.push(copy_card(c)) or discard;`) — see [recipes/tower/core/store.hl](../recipes/tower/core/store.hl).
 - Never call `len(table)` or `len(vec)` — `@form` loci use **`.len()`**!
@@ -52,7 +53,7 @@ locus Journal {
 
 @form(heap)
 locus PriorityQueue {
-    capacity { heap jobs of Job ordered_by min priority; }   // push(j), pop() or ..., peek() or ...
+    capacity { heap jobs of Job ordered_by min target_delay; }  // push(j), pop() or ..., peek() or ...
 }
 
 @form(lru_cache, cap = 256)
