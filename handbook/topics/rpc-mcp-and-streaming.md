@@ -178,6 +178,7 @@ admin: api::Exposure = api::serve(
 
 - Stale socket files are replaced automatically at `birth()`.
 - Place `mcp` and `admin` exposures on `cooperative(pool = edge) where async_io;`.
+- **Wire frame (line-delimited JSON):** send `{"call":"Member::fn","payload":{...}}` (or `{"describe":true}` to inspect exposure/members; optional `"id"` echoed back). Replies include `{"ok":true,"value":...,"caller":{"mode":"unix","uid":...,"gid":...,"pid":...}}`.
 
 ## 6. Wiring Checklist for Multi-Surface `main locus` Entrypoints
 
@@ -189,4 +190,4 @@ admin: api::Exposure = api::serve(
 3. **`claims` pitfalls:**
    - Never declare a local claim with the same name as an adopted constitution claim.
    - `forbid reaches(a, b) avoiding gate_g` requires `gate_g` to be **disjoint** from both `a` and `b`.
-4. **Inspect wired surfaces from CLI:** `hale check --api ./app` dumps all declared exposures, hubs, streams, and principals as structured JSON.
+4. **Inspect wired surfaces at runtime:** send `{"describe":true}\n` over a `unix::Rpc` socket or `POST /mcp` with `tools/list` to inspect live exposure members, or export the static model with `hale check ./app --dump-topology`.
