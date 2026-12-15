@@ -1,6 +1,7 @@
 // router/tests/router_test.hl — end-to-end policy-router tests (no ports, no sockets):
-// LocalFs + Nas routing, quota enforcement + overwrite delta math, idempotency
-// Conflict, MetaCache hit/invalidation, delete + 404, backend-down laws.
+// Local + Mount routing, quota enforcement + overwrite delta math, idempotency
+// Conflict, MetaCache hit/invalidation, delete + 404, backend-down laws, and
+// exhaustive BackendKind dispatch (incl. Other(name) -> BackendDown).
 
 import "../../router" as router;
 import "../../proto" as proto;
@@ -19,6 +20,18 @@ fn tag_of(e: proto::DepotError) -> String {
     };
 }
 
+/// Message payload of a DepotError variant.
+fn msg_of(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(m) -> m,
+        .Conflict(m) -> m,
+        .Invalid(m) -> m,
+        .QuotaExceeded(m) -> m,
+        .BackendDown(m) -> m,
+        .Internal(m) -> m,
+    };
+}
+
 /// Dummy success value for an `or { }` block on a fallible ObjectMeta call.
 fn dummy_meta() -> proto::ObjectMeta {
     let now = std::time::current();
@@ -29,7 +42,7 @@ fn dummy_meta() -> proto::ObjectMeta {
         size: 0KiB,
         sha256: "",
         content_type: "",
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         created_at: now,
         updated_at: now,
     };
@@ -38,35 +51,35 @@ fn dummy_meta() -> proto::ObjectMeta {
 fn main() {
     let pid = std::process::pid();
     let root = f"/tmp/depot-router-test-{pid}";
-    let nas_mount = f"/tmp/depot-router-nas-{pid}";
-    let nas_dead = f"/tmp/depot-router-nas-dead-{pid}";
-    let sentinel = nas_mount + "/.depot-mounted";
+    let mount_dir = f"/tmp/depot-router-mount-{pid}";
+    let mount_dead = f"/tmp/depot-router-mount-dead-{pid}";
+    let sentinel = mount_dir + "/.depot-mounted";
     let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
 
-    // "Mount" the NAS share: directory + liveness sentinel.
-    std::io::fs::mkdir(nas_mount) or discard;
+    // "Mount" the share: directory + liveness sentinel.
+    std::io::fs::mkdir(mount_dir) or discard;
     std::io::fs::write_file(sentinel, "mounted") or raise;
     // A share that is NOT mounted (directory exists, sentinel missing).
-    std::io::fs::mkdir(nas_dead) or discard;
+    std::io::fs::mkdir(mount_dead) or discard;
 
     let r = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
-        local: backends::LocalFsBackend { root_dir: root },
-        nas: backends::NasBackend { mount_dir: nas_mount },
-        s3: backends::S3Backend { },
+        local: backends::LocalBackend { root_dir: root },
+        mount: backends::MountBackend { mount_dir: mount_dir },
+        object: backends::ObjectBackend { },
     };
 
     // ── Bucket control plane ──────────────────────────────────────────────────
     let media = r.create_bucket(proto::CreateBucket {
         name: "media",
         storage_class: proto::StorageClass::Hot,
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         max_bytes: 1000B,
     }) or raise;
     std::test::assert_eq_str(media.name, "media", "created bucket name");
     std::test::assert(media.used_bytes == 0KiB, "fresh bucket used_bytes");
 
-    // ── LocalFs put/get round-trip + SHA-256 ──────────────────────────────────
+    // ── Local put/get round-trip + SHA-256 ────────────────────────────────────
     let m1 = r.put_object(proto::PutObjectReq {
         bucket: "media",
         key: "a.txt",
@@ -76,16 +89,16 @@ fn main() {
     std::test::assert(m1.size == 5B, "put size");
     std::test::assert_eq_str(m1.sha256, proto::sha256_hex("hello"), "put sha256");
     std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
-    std::test::assert(proto::BackendKind::name(m1.backend) == "local_fs", "routed to local_fs");
+    std::test::assert(proto::BackendKind::name(m1.backend) == "local", "routed to local");
 
     // MetaCache: a fresh router (cold cache) reads through to the catalog first
     // (miss) and hits the cache on the second read.
     std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "no misses before cold read");
     let cold = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
-        local: backends::LocalFsBackend { root_dir: root },
-        nas: backends::NasBackend { mount_dir: nas_mount },
-        s3: backends::S3Backend { },
+        local: backends::LocalBackend { root_dir: root },
+        mount: backends::MountBackend { mount_dir: mount_dir },
+        object: backends::ObjectBackend { },
     };
     let got0 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
     std::test::assert_eq_str(got0.body, "hello", "cold read body");
@@ -124,7 +137,7 @@ fn main() {
     r.create_bucket(proto::CreateBucket {
         name: "tiny",
         storage_class: proto::StorageClass::Warm,
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         max_bytes: 10B,
     }) or raise;
     let tx = r.put_object(proto::PutObjectReq {
@@ -155,36 +168,36 @@ fn main() {
     let tiny2 = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
     std::test::assert(tiny2.used_bytes == 9B, "grow nets delta (+5B)");
 
-    // ── Nas routing: mounted share ────────────────────────────────────────────
+    // ── Mount routing: mounted share ──────────────────────────────────────────
     r.create_bucket(proto::CreateBucket {
         name: "share",
         storage_class: proto::StorageClass::Cold,
-        backend: proto::BackendKind::Nas,
+        backend: proto::BackendKind::Mount,
         max_bytes: 4KiB,
     }) or raise;
     let nm = r.put_object(proto::PutObjectReq {
-        bucket: "share", key: "docs/report.txt", content_type: "text/plain", body: "nas payload",
+        bucket: "share", key: "docs/report.txt", content_type: "text/plain", body: "mount payload",
     }) or raise;
-    std::test::assert_eq_str(nm.sha256, proto::sha256_hex("nas payload"), "nas sha256");
-    std::test::assert(proto::BackendKind::name(nm.backend) == "nas", "routed to nas");
+    std::test::assert_eq_str(nm.sha256, proto::sha256_hex("mount payload"), "mount sha256");
+    std::test::assert(proto::BackendKind::name(nm.backend) == "mount", "routed to mount");
     let ng = r.get_object(proto::ObjectKeyReq { bucket: "share", key: "docs/report.txt" }) or raise;
-    std::test::assert_eq_str(ng.body, "nas payload", "nas read body");
+    std::test::assert_eq_str(ng.body, "mount payload", "mount read body");
     std::test::assert(
-        std::io::fs::file_exists(nas_mount + "/share/docs/report.txt"),
-        "nas file on mount",
+        std::io::fs::file_exists(mount_dir + "/share/docs/report.txt"),
+        "mount file on share",
     );
 
-    // ── Nas routing: UNMOUNTED share → BackendDown (never a local write) ──────
+    // ── Mount routing: UNMOUNTED share → BackendDown (never a local write) ────
     let rd = router::StorageRouter {
         catalog: catalog::BucketCatalog { },
-        local: backends::LocalFsBackend { root_dir: root + "-dead" },
-        nas: backends::NasBackend { mount_dir: nas_dead },
-        s3: backends::S3Backend { },
+        local: backends::LocalBackend { root_dir: root + "-dead" },
+        mount: backends::MountBackend { mount_dir: mount_dead },
+        object: backends::ObjectBackend { },
     };
     rd.create_bucket(proto::CreateBucket {
         name: "deadshare",
         storage_class: proto::StorageClass::Cold,
-        backend: proto::BackendKind::Nas,
+        backend: proto::BackendKind::Mount,
         max_bytes: 4KiB,
     }) or raise;
     let mut down_kind = "ok";
@@ -194,40 +207,66 @@ fn main() {
         down_kind = tag_of(err);
         dummy_meta()
     };
-    std::test::assert_eq_str(down_kind, "backend_down", "unmounted nas put → BackendDown");
+    std::test::assert_eq_str(down_kind, "backend_down", "unmounted mount put → BackendDown");
     std::test::assert(
-        !std::io::fs::file_exists(nas_dead + "/deadshare/k.txt"),
-        "unmounted nas wrote nothing",
+        !std::io::fs::file_exists(mount_dead + "/deadshare/k.txt"),
+        "unmounted mount wrote nothing",
     );
     std::test::assert(
         !std::io::fs::file_exists(root + "-dead/deadshare/k.txt"),
-        "unmounted nas did not fall back to local disk",
+        "unmounted mount did not fall back to local disk",
     );
 
-    // ── S3 routing: unconfigured → BackendDown ────────────────────────────────
+    // ── Object routing: unconfigured → BackendDown ────────────────────────────
     rd.create_bucket(proto::CreateBucket {
         name: "cloud",
         storage_class: proto::StorageClass::Hot,
-        backend: proto::BackendKind::S3,
+        backend: proto::BackendKind::Object,
         max_bytes: 4KiB,
     }) or raise;
-    let mut s3_kind = "ok";
-    let _s3 = rd.put_object(proto::PutObjectReq {
+    let mut obj_kind = "ok";
+    let _obj = rd.put_object(proto::PutObjectReq {
         bucket: "cloud", key: "k.txt", content_type: "text/plain", body: "x",
     }) or {
-        s3_kind = tag_of(err);
+        obj_kind = tag_of(err);
         dummy_meta()
     };
-    std::test::assert_eq_str(s3_kind, "backend_down", "unconfigured s3 put → BackendDown");
+    std::test::assert_eq_str(obj_kind, "backend_down", "unconfigured object put → BackendDown");
+
+    // ── Unknown backend name (.Other) → BackendDown carrying the name ─────────
+    // The router's dispatch matches BackendKind exhaustively with NO wildcard
+    // arm: a name no driver serves arrives as Other(name) and must surface as
+    // BackendDown with the unknown backend name in the signal — never silently
+    // swallowed or routed to a fallback driver.
+    rd.create_bucket(proto::CreateBucket {
+        name: "future",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Other("azureblob"),
+        max_bytes: 4KiB,
+    }) or raise;
+    let mut unknown_kind = "ok";
+    let mut unknown_msg = "";
+    let _unknown = rd.put_object(proto::PutObjectReq {
+        bucket: "future", key: "k.txt", content_type: "text/plain", body: "x",
+    }) or {
+        unknown_kind = tag_of(err);
+        unknown_msg = msg_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(unknown_kind, "backend_down", "Other(azureblob) put → BackendDown");
+    std::test::assert(
+        std::str::contains(unknown_msg, "azureblob"),
+        "BackendDown signal surfaces the unknown backend name",
+    );
 
     // ── Stats compose real backend liveness ───────────────────────────────────
     let st = r.stats(proto::Empty { });
     std::test::assert_eq_int(Int(st.buckets), 3, "stats bucket count");
     std::test::assert(st.local_ok, "local backend healthy");
-    std::test::assert(st.nas_ok, "mounted nas healthy");
-    std::test::assert(!st.s3_configured, "s3 not configured");
-    let std_dead = rd.stats(proto::Empty { });
-    std::test::assert(!std_dead.nas_ok, "unmounted nas reported down");
+    std::test::assert(st.mount_ok, "mounted share healthy");
+    std::test::assert(!st.object_configured, "object backend not configured");
+    let st_dead = rd.stats(proto::Empty { });
+    std::test::assert(!st_dead.mount_ok, "unmounted share reported down");
 
     // ── list_objects (BucketKey adapter) + list_buckets ───────────────────────
     let objs = r.list_objects(proto::BucketKey { name: "tiny" });
@@ -302,7 +341,7 @@ fn main() {
     std::io::fs::unlink(sentinel) or discard;
     std::io::fs::unlink(root + "/media/a.txt") or discard;
     std::io::fs::unlink(root + "/media/b.txt") or discard;
-    std::io::fs::unlink(nas_mount + "/share/docs/report.txt") or discard;
+    std::io::fs::unlink(mount_dir + "/share/docs/report.txt") or discard;
     std::io::fs::unlink(cat_file) or discard;
     std::io::fs::unlink(cat_file + ".tmp") or discard;
 }

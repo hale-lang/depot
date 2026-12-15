@@ -1,6 +1,6 @@
 // Layer 1 — @sealed StorageRouter: the ONE policy router & object-event publisher.
 //
-// Unifies LocalFs / Nas / S3 behind one canonical systems API:
+// Unifies Local / Mount / Object behind one canonical systems API:
 //   • routes every object op by the bucket's `backend` (storage_class sets the
 //     mirror priority: Hot = 1 urgent, Warm = 3, Cold = 5 scrub),
 //   • gates quota through catalog::BucketCatalog BEFORE touching any backend,
@@ -44,9 +44,9 @@ locus IdemCache {
 locus StorageRouter {
     params {
         catalog: catalog::BucketCatalog = catalog::BucketCatalog { };
-        local: backends::LocalFsBackend = backends::LocalFsBackend { };
-        nas: backends::NasBackend = backends::NasBackend { };
-        s3: backends::S3Backend = backends::S3Backend { };
+        local: backends::LocalBackend = backends::LocalBackend { };
+        mount: backends::MountBackend = backends::MountBackend { };
+        object: backends::ObjectBackend = backends::ObjectBackend { };
         meta_cache: MetaCache = MetaCache { };
         idem: IdemCache = IdemCache { };
         // Observability for the cache-law tests (hit/invalidation behaviour).
@@ -87,6 +87,22 @@ locus StorageRouter {
     }
 
     // ── Backend dispatch (policy routing by bucket `backend`) ─────────────────
+    //
+    // Every dispatch matches proto::BackendKind EXHAUSTIVELY — there is no
+    // wildcard arm: adding a variant to BackendKind is a compile error here
+    // until it is routed, and unknown vendor names arrive as `.Other(name)`
+    // and surface as BackendDown carrying the unknown backend name.
+
+    /// The `.Other(name)` arm for every dispatch: unknown backends are never
+    /// silently swallowed nor routed to a fallback driver — the signal carries
+    /// the unknown backend name.
+    fn unknown_backend(name: String) -> String fallible(proto::DepotError) {
+        fail proto::DepotError::BackendDown(f"unknown backend: {name}");
+    }
+
+    fn unknown_backend_unit(name: String) -> () fallible(proto::DepotError) {
+        fail proto::DepotError::BackendDown(f"unknown backend: {name}");
+    }
 
     fn backend_put(
         kind: proto::BackendKind,
@@ -95,13 +111,12 @@ locus StorageRouter {
         data: String,
         content_type: String
     ) -> String fallible(proto::DepotError) {
-        if kind == proto::BackendKind::LocalFs {
-            return self.local.put(bucket, key, data) or raise;
-        }
-        if kind == proto::BackendKind::Nas {
-            return self.nas.put(bucket, key, data) or raise;
-        }
-        return self.s3.put(bucket, key, data, content_type) or raise;
+        return match kind {
+            .Local -> self.local.put(bucket, key, data) or raise,
+            .Mount -> self.mount.put(bucket, key, data) or raise,
+            .Object -> self.object.put(bucket, key, data, content_type) or raise,
+            .Other(name) -> self.unknown_backend(name) or raise,
+        };
     }
 
     fn backend_get(
@@ -109,13 +124,12 @@ locus StorageRouter {
         bucket: String,
         key: String
     ) -> String fallible(proto::DepotError) {
-        if kind == proto::BackendKind::LocalFs {
-            return self.local.get(bucket, key) or raise;
-        }
-        if kind == proto::BackendKind::Nas {
-            return self.nas.get(bucket, key) or raise;
-        }
-        return self.s3.get(bucket, key) or raise;
+        return match kind {
+            .Local -> self.local.get(bucket, key) or raise,
+            .Mount -> self.mount.get(bucket, key) or raise,
+            .Object -> self.object.get(bucket, key) or raise,
+            .Other(name) -> self.unknown_backend(name) or raise,
+        };
     }
 
     fn backend_remove(
@@ -123,15 +137,12 @@ locus StorageRouter {
         bucket: String,
         key: String
     ) -> () fallible(proto::DepotError) {
-        if kind == proto::BackendKind::LocalFs {
-            self.local.remove(bucket, key) or raise;
-            return;
+        match kind {
+            .Local -> self.local.remove(bucket, key) or raise,
+            .Mount -> self.mount.remove(bucket, key) or raise,
+            .Object -> self.object.remove(bucket, key) or raise,
+            .Other(name) -> self.unknown_backend_unit(name) or raise,
         }
-        if kind == proto::BackendKind::Nas {
-            self.nas.remove(bucket, key) or raise;
-            return;
-        }
-        self.s3.remove(bucket, key) or raise;
     }
 
     // ── MetaCache: read-through with hit/miss accounting ──────────────────────
@@ -180,8 +191,8 @@ locus StorageRouter {
             objects: base.objects,
             total_bytes: base.total_bytes,
             local_ok: self.local.healthy(),
-            nas_ok: self.nas.healthy(),
-            s3_configured: self.s3.configured(),
+            mount_ok: self.mount.healthy(),
+            object_configured: self.object.configured(),
         };
     }
 
