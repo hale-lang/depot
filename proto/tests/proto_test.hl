@@ -62,26 +62,76 @@ fn run_checks() fallible(JsonError) {
 
     // ── @wire_case enums: parse / name round-trip ──────────────────────────────
     std::test::assert_eq_str(
-        proto::BackendKind::name(proto::BackendKind::LocalFs),
-        "local_fs",
-        "BackendKind name",
+        proto::BackendKind::name(proto::BackendKind::Local),
+        "local",
+        "BackendKind local name",
     );
-    std::test::assert_eq_str(proto::BackendKind::name(proto::BackendKind::S3), "s3", "S3 name");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(proto::BackendKind::Mount),
+        "mount",
+        "BackendKind mount name",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(proto::BackendKind::Object),
+        "object",
+        "BackendKind object name",
+    );
     std::test::assert_eq_str(
         proto::StorageClass::name(proto::StorageClass::Hot),
         "hot",
         "StorageClass name",
     );
-    let bk = proto::BackendKind::parse("nas") or proto::BackendKind::LocalFs;
-    std::test::assert_eq_str(proto::BackendKind::name(bk), "nas", "BackendKind parse nas");
+    let bk = proto::BackendKind::parse("mount");
+    std::test::assert_eq_str(proto::BackendKind::name(bk), "mount", "BackendKind parse mount");
+
+    // Forward compatibility: an unknown backend name decodes to Other(name) — it
+    // must NOT silently collapse into a known variant. `parse` is infallible for
+    // this enum precisely because of the `json:",other"` catch-all.
+    let az = proto::BackendKind::parse("azureblob");
+    let az_name = match az {
+        .Other(n) -> n,
+        _ -> "wrong-variant",
+    };
+    std::test::assert_eq_str(az_name, "azureblob", "unknown wire string decodes to Other(name)");
+
+    // ... and re-encodes to the identical wire string (exact round-trip): encode
+    // the value as a record field and read the JSON string back out.
+    let az_ev = proto::ObjectEvent {
+        bucket: "b",
+        key: "k",
+        kind: "put",
+        backend: az,
+        size: 0KiB,
+        sha256: "",
+    };
+    let az_json = proto::ObjectEvent::api_encode(az_ev);
+    let az_raw = std::json::find_field_raw(az_json, "backend");
+    let az_wire = std::str::trim_suffix(std::str::trim_prefix(az_raw, "\""), "\"");
+    std::test::assert_eq_str(
+        az_wire,
+        "azureblob",
+        "Other(name) re-encodes to the same wire string",
+    );
+
+    // The catch-all also survives a record field on the wire.
+    let ev = proto::ObjectEvent::api_decode(
+        r#"{
+            "bucket": "logs",
+            "key": "a",
+            "kind": "put",
+            "backend": "azureblob",
+            "size": 5,
+            "sha256": "00"
+        }"#,
+    ) or raise;
+    let ev_name = match ev.backend {
+        .Other(n) -> n,
+        _ -> "wrong-variant",
+    };
+    std::test::assert_eq_str(ev_name, "azureblob", "record field: unknown backend -> Other(name)");
+
     let sc = proto::StorageClass::parse("cold") or proto::StorageClass::Hot;
     std::test::assert_eq_str(proto::StorageClass::name(sc), "cold", "StorageClass parse cold");
-    let bad = proto::BackendKind::parse("azure") or proto::BackendKind::LocalFs;
-    std::test::assert_eq_str(
-        proto::BackendKind::name(bad),
-        "local_fs",
-        "unknown wire string falls back",
-    );
 
     // ── PatchBucket api_decode: optional-field presence ────────────────────────
     let p1 = proto::PatchBucket::api_decode(r#"{"name":"logs","max_bytes":2048}"#) or raise;
@@ -92,10 +142,14 @@ fn run_checks() fallible(JsonError) {
     std::test::assert(p1.max_bytes == 2KiB, "max_bytes value (2KiB)");
 
     let p2 = proto::PatchBucket::api_decode(
-        r#"{"name":"media","backend":"s3","storage_class":"cold"}"#,
+        r#"{"name":"media","backend":"object","storage_class":"cold"}"#,
     ) or raise;
     std::test::assert(p2.has_backend && p2.has_storage_class, "backend + storage_class present");
-    std::test::assert_eq_str(proto::BackendKind::name(p2.backend), "s3", "patch backend s3");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(p2.backend),
+        "object",
+        "patch backend object",
+    );
     std::test::assert_eq_str(
         proto::StorageClass::name(p2.storage_class),
         "cold",
@@ -114,7 +168,7 @@ fn run_checks() fallible(JsonError) {
     std::test::assert(cb.max_bytes == 100MiB, "CreateBucket default max_bytes is 100MiB");
     std::test::assert_eq_str(
         proto::BackendKind::name(cb.backend),
-        "local_fs",
+        "local",
         "CreateBucket default backend",
     );
     std::test::assert_eq_str(
@@ -126,14 +180,14 @@ fn run_checks() fallible(JsonError) {
     // Out-of-range PriorityLevel (outside 1..=10) is rejected automatically on JSON decode.
     let mut oob_rejected = false;
     let _ = proto::ObjectEvent::api_decode(
-        r#"{"bucket":"logs","key":"a","kind":"put","backend":"local_fs","size":5,"sha256":"00","priority":99,"target_delay":1000}"#,
+        r#"{"bucket":"logs","key":"a","kind":"put","backend":"local","size":5,"sha256":"00","priority":99,"target_delay":1000}"#,
     ) or {
         oob_rejected = true;
         proto::ObjectEvent {
             bucket: "",
             key: "",
             kind: "",
-            backend: proto::BackendKind::LocalFs,
+            backend: proto::BackendKind::Local,
             size: 0KiB,
             sha256: "",
         }

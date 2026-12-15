@@ -26,8 +26,12 @@ type PriorityLevel = Int { range: 1..=10; }
 
 // ── Wire enums (auto parse/name/variants/index) ────────────────────────────────
 
+/// Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values
+/// "local" / "mount" / "object"; unknown backend names (e.g. "azureblob") decode
+/// to `Other(name)` and re-encode to the identical wire string, so a Depot never
+/// rejects a peer's future backend.
 @wire_case(snake)
-type BackendKind = enum { LocalFs, Nas, S3 };
+type BackendKind = enum { Local, Mount, Object, Other(String) `json:",other"`, };
 
 @wire_case(snake)
 type StorageClass = enum { Hot, Warm, Cold };
@@ -39,7 +43,7 @@ type Empty { }
 type BucketConfig {
     name: String `json:"name"`;
     storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
-    backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
+    backend: BackendKind = BackendKind::Local `json:"backend"`;
     max_bytes: ByteCount = 100MiB `json:"max_bytes"`;
     used_bytes: ByteCount = 0KiB `json:"used_bytes"`;
     object_count: ItemCount = 0 `json:"object_count"`;
@@ -50,7 +54,7 @@ type BucketConfig {
 type CreateBucket {
     name: String `json:"name"`;
     storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
-    backend: BackendKind = BackendKind::LocalFs `json:"backend"`;
+    backend: BackendKind = BackendKind::Local `json:"backend"`;
     max_bytes: ByteCount = 100MiB `json:"max_bytes"`;
 }
 
@@ -111,8 +115,8 @@ type DepotStats {
     objects: ItemCount `json:"objects"`;
     total_bytes: ByteCount `json:"total_bytes"`;
     local_ok: Bool `json:"local_ok"`;
-    nas_ok: Bool `json:"nas_ok"`;
-    s3_configured: Bool `json:"s3_configured"`;
+    mount_ok: Bool `json:"mount_ok"`;
+    object_configured: Bool `json:"object_configured"`;
 }
 
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
