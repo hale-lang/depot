@@ -36,7 +36,7 @@ locus DepotFallback {
             let mut body: String = "<!doctype html><html><head><meta charset=\"utf-8\">";
             body += "<title>Depot</title></head><body>";
             body += "<h1>Depot — unified object storage gateway</h1>";
-            body += "<p>LocalFs + NAS + S3 behind one policy router.</p>";
+            body += "<p>Local + Mount + Object behind one policy router.</p>";
             body += "<h2>API index</h2><ul>";
             body += "<li><code>GET /api/stats</code> — catalog &amp; backend health</li>";
             body += "<li><code>GET /api/buckets</code> — list buckets</li>";
@@ -65,15 +65,15 @@ locus DepotFallback {
 /// All stateful domain loci inside the gateway binary.
 group domain_g = {
     catalog::BucketCatalog,
-    backends::LocalFsBackend,
-    backends::NasBackend,
-    backends::S3Backend,
+    backends::LocalBackend,
+    backends::MountBackend,
+    backends::ObjectBackend,
     router::StorageRouter,
 };
 /// The metadata catalog locus.
 group catalog_g = { catalog::BucketCatalog };
 /// The storage backend drivers.
-group backends_g = { backends::LocalFsBackend, backends::NasBackend, backends::S3Backend };
+group backends_g = { backends::LocalBackend, backends::MountBackend, backends::ObjectBackend };
 /// The single policy router mediating all edge traffic.
 group router_g = { router::StorageRouter };
 /// The unprivileged static HTTP edge fallback.
@@ -119,22 +119,22 @@ main locus DepotGateway {
     }
 }
 
-// Runtime configuration seam for the live E2E smoke test: the LocalFs root and
-// the NAS mount are selectable from the environment (the handbook never shows
+// Runtime configuration seam for the live E2E smoke test: the Local root and
+// the Mount share are selectable from the environment (the handbook never shows
 // how to feed env config into a `main locus`'s params — see HANDBOOK_GAPS.md).
-// Unset/empty keeps the certified defaults (Nas stays UNMOUNTED, i.e. backend
-// `nas` answers BackendDown, which is exactly the mount-liveness law).
+// Unset/empty keeps the certified defaults (Mount stays UNMOUNTED, i.e. backend
+// `mount` answers BackendDown, which is exactly the mount-liveness law).
 
 fn main() {
     let mut local_root = std::env::var("DEPOT_LOCAL_ROOT");
     if len(local_root) == 0 {
         local_root = "/tmp/depot-local";
     }
-    let nas_mount = std::env::var("DEPOT_NAS_MOUNT");
+    let mount_dir = std::env::var("DEPOT_MOUNT_DIR");
     DepotGateway {
         router: router::StorageRouter {
-            local: backends::LocalFsBackend { root_dir: local_root },
-            nas: backends::NasBackend { mount_dir: nas_mount },
+            local: backends::LocalBackend { root_dir: local_root },
+            mount: backends::MountBackend { mount_dir: mount_dir },
         },
     };
 }

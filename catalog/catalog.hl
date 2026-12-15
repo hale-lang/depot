@@ -368,8 +368,8 @@ locus BucketCatalog {
             objects: proto::ItemCount(self.objects.len()) or clamp,
             total_bytes: self.total_used,
             local_ok: local_ok,
-            nas_ok: false,
-            s3_configured: false,
+            mount_ok: false,
+            object_configured: false,
         };
     }
 

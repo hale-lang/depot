@@ -100,8 +100,27 @@ locus StorageRouter {
         fail proto::DepotError::BackendDown(f"unknown backend: {name}");
     }
 
-    fn unknown_backend_unit(name: String) -> () fallible(proto::DepotError) {
-        fail proto::DepotError::BackendDown(f"unknown backend: {name}");
+    // Unit-returning helpers: a `()` call cannot bind in a `match` EXPRESSION arm
+    // (`or` produces no value there), so the remove dispatch routes through these
+    // Bool wrappers — still fully exhaustive, no wildcard arm.
+    fn remove_local(bucket: String, key: String) -> Bool {
+        self.local.remove(bucket, key) or raise;
+        return true;
+    }
+
+    fn remove_mount(bucket: String, key: String) -> Bool {
+        self.mount.remove(bucket, key) or raise;
+        return true;
+    }
+
+    fn remove_object(bucket: String, key: String) -> Bool {
+        self.object.remove(bucket, key) or raise;
+        return true;
+    }
+
+    fn remove_unknown(name: String) -> Bool {
+        self.unknown_backend(name) or raise;
+        return true;
     }
 
     fn backend_put(
@@ -137,12 +156,12 @@ locus StorageRouter {
         bucket: String,
         key: String
     ) -> () fallible(proto::DepotError) {
-        match kind {
-            .Local -> self.local.remove(bucket, key) or raise,
-            .Mount -> self.mount.remove(bucket, key) or raise,
-            .Object -> self.object.remove(bucket, key) or raise,
-            .Other(name) -> self.unknown_backend_unit(name) or raise,
-        }
+        let _ = match kind {
+            .Local -> self.remove_local(bucket, key),
+            .Mount -> self.remove_mount(bucket, key),
+            .Object -> self.remove_object(bucket, key),
+            .Other(name) -> self.remove_unknown(name),
+        };
     }
 
     // ── MetaCache: read-through with hit/miss accounting ──────────────────────

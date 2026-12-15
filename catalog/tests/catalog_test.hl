@@ -47,7 +47,7 @@ fn dummy_meta() -> proto::ObjectMeta {
         size: 0KiB,
         sha256: "",
         content_type: "",
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         created_at: now,
         updated_at: now,
     };
@@ -62,7 +62,7 @@ fn meta(bucket: String, key: String, size: proto::ByteCount) -> proto::ObjectMet
         size: size,
         sha256: proto::sha256_hex("payload"),
         content_type: "text/plain",
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         created_at: now,
         updated_at: now,
     };
@@ -81,7 +81,7 @@ fn main() {
     let alpha = cat.create_bucket(proto::CreateBucket {
         name: "alpha",
         storage_class: proto::StorageClass::Hot,
-        backend: proto::BackendKind::LocalFs,
+        backend: proto::BackendKind::Local,
         max_bytes: 10B,
     }) or raise;
     std::test::assert_eq_str(alpha.name, "alpha", "created bucket name");
@@ -92,7 +92,7 @@ fn main() {
     // Defaults from CreateBucket flow through.
     let beta = cat.create_bucket(proto::CreateBucket { name: "beta" }) or raise;
     std::test::assert(beta.max_bytes == 100MiB, "default max_bytes");
-    std::test::assert_eq_str(proto::BackendKind::name(beta.backend), "local_fs", "default backend");
+    std::test::assert_eq_str(proto::BackendKind::name(beta.backend), "local", "default backend");
 
     // Duplicate create is a Conflict.
     let mut dup_tag = "ok";
@@ -148,7 +148,7 @@ fn main() {
     std::test::assert(patched.max_bytes == 10B, "max_bytes preserved by sparse patch");
     std::test::assert_eq_str(
         proto::BackendKind::name(patched.backend),
-        "local_fs",
+        "local",
         "backend preserved",
     );
 
@@ -276,8 +276,8 @@ fn main() {
     std::test::assert_eq_int(Int(st.objects), 1, "stats object count");
     std::test::assert(st.total_bytes == 12B, "stats total_bytes");
     std::test::assert(st.local_ok, "snapshot file exists after atomic saves");
-    std::test::assert(!st.nas_ok, "catalog owns no NAS backend");
-    std::test::assert(!st.s3_configured, "catalog owns no S3 backend");
+    std::test::assert(!st.mount_ok, "catalog owns no Mount backend");
+    std::test::assert(!st.object_configured, "catalog owns no Object backend");
 
     // Empty bucket can now be deleted.
     cat.delete_bucket(proto::BucketKey { name: "alpha" }) or raise;
