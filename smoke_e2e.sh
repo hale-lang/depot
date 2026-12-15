@@ -1,12 +1,16 @@
 #!/bin/sh
 # smoke_e2e.sh — Depot live HTTP E2E smoke test (QA, Stage 6).
 #
-# Starts the REAL binaries (replicator + gateway) against throwaway LocalFs and
-# NAS roots, exercises the full HTTP surface, and asserts every SPEC.md law:
+# Starts the REAL binaries (replicator + gateway) against throwaway Local and
+# Mount roots, exercises the full HTTP surface, and asserts every SPEC.md law:
 #   healthz / index / stats, bucket CRUD, object PUT/GET/DELETE, SHA-256 integrity,
 #   quota rejection, idempotency conflict, path-traversal rejection,
-#   NAS mounted round-trip, NAS unmounted -> BackendDown (mount-liveness law),
+#   Mount mounted round-trip, Mount unmounted -> BackendDown (mount-liveness law),
 #   delete codes (204), 404s, non-empty bucket Conflict.
+#
+# The three vendor-neutral backend kinds are asserted on the wire: buckets carry
+# backend "local" / "mount" / "object" (proto::BackendKind via @wire_case(snake)),
+# and stats report local_ok / mount_ok / object_configured.
 #
 # START ORDER IS CRITICAL (SEAMS.md gotcha 25): the gateway's birth hard-fails if
 # /tmp/depot-events.sock does not exist, because a declared binding the broker
@@ -62,7 +66,7 @@ cleanup() {
   wait 2>/dev/null
   rm -f "$SOCK"
   [ -n "${LOCAL_ROOT:-}" ] && rm -rf "$LOCAL_ROOT"
-  [ -n "${NAS_MOUNT:-}" ] && rm -rf "$NAS_MOUNT"
+  [ -n "${MOUNT_DIR:-}" ] && rm -rf "$MOUNT_DIR"
   [ -n "${GW_LOG:-}" ] && rm -f "$GW_LOG"
   [ -n "${REP_LOG:-}" ] && rm -f "$REP_LOG"
 }
@@ -83,8 +87,8 @@ if curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null; then
 fi
 
 LOCAL_ROOT=$(mktemp -d /tmp/depot-smoke-local.XXXXXX)
-NAS_MOUNT=$(mktemp -d /tmp/depot-smoke-nas.XXXXXX)
-touch "$NAS_MOUNT/.depot-mounted"
+MOUNT_DIR=$(mktemp -d /tmp/depot-smoke-mount.XXXXXX)
+touch "$MOUNT_DIR/.depot-mounted"
 GW_LOG=$(mktemp /tmp/depot-smoke-gw.XXXXXX)
 REP_LOG=$(mktemp /tmp/depot-smoke-rep.XXXXXX)
 
@@ -107,7 +111,7 @@ else
   exit 1
 fi
 
-DEPOT_LOCAL_ROOT="$LOCAL_ROOT" DEPOT_NAS_MOUNT="$NAS_MOUNT" \
+DEPOT_LOCAL_ROOT="$LOCAL_ROOT" DEPOT_MOUNT_DIR="$MOUNT_DIR" \
   "$GW_BIN" >"$GW_LOG" 2>&1 &
 GW_PID=$!
 
@@ -143,13 +147,13 @@ http GET /api/stats
 expect_code "GET /api/stats -> 200" 200
 check "stats starts empty" '"buckets":0' "$BODY"
 check "stats local_ok true" '"local_ok":true' "$BODY"
-check "stats nas_ok true (sentinel present)" '"nas_ok":true' "$BODY"
-check "stats s3 not configured" '"s3_configured":false' "$BODY"
+check "stats mount_ok true (sentinel present)" '"mount_ok":true' "$BODY"
+check "stats object not configured" '"object_configured":false' "$BODY"
 
 # ── 4. Bucket CRUD ──────────────────────────────────────────────────────────
 http POST /api/buckets '{"name":"docs"}'
 expect_code "POST /api/buckets -> 201" 201
-check "bucket defaults to local_fs" '"backend":"local_fs"' "$BODY"
+check "bucket defaults to local" '"backend":"local"' "$BODY"
 check "bucket default storage_class hot" '"storage_class":"hot"' "$BODY"
 
 http GET /api/buckets/docs
@@ -163,6 +167,17 @@ http PATCH /api/buckets/docs '{"storage_class":"cold","max_bytes":1048576}'
 expect_code "PATCH /api/buckets/docs -> 200" 200
 check "patched storage_class" '"storage_class":"cold"' "$BODY"
 check "patched max_bytes" '"max_bytes":1048576' "$BODY"
+
+# Vendor-neutral backend kinds on the wire: an "object" backend echoes back
+# verbatim. The object tier is unconfigured in this smoke run, so this asserts
+# the wire name round-trips (proto::BackendKind::Object <-> "object"), NOT a data
+# write — the three kinds local/mount/object are each asserted somewhere here.
+http PATCH /api/buckets/docs '{"backend":"object"}'
+expect_code "PATCH backend -> object -> 200" 200
+check "bucket backend object on the wire" '"backend":"object"' "$BODY"
+http PATCH /api/buckets/docs '{"backend":"local"}'
+expect_code "PATCH backend -> local -> 200" 200
+check "bucket backend local on the wire" '"backend":"local"' "$BODY"
 
 http GET /api/buckets
 expect_code "GET /api/buckets -> 200" 200
@@ -189,9 +204,9 @@ check "get meta sha256" "\"sha256\":\"$WANT_SHA\"" "$BODY"
 STORED="$LOCAL_ROOT/docs/greeting.txt"
 if [ -f "$STORED" ]; then
   DISK_SHA=$(shasum -a 256 "$STORED" | cut -d' ' -f1)
-  check "LocalFs on-disk bytes hash to the recorded sha256" "$WANT_SHA" "$DISK_SHA"
+  check "Local on-disk bytes hash to the recorded sha256" "$WANT_SHA" "$DISK_SHA"
 else
-  bad "LocalFs payload missing at $STORED"
+  bad "Local payload missing at $STORED"
 fi
 
 http GET /api/buckets/docs/objects
@@ -240,56 +255,56 @@ expect_code "quota-rejected object was never written -> 404" 404
 http POST /api/objects '{"bucket":"tiny","key":"ok.txt","body":"0123456789"}'
 expect_code "POST exactly-at-quota bytes -> 201" 201
 
-# ── 9. NAS: mounted round-trip, then unmounted -> BackendDown ──────────────
-http POST /api/buckets '{"name":"share","backend":"nas"}'
-expect_code "POST nas bucket -> 201" 201
-check "bucket backend nas" '"backend":"nas"' "$BODY"
+# ── 9. Mount: mounted round-trip, then unmounted -> BackendDown ─────────────
+http POST /api/buckets '{"name":"share","backend":"mount"}'
+expect_code "POST mount bucket -> 201" 201
+check "bucket backend mount" '"backend":"mount"' "$BODY"
 
-http POST /api/objects '{"bucket":"share","key":"report.txt","body":"nas mounted data"}'
-expect_code "POST to mounted NAS -> 201" 201
-NAS_WANT_SHA=$(sha_of "nas mounted data")
-check "nas put sha256" "\"sha256\":\"$NAS_WANT_SHA\"" "$BODY"
+http POST /api/objects '{"bucket":"share","key":"report.txt","body":"mount mounted data"}'
+expect_code "POST to mounted mount -> 201" 201
+MOUNT_WANT_SHA=$(sha_of "mount mounted data")
+check "mount put sha256" "\"sha256\":\"$MOUNT_WANT_SHA\"" "$BODY"
 
-NAS_FILE="$NAS_MOUNT/share/report.txt"
-if [ -f "$NAS_FILE" ]; then
-  ok "NAS payload landed on the mount ($NAS_FILE)"
+MOUNT_FILE="$MOUNT_DIR/share/report.txt"
+if [ -f "$MOUNT_FILE" ]; then
+  ok "Mount payload landed on the mount ($MOUNT_FILE)"
 else
-  bad "NAS payload missing on the mount at $NAS_FILE"
+  bad "Mount payload missing on the mount at $MOUNT_FILE"
 fi
 
 http GET /api/objects/share/report.txt
-expect_code "GET from mounted NAS -> 200" 200
-check "nas get body round-trip" '"body":"nas mounted data"' "$BODY"
+expect_code "GET from mounted mount -> 200" 200
+check "mount get body round-trip" '"body":"mount mounted data"' "$BODY"
 
 # Unmount: rename the sentinel away (the mount-liveness law keys on it).
-mv "$NAS_MOUNT/.depot-mounted" "$NAS_MOUNT/.depot-mounted.off"
+mv "$MOUNT_DIR/.depot-mounted" "$MOUNT_DIR/.depot-mounted.off"
 
 http POST /api/objects '{"bucket":"share","key":"lost.txt","body":"must not land anywhere"}'
-expect_code "POST to UNMOUNTED NAS -> 422 BackendDown" 422
-check "unmounted nas error kind" '"BackendDown"' "$BODY"
-check "unmounted nas error message" 'nas mount unavailable' "$BODY"
+expect_code "POST to UNMOUNTED mount -> 422 BackendDown" 422
+check "unmounted mount error kind" '"BackendDown"' "$BODY"
+check "unmounted mount error message" 'mount unavailable' "$BODY"
 
 http GET /api/objects/share/report.txt
-expect_code "GET from UNMOUNTED NAS -> 422 BackendDown" 422
+expect_code "GET from UNMOUNTED mount -> 422 BackendDown" 422
 
 # Mount-liveness law: nothing may have been silently written onto the LOCAL root.
 if [ -f "$LOCAL_ROOT/share/lost.txt" ]; then
-  bad "unmounted NAS write leaked onto the local root!"
+  bad "unmounted Mount write leaked onto the local root!"
 else
-  ok "unmounted NAS write did NOT leak onto the local root"
+  ok "unmounted Mount write did NOT leak onto the local root"
 fi
-if [ -f "$NAS_MOUNT/share/lost.txt" ]; then
-  bad "unmounted NAS write landed on the dead mount!"
+if [ -f "$MOUNT_DIR/share/lost.txt" ]; then
+  bad "unmounted Mount write landed on the dead mount!"
 else
-  ok "unmounted NAS write did NOT land on the dead mount"
+  ok "unmounted Mount write did NOT land on the dead mount"
 fi
 
 http GET /api/stats
-check "stats nas_ok false while unmounted" '"nas_ok":false' "$BODY"
+check "stats mount_ok false while unmounted" '"mount_ok":false' "$BODY"
 check "stats local_ok still true" '"local_ok":true' "$BODY"
 
 # Remount -> the backend comes back (liveness is dynamic, not cached).
-mv "$NAS_MOUNT/.depot-mounted.off" "$NAS_MOUNT/.depot-mounted"
+mv "$MOUNT_DIR/.depot-mounted.off" "$MOUNT_DIR/.depot-mounted"
 http GET /api/objects/share/report.txt
 expect_code "GET after remount -> 200" 200
 

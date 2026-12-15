@@ -1,6 +1,6 @@
 # HANDBOOK_GAPS.md — Handbook v2.2 vs. reality on `depot`
 
-**Audit scope:** every gap discovered while building `depot` (LocalFs + NAS + S3 unified
+**Audit scope:** every gap discovered while building `depot` (Local + Mount + Object unified
 object storage gateway) across 7 seeds and 5 stages, on **Hale 0.41** with **Handbook v2.2**.
 
 **Method:** each entry below is (a) what the Handbook says or omits, (b) what the compiler
@@ -173,11 +173,11 @@ the `main locus` in `fn main()` with an explicit child-locus literal:
 fn main() {
     let mut local_root = std::env::var("DEPOT_LOCAL_ROOT");
     if len(local_root) == 0 { local_root = "/tmp/depot-local"; }
-    let nas_mount = std::env::var("DEPOT_NAS_MOUNT");
+    let mount_dir = std::env::var("DEPOT_MOUNT_DIR");
     DepotGateway {
         router: router::StorageRouter {
-            local: backends::LocalFsBackend { root_dir: local_root },
-            nas:   backends::NasBackend  { mount_dir: nas_mount },
+            local: backends::LocalBackend { root_dir: local_root },
+            mount: backends::MountBackend { mount_dir: mount_dir },
         },
     };
 }

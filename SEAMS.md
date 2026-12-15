@@ -12,10 +12,10 @@ Units & strong types (`proto/proto.hl`, audited by `hale check --units ./proto`)
 - `type ItemCount = Int { range: 0..1_000_000_000; }` (`fits in: u32`)
 - `type PriorityLevel = Int { range: 1..=10; }` (`fits in: u8`, auto-validated on JSON decode)
 - `Empty { }`
-- `@wire_case(snake) BackendKind = enum { LocalFs, Nas, S3 }` → wire: `"local_fs" | "nas" | "s3"`; auto `parse`/`name`/`variants`/`index`.
+- `@wire_case(snake) BackendKind = enum { Local, Mount, Object, Other(String) `json:",other"`, }` → wire: `"local" | "mount" | "object"`; an unknown name (e.g. `"azureblob"`) decodes to `Other(name)` and re-encodes identically; auto `parse`/`name`/`variants`/`index`.
 - `@wire_case(snake) StorageClass = enum { Hot, Warm, Cold }` → wire: `"hot" | "warm" | "cold"`.
-- `BucketConfig { name; storage_class = Hot; backend = LocalFs; max_bytes: ByteCount = 100MiB; used_bytes: ByteCount = 0KiB; object_count: ItemCount = 0; created_at: Time; updated_at: Time }`
-- `CreateBucket { name; storage_class = Hot; backend = LocalFs; max_bytes: ByteCount = 100MiB }`
+- `BucketConfig { name; storage_class = Hot; backend = Local; max_bytes: ByteCount = 100MiB; used_bytes: ByteCount = 0KiB; object_count: ItemCount = 0; created_at: Time; updated_at: Time }`
+- `CreateBucket { name; storage_class = Hot; backend = Local; max_bytes: ByteCount = 100MiB }`
 - `PatchBucket { name; storage_class?: StorageClass; backend?: BackendKind; max_bytes?: ByteCount }` (auto `has_*`; decode with `api_decode`)
 - `BucketKey { name }`
 - `ObjectMeta { id; bucket; key; size: ByteCount; sha256; content_type; backend; created_at; updated_at }` — `id == proto::object_id(bucket, key)` == `"<bucket>/<key>"`.
@@ -24,7 +24,7 @@ Units & strong types (`proto/proto.hl`, audited by `hale check --units ./proto`)
 - `ObjectResp { meta: ObjectMeta; body: String }`
 - `BucketList { total: ItemCount; buckets: bounded[BucketConfig; 64] }`
 - `ObjectList { bucket; total: ItemCount; objects: bounded[ObjectMeta; 256] }`
-- `DepotStats { buckets: ItemCount; objects: ItemCount; total_bytes: ByteCount; local_ok; nas_ok; s3_configured }`
+- `DepotStats { buckets: ItemCount; objects: ItemCount; total_bytes: ByteCount; local_ok; mount_ok; object_configured }`
 - `DepotError = enum { @not_found NotFound(String), @conflict Conflict(String), Invalid(String), QuotaExceeded(String), BackendDown(String), Internal(String) }` — THE single error type for every Layer-1 method below (`fallible(proto::DepotError)`).
 - `ObjectEvent { bucket; key; kind; backend; size: ByteCount; sha256; priority: PriorityLevel = 5; target_delay: Duration = 5s }` — `kind` is `"put"` | `"deleted"`.
 - `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
@@ -91,8 +91,9 @@ Tests: `catalog/tests/catalog_test.hl`, temp files under `/tmp` keyed by `std::p
 `import "../proto" as proto;`. All data-plane methods `fallible(proto::DepotError)`.
 
 ```hale
-@sealed locus LocalFsBackend {
+@sealed locus LocalBackend {
     params { root_dir: String = "/tmp/depot-local"; }
+    fn kind() -> proto::BackendKind;                                          // == BackendKind::Local
     fn healthy() -> Bool;                                                     // infallible
     fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError); // returns sha256_hex
     fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
@@ -100,23 +101,25 @@ Tests: `catalog/tests/catalog_test.hl`, temp files under `/tmp` keyed by `std::p
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError); // STATEMENT-ONLY call: `b.remove(..) or fail ..;`
 }
 
-@sealed locus NasBackend {
+@sealed locus MountBackend {
     params { mount_dir: String = ""; sentinel_file: String = ".depot-mounted"; }
+    fn kind() -> proto::BackendKind;   // == BackendKind::Mount
     fn healthy() -> Bool;   // len(mount_dir) > 0 && file_exists(mount_dir + "/" + sentinel_file)
     fn put(bucket: String, key: String, data: String) -> String fallible(proto::DepotError);
     fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError);
-    // EVERY data op: !healthy() -> fail proto::DepotError::BackendDown("nas mount unavailable")
+    // EVERY data op: !healthy() -> fail proto::DepotError::BackendDown("mount unavailable")
     // staging: <mount_dir>/.staging/<pid>-<seq>.tmp then rename (same-mount, no EXDEV)
 }
 
-@sealed locus S3Backend {
+@sealed locus ObjectBackend {
     params {
         endpoint: String = "";
         region: String = "us-east-1";
         access_key_id: String = "";
-        secret: std::secret::Credential = std::secret::Credential { vault: "depot-s3-secret" };
+        secret: std::secret::Credential = std::secret::Credential { vault: "depot-object-secret" };
     }
+    fn kind() -> proto::BackendKind;   // == BackendKind::Object
     fn configured() -> Bool;   // len(endpoint) > 0 && len(access_key_id) > 0
     fn healthy() -> Bool;      // == configured()
     // PURE SigV4 helper (testable without network; secret passed as plain param, NOT revealed):
@@ -126,17 +129,19 @@ Tests: `catalog/tests/catalog_test.hl`, temp files under `/tmp` keyed by `std::p
         region: String, access_key: String, secret_key: String,
     ) -> String;
         // -> "AWS4-HMAC-SHA256 Credential=<ak>/<stamp>/<region>/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=<64-hex>"
+        // Signing surface is gated on proto::BackendKind::Object — a non-object kind never
+        // touches the secret, so no signing logic lives in LocalBackend/MountBackend.
     fn put(bucket: String, key: String, data: String, content_type: String) -> String fallible(proto::DepotError);
     fn get(bucket: String, key: String) -> String fallible(proto::DepotError);
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError);
-    // !configured() -> fail proto::DepotError::BackendDown("s3 backend not configured")
+    // !configured() -> fail proto::DepotError::BackendDown("object backend not configured")
     // wire: std::http::ClientRequest via std::http::request(...); consume secret.reveal_text()
     // ONLY in the same statement as the outbound headers build (single-statement wire rule)
 }
 ```
 
 All backends validate via `proto::validate_bucket_name` / `proto::validate_object_key` first (`Invalid`).
-Tests: `backends/tests/backends_test.hl` — real LocalFs round-trip; Nas unmounted→`BackendDown` AND mounted round-trip;
+Tests: `backends/tests/backends_test.hl` — real Local round-trip; Mount unmounted→`BackendDown` AND mounted round-trip;
 SigV4 determinism + `AWS4-HMAC-SHA256 ... Signature=<64 hex>` format (use a fake secret string via the pure helper).
 
 ## 3. `router/` seam (Integrator)
@@ -152,9 +157,9 @@ SigV4 determinism + `AWS4-HMAC-SHA256 ... Signature=<64 hex>` format (use a fake
 @sealed locus StorageRouter {
     params {
         catalog: catalog::BucketCatalog;
-        local: backends::LocalFsBackend;
-        nas: backends::NasBackend;
-        s3: backends::S3Backend;
+        local: backends::LocalBackend;
+        mount: backends::MountBackend;
+        object: backends::ObjectBackend;
         meta_cache: MetaCache;
         idem: IdemCache;
     }
@@ -195,7 +200,7 @@ publish `proto::ObjectChanged <- ObjectEvent { .. }` after every successful put/
 have the Integrator adapt; keep the route string locked.
 
 Tests: `router/tests/router_test.hl` — in-process `StorageRouter { .. }` construction + direct method calls
-(no ports): LocalFs + Nas buckets, quota, idempotency duplicate → `Conflict`, cache invalidation, delete + 404.
+(no ports): Local + Mount buckets (plus the exhaustive `.Other(name)` → `BackendDown` arm), quota, idempotency duplicate → `Conflict`, cache invalidation, delete + 404.
 
 ## 4. `gateway/` seam (Integrator) — Layer 2 binary #1
 
@@ -248,8 +253,8 @@ Gate: `hale fleet check ./fleet` (derived route `gw-0 -> rep-0, rep-1`). Socket 
 1. **No `\u{...}` / `\xNN` escapes in Hale string literals** (lex errors). `\\` (escaped backslash) and `\"` ARE fine. Use codepoint checks (`cp_at` / `bytes_view.byte_at`) for control chars, never regex escapes.
 2. **`std::regex::matches(s, re)` is EXACT full-string match, and `std::regex::find` returned -1 even for plain literals in probing** — do NOT use `std::regex` for validation; use `cp_at` loops / `starts_with` / `split`.
 3. **Hale `String` is NUL-terminated**: a NUL byte truncates (`"a\0b"` constructed via Bytes reads back as `"a"`, len 1). NUL-in-key is unspellable — no runtime check needed.
-4. **`or fail X` only inside `fallible` fns**; test `main`s use `or raise` with a `fallible(JsonError)` helper (or value fallbacks like `or proto::BackendKind::LocalFs`).
-5. **Fallback values on cross-seed enums need the import prefix**: `or proto::BackendKind::LocalFs` (bare `BackendKind::LocalFs` is "not a type of this seed" in tests).
+4. **`or fail X` only inside `fallible` fns**; test `main`s use `or raise` with a `fallible(JsonError)` helper (or value fallbacks like `or proto::BackendKind::Local`).
+5. **Fallback values on cross-seed enums need the import prefix**: `or proto::BackendKind::Local` (bare `BackendKind::Local` is "not a type of this seed" in tests).
 6. **`fallible(A | B)` union syntax is rejected in fn signatures** (`parse error: expected ), got Pipe`) — pick one error type or nest.
 7. **`match` is an expression with `->`**; `matches e { ... }` postfix syntax does not parse.
 8. **`@form` loci: `.entries` (hashmap/lru), `.items` (vec), `.len()`, `push/set/insert` infallible, `get/remove/pop` fallible.** `bounded[T; N]`: `.count()`, `.push(v) or discard`.
@@ -270,5 +275,5 @@ Gate: `hale fleet check ./fleet` (derived route `gw-0 -> rep-0, rep-1`). Socket 
 23. **`@form(lru_cache)` has NO `.entries` iteration** (`codegen error: no field entries on locus MetaCache`). Only `put/get/contains/remove/len`. So a router cannot sweep its cache by bucket — invalidate per object id instead. Safe because `delete_bucket` can only succeed on an EMPTY bucket, and every object removal goes through `delete_object`, which removes that exact id.
 24. **`put_object` populates MetaCache, so a read right after a write is a HIT.** To test a genuine cache MISS, build a SECOND router instance over the same `data_file` (cold cache) and read through it: miss 1, then hit.
 25. **START ORDER FOR THE LIVE E2E SMOKE TEST: replicator FIRST, then gateway.** The gateway publishes `proto::ObjectChanged` over `unix("/tmp/depot-events.sock")`; if nothing has created the socket, the gateway's birth fails hard with `Hale structural failure: bus binding for subject depot.object.changed (unix:///tmp/depot-events.sock) could not be realized — a declared binding the broker cannot honor fails the declaring locus's birth`. The replicator (subscriber) creates the socket; so QA's `smoke_e2e.sh` must `rm -f /tmp/depot-events.sock`, start `./replicator/replicator`, wait for the socket to appear, and only THEN start `./gateway/gateway`. Verified live: healthz/stats/create-bucket/put/get/404/index all correct with that order.
-26. **NasBackend data path is `<mount>/<bucket>/<key>`** (bucket segment included), staging under `<mount>/.staging/`. A test asserting a nas file must include the bucket segment: `<mount>/share/docs/report.txt`.
+26. **MountBackend data path is `<mount>/<bucket>/<key>`** (bucket segment included), staging under `<mount>/.staging/`. A test asserting a mounted-share file must include the bucket segment: `<mount>/share/docs/report.txt`.
 27. **`@form(lru_cache)` `indexed_by` needs a String field on the STORED record** — for idempotency keys store a wrapper record `SeenPut { idempotency_key: String; object_id: String; }`, not the request type.
