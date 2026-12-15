@@ -91,6 +91,18 @@ fn clean_tags(raw: bounded[String; 8]) -> bounded[String; 8] fallible(ApiError) 
 }
 
 /// @sealed confines mutable table state: callers use methods, never touch params directly.
+fn copy_card(c: Card) -> Card {
+    return Card {
+        id: c.id,
+        title: c.title,
+        column: c.column,
+        priority: c.priority,
+        tags: c.tags,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+    };
+}
+
 @sealed
 locus CardStore {
     params {
@@ -105,7 +117,7 @@ locus CardStore {
     fn board(req: Empty) -> Board {
         let mut out = Board { next_id: self.next_id };
         for c in self.table.entries {
-            out.cards.push(c) or discard;
+            out.cards.push(copy_card(c)) or discard;
         }
         return out;
     }

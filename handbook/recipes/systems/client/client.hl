@@ -1,0 +1,191 @@
+// Compiler-verified Hale 0.44.0 systems recipe:
+//   - @sealed Credential.reveal_text() + std::crypto::hmac_sha256 + std::hex::encode
+//     directly inside std::http::request (0.44.0 reveal taint propagation)
+//   - Pure testable SigV4 helper beside the live @sealed wire path
+//   - Atomic std::io::fs write (same-mount .staging/ + rename) & mount-sentinel liveness
+
+type ClientError = enum {
+    @not_found NotFound(String),
+    BadUrl(String),
+    BackendDown(String),
+    Transport(String),
+    Io(String),
+};
+
+type PutResult {
+    path: String `json:"path"`;
+    sha256: String `json:"sha256"`;
+    bytes: Int `json:"bytes"`;
+}
+
+/// Recursively create directory levels (`std::io::fs::mkdir` is single-level POSIX mkdir).
+fn mkdir_all(dir: String) {
+    let mut cur = "";
+    let mut first = true;
+    for seg in dir.split("/") {
+        if first && len(seg) == 0 {
+            cur = "/";
+            first = false;
+            continue;
+        }
+        first = false;
+        if len(seg) == 0 {
+            continue;
+        }
+        cur = if len(cur) == 0 || cur == "/" {
+            cur + seg
+        } else {
+            cur + "/" + seg
+        };
+        std::io::fs::mkdir(cur) or discard;
+    }
+}
+
+/// Pure, unit-testable AWS SigV4 Authorization header builder (no Credential reveal).
+fn sigv4_auth_header(
+    method: String,
+    host: String,
+    path: String,
+    amz_date: String,
+    region: String,
+    access_key: String,
+    secret_key: String,
+    payload_hash: String
+) -> String {
+    let date_stamp = amz_date[0..8];
+    let scope = date_stamp + "/" + region + "/s3/aws4_request";
+    let canonical = method + "\n" + path + "\n\n"
+        + "host:" + host + "\n"
+        + "x-amz-content-sha256:" + payload_hash + "\n"
+        + "x-amz-date:" + amz_date + "\n\n"
+        + "host;x-amz-content-sha256;x-amz-date\n"
+        + payload_hash;
+    let canon_hash = std::hex::encode(std::crypto::sha256(std::bytes::from_string(canonical)));
+    let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + canon_hash;
+    let k_date = std::crypto::hmac_sha256(
+        std::bytes::from_string("AWS4" + secret_key),
+        std::bytes::from_string(date_stamp),
+    );
+    let k_region = std::crypto::hmac_sha256(k_date, std::bytes::from_string(region));
+    let k_service = std::crypto::hmac_sha256(k_region, std::bytes::from_string("s3"));
+    let k_signing = std::crypto::hmac_sha256(k_service, std::bytes::from_string("aws4_request"));
+    let sig = std::hex::encode(
+        std::crypto::hmac_sha256(k_signing, std::bytes::from_string(string_to_sign)),
+    );
+    return "AWS4-HMAC-SHA256 Credential=" + access_key + "/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + sig;
+}
+
+/// Mounted atomic file store: verifies a sentinel file before every operation and stages
+/// writes on the same mount before `rename` so partial files are never visible.
+@sealed
+locus LocalStore {
+    params {
+        root_dir: String = "/tmp/hale-systems-recipe";
+        sentinel: String = ".mounted";
+    }
+
+    fn is_ready() -> Bool {
+        return std::io::fs::file_exists(self.root_dir + "/" + self.sentinel);
+    }
+
+    fn put_atomic(name: String, data: Bytes) -> PutResult fallible(ClientError) {
+        if !self.is_ready() {
+            fail ClientError::BackendDown("mount sentinel missing: " + self.root_dir);
+        }
+        let staging_dir = self.root_dir + "/.staging";
+        mkdir_all(staging_dir);
+        let tmp = f"{staging_dir}/{std::process::pid()}-{name}.tmp";
+        let dst = self.root_dir + "/" + name;
+        std::io::fs::write_bytes(tmp, data) or fail ClientError::Io(err.detail);
+        std::io::fs::rename(tmp, dst) or {
+            std::io::fs::unlink(tmp) or discard;
+            fail ClientError::Io(err.detail);
+        };
+        return PutResult {
+            path: dst,
+            sha256: std::hex::encode(std::crypto::sha256(data)),
+            bytes: len(data),
+        };
+    }
+
+    fn get_bytes(name: String) -> Bytes fallible(ClientError) {
+        if !self.is_ready() {
+            fail ClientError::BackendDown("mount sentinel missing: " + self.root_dir);
+        }
+        let dst = self.root_dir + "/" + name;
+        if !std::io::fs::file_exists(dst) {
+            fail ClientError::NotFound(name);
+        }
+        return std::io::fs::read_bytes(dst) or fail ClientError::Io(err.detail);
+    }
+}
+
+/// Outbound signed HTTP client demonstrating Hale 0.44.0 Credential.reveal_text()
+/// passing directly through HMAC-SHA256 + std::hex::encode in one wire statement.
+@sealed
+locus SignedRelay {
+    params {
+        endpoint: String = "http://127.0.0.1:9000";
+        region: String = "us-east-1";
+        access_key: String = "demo";
+        secret: std::secret::Credential = std::secret::Credential { env_var: "RELAY_SECRET_KEY" };
+    }
+
+    fn ready() -> Bool {
+        return self.secret.ready();
+    }
+
+    fn push_signed(path: String, amz_date: String, body: Bytes) -> Int fallible(ClientError) {
+        let parsed = std::http::parse_url(self.endpoint + path) or fail ClientError::BadUrl(
+            err.detail,
+        );
+        let date_stamp = amz_date[0..8];
+        let scope = date_stamp + "/" + self.region + "/s3/aws4_request";
+        let payload_hash = std::hex::encode(std::crypto::sha256(body));
+        let host = parsed.host + (if parsed.port > 0 { ":" + to_string(parsed.port) } else { "" });
+        let canonical = "PUT\n" + path + "\n\n"
+            + "host:" + host + "\n"
+            + "x-amz-content-sha256:" + payload_hash + "\n"
+            + "x-amz-date:" + amz_date + "\n\n"
+            + "host;x-amz-content-sha256;x-amz-date\n"
+            + payload_hash;
+        let canon_hash = std::hex::encode(std::crypto::sha256(std::bytes::from_string(canonical)));
+        let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + canon_hash;
+
+        // Hale 0.44.0: Credential.reveal_text() flows through pure HMAC + std::hex::encode
+        // directly into ClientRequest.headers in the same statement.
+        let resp = std::http::request(
+            std::http::ClientRequest {
+                method: "PUT",
+                url: parsed,
+                headers: "x-amz-date: " + amz_date + "\r\n"
+                    + "x-amz-content-sha256: " + payload_hash + "\r\n"
+                    + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key + "/" + scope
+                    + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+                    + std::hex::encode(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::crypto::hmac_sha256(
+                                            std::bytes::from_string(
+                                                "AWS4" + self.secret.reveal_text(),
+                                            ),
+                                            std::bytes::from_string(date_stamp),
+                                        ),
+                                        std::bytes::from_string(self.region),
+                                    ),
+                                    std::bytes::from_string("s3"),
+                                ),
+                                std::bytes::from_string("aws4_request"),
+                            ),
+                            std::bytes::from_string(string_to_sign),
+                        ),
+                    ) + "\r\n",
+                body: body,
+            },
+        ) or fail ClientError::Transport(err.detail);
+        return resp.status;
+    }
+}

@@ -1,6 +1,6 @@
 # Strings, Bytes & Dynamic JSON
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [testing-and-tools.md](testing-and-tools.md)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [systems-and-secrets.md](systems-and-secrets.md) · [testing-and-tools.md](testing-and-tools.md)
 
 ## 1. String Method Chaining & Builtins
 
@@ -30,6 +30,7 @@ let prefix_ok = s.starts_with("/api/");
       {"title": "hello"}
       """;
   ```
+- **String escapes & NUL semantics:** Standard escapes `\\`, `\"`, `\n`, `\r`, `\t` work; **`\u{...}` and `\xNN` are lex errors** (build raw bytes with `std::bytes::BytesBuilder` / `std::hex::decode` instead). `String` is NUL-terminated internally — a NUL byte truncates a `String` view (use `Bytes` / `req.body_bytes` for arbitrary binary payloads).
 
 ## 3. Single-Pass Text Iteration (Never `while` + Re-Slice!)
 
@@ -42,7 +43,7 @@ let n = text.words().filter(len(it) > 2).count();        // one-pass element cha
 
 - `std::str::split_into(s, sep, vec_locus)` requires a **`@form(vec)`** locus (NOT `bounded[String; N]`) and returns `()` (not fallible — no `or`!). To fill a `bounded[String; N]`, loop `for part in s.split(sep) { out.push(part) or discard; }`.
 
-## 4. Zero-Rescan Scanning (`ByteView`)
+## 4. Zero-Rescan Scanning (`ByteView`) & Validation Gotchas
 
 When you genuinely need byte-level scanning:
 
@@ -52,6 +53,10 @@ let b  = bv.byte_at(i);                     // 0..255, or -1 if out of bounds
 let sub = bv.slice(lo, hi);                 // String slice from ByteView
 let pos = bv.find(":", start);              // -1 if not found
 ```
+
+- **ByteView vs String (`0.44.0`):** Functions expecting `std::str::ByteView` do not implicitly convert `String` — pass `std::str::bytes_view(s)`.
+- **Do NOT use `std::regex` for input validation:** `std::regex::matches` is exact-string-only and `find` has quirks — validate slugs, bucket names, and keys with clean `bytes_view(s)` / `byte_at(i)` or `split(...)` loops.
+- **`std::bytes::from_int(n)` yields ONE byte (low 8 bits)** — not a decimal string (`to_string(n)`) and not a multi-byte UTF-8 sequence. See [systems-and-secrets.md](systems-and-secrets.md) for `BytesBuilder` and binary codecs.
 
 ## 5. Essential `std::str` Quick Table
 

@@ -11,11 +11,14 @@ The `hale` compiler has **built-in, live stdlib documentation** for every `std::
   - `Toolchain::doc { topic: "std::json" }` — lists all signatures in `std::json`
   - `Toolchain::doc { topic: "std::str::cut_last" }` — full entry for one symbol
   - `Toolchain::doc { topic: "parse_int" }` — searches every stdlib module
-- **Outside `wand` (CLI):**
+- **Outside `wand` (CLI, `hale 0.44.0+`):**
 ```sh
-# Print one specific module section from the compiler's live stdlib reference:
-hale doc --stdlib | awk '/^## std::json$/{f=1} /^## / && !/^## std::json$/{f=0} f'
+hale doc std::json                 # one stdlib module (all entries)
+hale doc std::str::cut_last        # one stdlib symbol (full signature + effects)
+hale doc --stdlib parse_int        # keyword search across stdlib (nearest first)
+hale doc --stdlib --json split     # structured JSON output for tools/scripts
 ```
+*(An unknown `std::<ns>::<name>` in `hale check` also lists same-namespace functions sharing a word with your guess!)*
 
 - **NEVER** write shell `for n in ...; hale check q.hl` guessing loops, **NEVER** search `~/.local/` or run `strings` on binaries, and **NEVER** dump `hale doc --stdlib` into a dotfile like `.hale-doc.txt` (dotfiles trigger `guard` security refusals!).
 - Common stdlib helpers & error structs you won't even need to look up:
@@ -42,9 +45,12 @@ hale doc --stdlib | awk '/^## std::json$/{f=1} /^## / && !/^## std::json$/{f=0} 
 
 ## 3. Writing `*_test.hl` Suites
 
-- Place tests in `server/tests/*_test.hl` and import the parent seed: `import ".." as app;`.
+- **Place tests in `seed/tests/*_test.hl`:** import the parent seed via `import ".." as core;` and any sibling seed via **`import "../../proto" as proto;`**.
 - Each `*_test.hl` is a standalone program with `fn main()`.
 - **SILENT STDOUT ON PASS:** A passing test MUST exit `0` and print **nothing to `stdout`** (`eprintln(...)` to stderr is allowed for debug logs).
+- **`hale test` sandbox capabilities (know before writing tests!):**
+  - **Allowed:** `std::io::fs` read/write/rename/unlink of files, `mkdir`, in-process loci, `std::process::pid()`.
+  - **Not available:** `std::process::run` is **denied** inside `hale test` (`IoError kind=not_found`), and `std::io::fs` has **no `rmdir`** (`unlink` refuses directories with `permission_denied`). Clean up all payload **files** in `dissolve()`, never shell out to `rm` from a test; empty temp roots are swept by the enclosing harness.
 - **Assertions (`std::test`):**
   - `std::test::assert(cond, "msg")`
   - `std::test::assert_eq_int(got, want, "msg")`
@@ -62,3 +68,9 @@ hale doc --stdlib | awk '/^## std::json$/{f=1} /^## / && !/^## std::json$/{f=0} 
   }
   ```
 - **In-process HTTP testing:** Construct `let api = app::Api { ... };` and call `api.handle(std::http::Request { method: "POST", path: "/api/...", body: r#"..."# })` directly — no ports, no sleeps, deterministic and instantaneous.
+
+## 4. Agent Shell Hygiene (`Ops::exec`)
+
+- **Never send heredocs (`<<'EOF'`) or multi-line scripts to `Ops::exec`:** multi-line heredocs can be swallowed silently. Write a `.sh` file via `Files::write` and run `sh script.sh`, or use a clean single-line command.
+- **Avoid blanket `rm -rf`:** prefer `mktemp -d`, `mv` (e.g., renaming a mount sentinel away to simulate an unmount and moving it back), and narrow `rm -f` on specific files you created.
+- **Iterate with the compiler, not shell math:** `Toolchain::check` / `Toolchain::test` takes ~150ms — get `.hl` onto disk early instead of burning multiple rounds checking constants in Python/bash before writing code.

@@ -35,11 +35,11 @@ type PatchCard {
 
 - **`x?: T`** automatically adds `has_x: Bool` (and `x?: T clearable` adds `clear_x: Bool`).
 - Writing `p.title = "new"` or spelling `PatchCard { title: "new" }` automatically sets `p.has_title = true`.
-- **CRITICAL (`hale 0.41`):** Decode/encode records with `x?: T` using **`PatchCard::api_decode(json_str)`** and **`PatchCard::api_encode(val)`** (or via an `api` surface / `http::Rest`)!
+- **CRITICAL (`hale 0.44`):** Decode/encode records with `x?: T` using **`PatchCard::api_decode(json_str)`** and **`PatchCard::api_encode(val)`** (or via an `api` surface / `http::Rest`)!
   - `api_decode` sets `has_x = true` **only** for keys actually present in the JSON object, rejects wrong types / invalid enum strings, and works **even without `` `json:"..."` `` tags** (uses field names or `json:` tags if present).
   - **All-optional guard:** When *every* field on a record is `x?: T`, validate with `if !std::json::valid_object(req.body) { ... }` **before** `api_decode(req.body)` so non-JSON / non-object bodies are rejected with 400!
   - `api_encode` omits absent optional fields cleanly (`{"id":1,"status":"doing"}`).
-  - *Gotcha:* `Type::from_json` / `Type::to_json` in 0.41 treats `has_x` as a literal JSON key — prefer `api_decode` / `api_encode` uniformly!
+  - *Gotcha:* `Type::from_json` / `Type::to_json` treats `has_x` as a literal JSON key — prefer `api_decode` / `api_encode` uniformly!
   - **`JsonError` fields:** `err.kind` (`"missing_field"`, `"wrong_type"`, `"invalid"`, …) and `err.field` (field name).
 - `?` is valid **only** on record fields (never on params, locals, or return types — use `fallible(E)` for computations that can fail).
 
@@ -71,7 +71,7 @@ type Column = enum { Todo, Doing, Done };
 
 ## 4. Built-in Domain Types
 
-- **`Time`:** native UTC nanosecond instant (`std::time::current()`). Serializes/parses automatically as RFC 3339 (`"2026-12-13T12:00:00Z"`) in `to_json`/`from_json` and `api_encode`/`api_decode`. Format to String with **`std::time::iso8601(t)`** or `to_string(t)` (NOT `t.iso8601()` — `Time` has no method-chaining!). Arithmetic: `Time ± Duration -> Time`, `Time - Time -> Duration` (e.g., `50ms`, `2s`, `1min`).
+- **`Time`:** native UTC nanosecond instant (`std::time::current()`). Serializes/parses automatically as RFC 3339 **with microsecond precision** (e.g. `"2026-12-13T22:58:16.747946Z"` — **27 chars**, NOT whole-second 20 chars!) in `to_json`/`from_json`, `api_encode`/`api_decode`, and `std::time::iso8601(t)`. Format to String with **`std::time::iso8601(t)`** or `to_string(t)` (NOT `t.iso8601()` — `Time` has no method-chaining!). If a wire protocol (like AWS SigV4) needs whole seconds, slice `iso[0..19] + "Z"` or build from `std::time::unix(t)`. Arithmetic: `Time ± Duration -> Time`, `Time - Time -> Duration` (e.g., `50ms`, `2s`, `1min`).
 - **`Decimal<S>`:** exact fixed-scale decimal (`42.50d`), serializes without float drift.
 - **`distinct Int` / `distinct U64`:** nominal IDs (`type CardId = distinct Int;`, convert with `CardId(n)` / `Int(id)`).
 - **`@display(...)`:** declare display templates on records or enum variants (`@display("${dollars}.{cents:0>2}")`) used automatically by `println`, `to_string`, `+`, and f-strings.
@@ -82,4 +82,5 @@ type Column = enum { Todo, Doing, Done };
 |---|---|---|
 | Record with `x?: T` optional fields (PATCH, sparse wire records) | `T::api_decode(s) or ...` / `T::api_encode(v)` | Sets `has_x`, omits absent fields, validates enums/types, no `json:` tag required |
 | Fixed non-optional record with `` `json:"..."` `` tags | `T::from_json(s) or ...` / `T::to_json(v)` | Missing required fields (no default) fail with `JsonError { kind: "missing_field", field }` |
+| Base16 / Base64 binary codecs | `std::hex::encode(b)` / `std::hex::decode(s) or ...` · `std::text::base64::encode(b)` / `decode(s)` | `hex::decode` returns `Bytes fallible(ParseError)` directly (NOT an enum!) |
 | Ad-hoc / untrusted / dynamic JSON inspection | `std::json::*` | See [strings-and-json.md](strings-and-json.md) |

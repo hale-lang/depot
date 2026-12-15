@@ -37,8 +37,9 @@ for item in self.table.entries { ... }             // O(cap) single-pass iterati
 ```
 
 - **Infallible vs fallible:** `hashmap.set(v)`, `vec.push(x)`, `heap.push(v)`, `set.insert(v)`, `lru.put(v)`, `ring.push(x) -> Bool` are **INFALLIBLE** (drop any `or` clause!). Only `*`-marked methods (`get`, `remove`, `pop`, `peek`, `vec.set(i, x)`) are `fallible` and require `or`.
-- Keys for `indexed_by` must be an `Int` (or `distinct Int`) or `String` field on the record.
-- `for x in v.items` (for `@form(vec)`) and `for e in m.entries` (for `@form(hashmap)`) ALWAYS use `.items` / `.entries` regardless of slot name.
+- **Keys & wrapper records:** `indexed_by` requires an `Int` (or `distinct Int`) or `String` field on the stored record. When caching or indexing a value that lacks its own key field, wrap it: `type SeenPut { idempotency_key: String; object_id: String; }`.
+- **Iteration asymmetry (`lru_cache` / `set`):** Only `hashmap` (`.entries`) and `vec` (`.items`) support `for`-iteration (ALWAYS `.entries`/`.items` regardless of slot name). **`@form(lru_cache)` has NO iteration** — you cannot sweep/invalidate by prefix; invalidate per exact key (or track keys separately).
+- **Avoid `hot-path copy` warnings under `hale verify`:** Pushing a loop variable aliasing a `@form` cell (`for c in self.table.entries { out.cards.push(c) or discard; }`) triggers `hale verify`'s `hot-path copy` advisory because `c` is still reachable by the map. Hand `push`/`set` a **fresh helper call result** instead (`fn copy_card(c: Card) -> Card { return Card { id: c.id, ... }; }` then `out.cards.push(copy_card(c)) or discard;`) — see [recipes/tower/core/store.hl](../recipes/tower/core/store.hl).
 - Never call `len(table)` or `len(vec)` — `@form` loci use **`.len()`**!
 
 ### Quick Snippets: `@form(vec)`, `@form(heap)`, `@form(lru_cache)`, `@form(ring_buffer)`
@@ -85,6 +86,7 @@ type Board {
   - `for item in xs { ... }`
 - Local bounded list: `let mut tags: bounded[String; 8] = [];`.
 - Wire JSON map inside a `type`: `checks: bounded[Check; 16] indexed_by name;` serializes as a JSON object keyed by `name`.
+- *Stack safety (`0.43.0+`):* Large `bounded` copies (>8 KiB) automatically allocate in the arena rather than the 64 KiB coroutine stack, and every coroutine stack carries a guard page.
 
 ## 3. Fixed Arrays (`[T; N]`)
 

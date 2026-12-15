@@ -1,0 +1,138 @@
+# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.44.0`)
+
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [recipes/systems/](../recipes/systems/app/main.hl)
+
+Use this node whenever a seed touches **filesystem I/O**, **binary `Bytes`**, **hashing/HMAC/hex/base64**, **`std::secret::Credential` / `Signer`**, or **outbound `std::http::request`**.
+
+---
+
+## 1. Secret Confinement & `Credential.reveal_text()` Taint Law (`0.44.0`)
+
+Load secrets directly inside a **`@sealed`** locus — never pass raw secret strings across locus boundaries or into `params` from outside:
+
+```hale
+@sealed
+locus SignedClient {
+    params {
+        endpoint: String = "http://127.0.0.1:9000";
+        access_key: String = "";
+        secret: std::secret::Credential = std::secret::Credential { env_var: "S3_SECRET_KEY" };
+    }
+}
+```
+
+- **Sources & precedence:** `env_var` wins over `vault`. `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes).
+- **Prefer `std::secret::Signer` when you only need a single HMAC:** `Signer { env_var: "KEY" }` exposes `.ready()`, `.sign(m)` (HMAC-SHA256), `.sign_512(m)`, and `.verify(m, mac)` without ever revealing the key!
+- **`Credential.reveal_text()` / `.reveal()` taint law (fixed in `0.44.0`):**
+  - The revealed value MUST reach an **outbound wire write** (`std::http::ClientRequest.headers` / `.body`), a whole-value comparison (`matches`), or a `@secret` parameter in the **same statement**.
+  - It may **NEVER** be `let`-bound, stored in a field, returned from a function, branched on, logged, or passed to `std::process`.
+  - **Pure transforms allowed inside that single wire statement (`0.44.0+`):** string `+`, `std::bytes::from_string`, `std::crypto::sha256` / `sha512`, `std::crypto::hmac_sha256` / `hmac_sha384` / `hmac_sha512`, `std::hex::encode`, `std::text::base64::encode` / `url_encode`.
+  - **Testing seam:** Keep pure signing logic testable with a helper `fn sigv4_auth_header(..., secret_key: String) -> String` (unit-tested with fake test vectors), and inline the `self.secret.reveal_text()` chain directly inside `std::http::request(ClientRequest { headers: ..., ... })` for live calls (see [recipes/systems/client/client.hl](../recipes/systems/client/client.hl)):
+
+```hale
+// Bearer token (same statement):
+let resp = std::http::request(std::http::ClientRequest {
+    method: "GET",
+    url: parsed,
+    headers: "Authorization: Bearer " + self.secret.reveal_text() + "\r\n",
+    body: std::bytes::from_string(""),
+}) or fail ClientError::Transport(err.detail);
+
+// Basic-Auth & AWS SigV4 (pure crypto + hex/base64 directly inside the reveal statement!):
+let resp = std::http::request(std::http::ClientRequest {
+    method: "PUT",
+    url: parsed,
+    headers: "x-amz-date: " + amz_date + "\r\n"
+        + "x-amz-content-sha256: " + payload_hash + "\r\n"
+        + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key + "/" + scope
+        + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+        + std::hex::encode(
+            std::crypto::hmac_sha256(
+                std::crypto::hmac_sha256(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                std::bytes::from_string(date_stamp),
+                            ),
+                            std::bytes::from_string(region),
+                        ),
+                        std::bytes::from_string("s3"),
+                    ),
+                    std::bytes::from_string("aws4_request"),
+                ),
+                std::bytes::from_string(string_to_sign),
+            ),
+        ) + "\r\n",
+    body: body_bytes,
+}) or fail ClientError::Transport(err.detail);
+```
+
+- **External CLI tools (`write_private`):** When a subprocess needs a token, use `self.secret.write_private(path)` (creates a mode-`0600` file outside git trees via `openat`, fails closed) and unlink it afterward.
+
+---
+
+## 2. Outbound HTTP Client (`std::http::request`)
+
+```hale
+let url = std::http::parse_url(raw_url) or fail ClientError::BadUrl(err.detail);
+let resp = std::http::request(std::http::ClientRequest {
+    method: "POST",
+    url: url,
+    headers: "Content-Type: application/json\r\nAccept: application/json\r\n",
+    body: std::bytes::from_string(payload),
+    follow_redirects: 3,    // optional; 0 returns 3xx as-is
+    ca_file: "",            // optional PEM path for private CA ("" = system trust)
+}) or fail ClientError::Transport(err.detail);
+
+let status = resp.status;
+let body_text = std::str::from_bytes(resp.body);
+let ct = std::http::header(resp.headers, "content-type");   // case-insensitive lookup
+```
+
+- **Placement:** Any locus calling `std::http::request` should be placed on `cooperative(pool = edge) where async_io;` (never mixed on a blocking-only pool if a sibling locus does blocking fs — keep network loci and blocking fs loci in separate pools).
+
+---
+
+## 3. Crypto, Hex & Base64 (`std::crypto`, `std::hex`, `std::text::base64`)
+
+All pure hash/HMAC/encoding calls have **no effects** (callable anywhere, including inside `reveal_text()`):
+
+| Function | Signature | Notes |
+|---|---|---|
+| `std::crypto::sha256(b)` | `(Bytes) -> Bytes` | Also `sha512`, `sha1`, `blake2b`, `keccak256`, `crc32` |
+| `std::crypto::sha256_file(path)` | `(String) -> Bytes fallible(IoError)` | Streams file directly from disk (`syscall`) |
+| `std::crypto::hmac_sha256(key, msg)` | `(Bytes, Bytes) -> Bytes` | **Key first, message second!** Also `hmac_sha384`, `hmac_sha512` |
+| `std::crypto::constant_time_eq(a, b)` | `(Bytes, Bytes) -> Bool` | Use for MAC/token comparison |
+| `std::hex::encode(b)` | `(Bytes) -> String` | Lowercase hex (`""` for empty bytes) |
+| `std::hex::decode(s)` | `(String) -> Bytes fallible(ParseError)` | Returns `Bytes` directly (NOT an enum!) |
+| `std::text::base64::encode(b)` | `(Bytes) -> String` | Also `url_encode(b)` and `decode(s) -> Bytes` |
+
+---
+
+## 4. Binary Buffers (`Bytes` & `BytesBuilder`)
+
+- Convert: `std::bytes::from_string(s) -> Bytes`, `std::str::from_bytes(b) -> String`.
+- Inspect/slice: `len(b)` (builtin), `std::bytes::at(b, i) or ...`, `std::bytes::slice(b, lo, hi)`, `std::bytes::concat(a, b)`, `std::bytes::find_byte(b, byte, start)`.
+- **Gotcha:** `std::bytes::from_int(n)` produces a **single byte** (low 8 bits), NOT a UTF-8 decimal string!
+- **Accumulating binary data (`std::bytes::BytesBuilder`):**
+  ```hale
+  let b = std::bytes::BytesBuilder { initial_cap: 1024 };
+  b.append_str("header\n");
+  b.append(chunk);
+  b.truncate(n);                      // 0.43.0+: keep first n bytes in place
+  let out = b.finish() or fail ...;   // fallible(ClosureViolation)
+  ```
+
+---
+
+## 5. Filesystem I/O & Mount-Sentinel Liveness (`std::io::fs`)
+
+All 14 functions in `std::io::fs` (`extension` is `syscall`; the rest are `syscall, block` — put fs loci on plain `cooperative(pool = work);` without `where async_io`):
+
+- **Infallible:** `file_exists(p) -> Bool`, `extension(p) -> String`.
+- **Fallible (`IoError`):** `read_file(p)`, `read_bytes(p)`, `write_file(p, s)`, `write_bytes(p, b)`, `write_file_append(p, s)`, `file_size(p) -> Int`, `mkdir(d)` *(single level only!)*, `rename(a, b)`, `unlink(p)` *(files ONLY — refuses dirs!)*, `mktemp(prefix, suffix)`, `list_dir_count(d) -> Int`, `list_dir_at(d, i) -> String`.
+- **No `rmdir`:** `std::io::fs` has no directory-removal function; tests purge payload files in `dissolve()`.
+- **Atomic write & NAS mount-liveness pattern:**
+  1. Never trust a mount directory existing (an unmounted mountpoint is just an empty local dir!). Require a sentinel file: `if !std::io::fs::file_exists(self.mount_dir + "/.mounted") { fail BackendError::BackendDown("unmounted"); }`.
+  2. Stage temp writes in a directory on the **same filesystem** (`self.mount_dir + "/.staging/..."`), write full bytes, then `std::io::fs::rename(tmp, dst)` so `rename` stays atomic and never fails with `EXDEV` across mounts.

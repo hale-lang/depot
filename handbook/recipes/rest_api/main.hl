@@ -1,4 +1,4 @@
-// Verified idiomatic Hale 0.41 recipe: typed `api` surface over `http::Rest`
+// Verified idiomatic Hale 0.44 recipe: typed `api` surface over `http::Rest`
 // with path/body assembly, HTTP status annotations, @not_found error classes,
 // x?: T optional PATCH fields, and a static-asset fallback on the same port.
 
@@ -45,6 +45,10 @@ locus NoteTable {
     }
 }
 
+fn copy_note(n: Note) -> Note {
+    return Note { id: n.id, title: n.title, priority: n.priority, updated_at: n.updated_at };
+}
+
 locus Notes {
     params {
         next_id: Int = 1;
@@ -54,11 +58,12 @@ locus Notes {
     fn list(req: Empty) -> NoteList {
         let mut out = NoteList { };
         for n in self.table.entries {
-            out.notes.push(n) or discard;
+            out.notes.push(copy_note(n)) or discard;
         }
         return out;
     }
 
+    @bounded_by(notes)
     fn create(req: CreateNote) -> Note fallible(NoteError) {
         let title = req.title.trim();
         if len(title) == 0 {
@@ -79,6 +84,7 @@ locus Notes {
         return self.table.get(req.id) or fail NoteError::NotFound("note not found");
     }
 
+    @bounded_by(notes)
     fn patch(req: PatchNote) -> Note fallible(NoteError) {
         let mut cur = self.table.get(req.id) or fail NoteError::NotFound("note not found");
         if req.has_title {
@@ -113,6 +119,7 @@ api NotesApi {
 locus StaticFallback {
     params { }
 
+    @unbounded
     fn handle(req: std::http::Request) -> std::http::Response {
         if req.method == "GET" && req.path == "/" {
             return std::http::Response {

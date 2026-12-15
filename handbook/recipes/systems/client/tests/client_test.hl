@@ -1,0 +1,108 @@
+import ".." as client;
+
+locus Cleanup {
+    params {
+        root: String;
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.root + "/hello.bin") or discard;
+        std::io::fs::unlink(self.root + "/.mounted") or discard;
+    }
+}
+
+fn error_tag(e: client::ClientError) -> String {
+    return match e {
+        .NotFound(_) -> "not_found",
+        .BadUrl(_) -> "bad_url",
+        .BackendDown(_) -> "backend_down",
+        .Transport(_) -> "transport",
+        .Io(_) -> "io",
+    };
+}
+
+fn put_tag(store: client::LocalStore, name: String, data: Bytes) -> String {
+    let _res = store.put_atomic(name, data) or {
+        return error_tag(err);
+    };
+    return "ok";
+}
+
+fn main() {
+    // 1. Pure SigV4 determinism + exact header format
+    let empty_hash = std::hex::encode(std::crypto::sha256(std::bytes::from_string("")));
+    std::test::assert_eq_str(
+        empty_hash,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 of empty bytes",
+    );
+    let h1 = client::sigv4_auth_header(
+        "GET",
+        "example.s3.amazonaws.com",
+        "/test.txt",
+        "20261214T000000Z",
+        "us-east-1",
+        "AKIAEXAMPLE",
+        "secret-example",
+        empty_hash,
+    );
+    let h2 = client::sigv4_auth_header(
+        "GET",
+        "example.s3.amazonaws.com",
+        "/test.txt",
+        "20261214T000000Z",
+        "us-east-1",
+        "AKIAEXAMPLE",
+        "secret-example",
+        empty_hash,
+    );
+    std::test::assert_eq_str(h1, h2, "SigV4 header is deterministic");
+    std::test::assert(
+        h1.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261214/us-east-1/s3/aws4_request, ",
+        ),
+        "SigV4 header prefix matches",
+    );
+    let (_, sig_hex) = h1.cut_last("Signature=") or("", "");
+    std::test::assert_eq_int(len(sig_hex), 64, "SigV4 signature is 64 lowercase hex chars");
+
+    // 2. Mount-sentinel liveness + atomic round-trip
+    let root = f"/tmp/hale-systems-test-{std::process::pid()}";
+    let _guard = Cleanup { root: root };
+    client::mkdir_all(root);
+    let store = client::LocalStore { root_dir: root };
+
+    std::test::assert(!store.is_ready(), "store is not ready without mount sentinel");
+    std::test::assert_eq_str(
+        put_tag(store, "hello.bin", std::bytes::from_string("payload")),
+        "backend_down",
+        "unmounted put fails closed with BackendDown",
+    );
+
+    std::io::fs::write_file(root + "/.mounted", "ok") or {
+        std::test::assert(false, "failed to create mount sentinel");
+    };
+    std::test::assert(store.is_ready(), "store becomes ready once sentinel exists");
+
+    let payload = std::bytes::from_string("hale-0.44-systems");
+    let put_res = store.put_atomic("hello.bin", payload) or {
+        std::test::assert(false, "mounted put should succeed");
+        return;
+    };
+    std::test::assert_eq_int(put_res.bytes, len(payload), "put byte count matches");
+    std::test::assert_eq_str(
+        put_res.sha256,
+        std::hex::encode(std::crypto::sha256(payload)),
+        "put sha256 matches",
+    );
+
+    let got = store.get_bytes("hello.bin") or {
+        std::test::assert(false, "get_bytes should succeed");
+        return;
+    };
+    std::test::assert_eq_str(
+        std::str::from_bytes(got),
+        "hale-0.44-systems",
+        "atomic round-trip content matches",
+    );
+}

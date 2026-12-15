@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "handbook_version": "3.0.0",
+  "hale_version": "0.44.0",
+  "root": "HANDBOOK.md",
+  "hats": [
+    {
+      "id": "hale",
+      "role": "do.standard",
+      "path": "HAT.md",
+      "extract_fenced_block": true,
+      "max_approx_tokens": 1600,
+      "summary": "Tier-0 always-on Hale 0.44.0 builder hat: %DESIGN v1 worldview, idiomatic defaults, top instant-fail gotchas, and fast compiler-oracle hygiene."
+    },
+    {
+      "id": "hale-planner",
+      "role": "think.deep",
+      "path": "hats/hale-planner.md",
+      "extract_fenced_block": false,
+      "max_approx_tokens": 600,
+      "summary": "Architecture-aware Hale planner hat: Layer 0->1->2->3 decomposition, seam locking, parallel fan-out limits, and anti-loop participant hygiene."
+    },
+    {
+      "id": "hale-reviewer",
+      "role": "think.deep",
+      "path": "hats/hale-reviewer.md",
+      "extract_fenced_block": false,
+      "max_approx_tokens": 600,
+      "summary": "Read-only Hale code & law reviewer hat: %DESIGN v1 audit, anti-C-in-Hale smells, and strict hale verify 0-findings gate."
+    },
+    {
+      "id": "hale-ops",
+      "role": "think.quick",
+      "path": "hats/hale-ops.md",
+      "extract_fenced_block": false,
+      "max_approx_tokens": 500,
+      "summary": "Reference shell-ruling guidance for the ops position on Hale repositories (typed hands vs shell, /tmp fixture hygiene, heredoc guard)."
+    }
+  ],
+  "topics": [
+    {
+      "id": "architecture-and-laws",
+      "path": "topics/architecture-and-laws.md",
+      "title": "Architecture as Law: The Locus Tower, main locus, claims & fleet",
+      "summary": "%DESIGN v1 layered locus tower, core/app split, configured main locus, claims, constitution/adopt, closure/on_failure, placement pools, fleet locus, and unix bus boot order.",
+      "keywords": ["%DESIGN v1", "main locus", "configured main", "claims", "group", "constitution", "adopt", "@sealed", "bus", "topic", "placement", "closure", "on_failure", "fleet locus", "unix boot order"],
+      "links": ["loci-and-packages", "http-and-api", "systems-and-secrets", "dna-and-habitat"]
+    },
+    {
+      "id": "systems-and-secrets",
+      "path": "topics/systems-and-secrets.md",
+      "title": "Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP",
+      "summary": "std::secret::Credential/Signer, 0.44.0 reveal_text() taint propagation (HMAC/SHA-2/hex/base64), SigV4, std::http::request, Bytes/BytesBuilder, std::io::fs atomic save and mount-sentinel liveness.",
+      "keywords": ["std::secret", "Credential", "Signer", "reveal_text", "SigV4", "std::crypto", "hmac_sha256", "sha256", "std::hex", "base64", "std::http::request", "ClientRequest", "Bytes", "BytesBuilder", "std::io::fs", "mount sentinel"],
+      "links": ["architecture-and-laws", "loci-and-packages", "http-and-api"]
+    },
+    {
+      "id": "data-and-codecs",
+      "path": "topics/data-and-codecs.md",
+      "title": "Data, Enums, Optional Fields & JSON Codecs",
+      "summary": "Records, defaults before tags, x?: T optional PATCH fields, api_decode/api_encode, @wire_case enums, native microsecond Time RFC 3339, Decimal, distinct IDs, @display, hex/base64 codecs.",
+      "keywords": ["type", "x?: T", "has_x", "clearable", "api_decode", "api_encode", "valid_object", "JsonError", "@wire_case", "parse", "name", "Time", "iso8601", "distinct", "@display"],
+      "links": ["collections-and-state", "strings-and-json", "http-and-api"]
+    },
+    {
+      "id": "collections-and-state",
+      "path": "topics/collections-and-state.md",
+      "title": "Collections & Stateful Storage",
+      "summary": "@form(hashmap|vec|set|lru_cache|heap|ring_buffer), wrapper records, lru_cache no-iteration rule, hot-path copy advisory, bounded[T; N], and fixed arrays.",
+      "keywords": ["@form", "hashmap", "vec", "set", "lru_cache", "heap", "ring_buffer", "indexed_by", "entries", "items", "bounded", "hot-path copy"],
+      "links": ["data-and-codecs", "loci-and-packages"]
+    },
+    {
+      "id": "http-and-api",
+      "path": "topics/http-and-api.md",
+      "title": "HTTP Servers & Declarative api Surfaces",
+      "summary": "Declarative api + http::Rest, {param} request-field law, 404/409/422 status mapping table, fallback handlers, std::http::Server NUL-safe body_bytes, and is_route short-circuit gotcha.",
+      "keywords": ["api", "http::Rest", "route param", "status", "@not_found", "@conflict", "422", "fallback", "NoBearer", "std::http::Server", "body_bytes", "is_route", "path_param"],
+      "links": ["data-and-codecs", "systems-and-secrets", "loci-and-packages"]
+    },
+    {
+      "id": "strings-and-json",
+      "path": "topics/strings-and-json.md",
+      "title": "Strings, Bytes & Dynamic JSON",
+      "summary": "std::str method chaining, builtins, raw/block strings, escape limits and NUL semantics, ByteView, std::regex validation warning, from_int 1-byte trap, and std::json dynamic APIs.",
+      "keywords": ["std::str", "trim", "cp_count", "cut_last", "parse_int", "ByteView", "bytes_view", "raw string", "escapes", "std::regex", "std::json"],
+      "links": ["data-and-codecs", "systems-and-secrets", "testing-and-tools"]
+    },
+    {
+      "id": "errors-and-control",
+      "path": "topics/errors-and-control.md",
+      "title": "Errors (fallible) & Control Flow",
+      "summary": "fallible(E), mandatory or dispositions, or { }; trailing-semicolon law, testing () fallible calls, named union errors, @raise, match ->, .Variant, and no trailing fn-param commas.",
+      "keywords": ["fallible", "fail", "or", "raise", "discard", "semicolon", "union error", "@raise", "match", "if let", "trailing comma"],
+      "links": ["data-and-codecs", "loci-and-packages"]
+    },
+    {
+      "id": "loci-and-packages",
+      "path": "topics/loci-and-packages.md",
+      "title": "Loci, Files, Seeds & Packages",
+      "summary": "locus lifecycle, seed scoping, sibling test imports (../../proto), atomic save, no rmdir, and hale verify @bounded_by advisories on HTTP, bus, and run() handlers.",
+      "keywords": ["locus", "birth", "run", "dissolve", "seed", "import", "../../proto", "atomic save", "@bounded_by", "@unbounded", "hale verify"],
+      "links": ["architecture-and-laws", "systems-and-secrets", "collections-and-state", "http-and-api", "testing-and-tools"]
+    },
+    {
+      "id": "testing-and-tools",
+      "path": "topics/testing-and-tools.md",
+      "title": "Testing, Toolchain & Looking Up Stdlib Docs",
+      "summary": "0.44.0 hale doc std::<ns> / --stdlib --json, Toolchain::* hands, *_test.hl silent stdout, test sandbox limits, dissolve() cleanup, and Ops::exec shell hygiene.",
+      "keywords": ["hale doc", "Toolchain::doc", "std::test", "*_test.hl", "sandbox", "dissolve", "Ops::exec", "heredoc", "shell hygiene"],
+      "links": ["loci-and-packages"]
+    },
+    {
+      "id": "dna-and-habitat",
+      "path": "topics/dna-and-habitat.md",
+      "title": "Autonomous Organisms (dna) & Infrastructure (habitat)",
+      "summary": "Tier-1 orientation for dna::Dna organisms, record/memory/nerves/head/spine/legs/skin anatomy, 0.44.0 head-issued delegate keys (hale dna key), and local/remote hale habitat.",
+      "keywords": ["dna", "habitat", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "hale dna key", "delegate", "hale habitat", "TLS"],
+      "links": ["architecture-and-laws", "systems-and-secrets"]
+    }
+  ],
+  "recipes": [
+    {
+      "id": "tower",
+      "path": "recipes/tower",
+      "check_seeds": ["recipes/tower/core", "recipes/tower/app"],
+      "test_seeds": ["recipes/tower/core"],
+      "verify_seeds": ["recipes/tower/core", "recipes/tower/app"],
+      "fleet_seed": "",
+      "summary": "Default multi-seed service: core/ (@sealed @form(hashmap), x?: T, api surface, tests) + app/ (main locus, http::Rest + fallback, 5 compiler-proven claims)."
+    },
+    {
+      "id": "systems",
+      "path": "recipes/systems",
+      "check_seeds": ["recipes/systems/client", "recipes/systems/app"],
+      "test_seeds": ["recipes/systems/client"],
+      "verify_seeds": ["recipes/systems/client", "recipes/systems/app"],
+      "fleet_seed": "",
+      "summary": "Hale 0.44.0 systems & secrets: @sealed Credential.reveal_text() + hmac_sha256 + std::hex::encode + std::http::request, mount-sentinel atomic fs, configured main locus."
+    },
+    {
+      "id": "fleet",
+      "path": "recipes/fleet",
+      "check_seeds": ["recipes/fleet/proto", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
+      "test_seeds": [],
+      "verify_seeds": ["recipes/fleet/proto", "recipes/fleet/gate", "recipes/fleet/gateway", "recipes/fleet/worker"],
+      "fleet_seed": "recipes/fleet/fleet",
+      "summary": "Multi-binary platform: shared constitution/adopt, forbid reaches avoiding gate, closure/on_failure, @form(heap)/@form(lru_cache), and fleet locus."
+    },
+    {
+      "id": "crud",
+      "path": "recipes/crud",
+      "check_seeds": ["recipes/crud"],
+      "test_seeds": ["recipes/crud"],
+      "verify_seeds": [],
+      "fleet_seed": "",
+      "summary": "Single-seed std::http::Server fallback with Type::api_decode and in-process unit tests."
+    },
+    {
+      "id": "rest_api",
+      "path": "recipes/rest_api",
+      "check_seeds": ["recipes/rest_api"],
+      "test_seeds": [],
+      "verify_seeds": ["recipes/rest_api"],
+      "fleet_seed": "",
+      "summary": "Minimal single-seed declarative api + http::Rest service."
+    }
+  ]
+}

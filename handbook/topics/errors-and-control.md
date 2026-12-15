@@ -14,21 +14,28 @@ fn load_port(raw: String) -> Int fallible(AppError) {
 
 | `or` Form | Example | Rules |
 |---|---|---|
-| Fallback value | `s.parse_int() or -1` | Same type as success; `err: E` is in scope |
-| Fallback block | `parse(s) or { return error_resp(400, err.kind); }` | In value position, must return `T` or diverge (`return`, `fail`, `break`, `continue`, `violate`) |
-| Propagate | `self.save() or raise;` | Requires enclosing fn to be `fallible(E)` (or compatible union / `@raise` conversion) |
+| Fallback value | `s.parse_int() or -1` | Same type as success (`T`); `err: E` is in scope |
+| Fallback block | `parse(s) or { return error_resp(400, err.kind); };` | In value position, must return `T` or diverge (`return`, `fail`, `break`, `continue`, `violate`). **Always terminate `or { ... };` with `;`!** |
+| Propagate | `self.save() or raise;` | Requires enclosing fn to be `fallible(E)` (or a named union `type` / `@raise` conversion) |
 | Translate | `table.get(id) or fail ApiError::NotFound("missing")` | Fails enclosing `fallible(ApiError)` fn |
 | Handler fn | `std::io::fs::read_file(p) or handle_io(err)` | Helper `fn(E) -> T` |
 | Discard | `std::io::fs::mkdir(dir) or discard;` | Statement position ONLY (never `let x = ... or discard;`) |
 
-- **CRITICAL GOTCHA:** Never write `let _ = fn_returning_unit() or ...;`! A `() fallible(E)` call (like `table.remove(id)`, `fs::write_file(...)`, `fs::rename(...)`) produces no value — call it directly as a statement:
+- **CRITICAL — `or { ... };` trailing semicolon:** Always write `;` after `or { ... }` when used as a statement or `let` initializer (`let v = f() or { fail E::Bad; };`). Omitting `;` after a `fail` block causes cascading `expected top-level declaration, got RBrace` errors ~30–50 lines below!
+- **CRITICAL — `() fallible(E)` calls can NEVER be bound:** Never write `let _ = fn_returning_unit() or ...;`! A `() fallible(E)` call (`table.remove(id)`, `fs::write_file(...)`, `fs::rename(...)`) produces no value — call it as a statement directly, including when capturing errors in tests:
   ```hale
   self.table.remove(id) or fail ApiError::NotFound("not found");
+
+  // Testing a value-returning or ()-returning fallible call's error variant:
+  let mut tag = "ok";
+  let _v = store.get(id) or { return error_tag(err); };      // value-position capture (diverges)
+  store.delete(id) or { tag = error_tag(err); };             // ()-returning statement capture
   ```
 - **No `fallible(E)` on lifecycle hooks (`birth`/`run`/`dissolve`) or bus handlers** — address fallible calls inside them with `or` or call a helper `fn`.
-- **Error union sets & `@raise`:**
+- **Error union sets & `@raise`:** Union errors must be a **named `type`**, NEVER inline `fallible(IoError | ParseError)` in a `fn` signature (which parse-fails on `|`):
   ```hale
-  type LoadErr = IoError | ParseError;       // `or raise` auto-wraps into union!
+  type LoadErr = IoError | ParseError;       // named union type; `or raise` auto-wraps into it
+  fn load() -> String fallible(LoadErr) { ... }
   @raise fn to_app(e: IoError) -> AppErr { return AppErr { msg: e.detail }; }
   ```
 
@@ -66,3 +73,4 @@ let mime = match ext {
 - Empty `if { }` bodies parse-fail — invert the condition or include a comment/statement.
 - Loops: `while i < n { ... i = i + 1; }`, `for x in xs { ... }`, or `for i in 0..n { ... }`. `break` and `continue` work normally.
 - Negative numbers work normally (`-1`, `-42`) — never write `0 - 1`.
+- **No trailing comma in `fn` parameter lists:** Multi-line `fn foo(\n    a: Int,\n)` parse-fails on the trailing comma before `)` (struct literals DO allow trailing commas, `fn` parameter lists do not).

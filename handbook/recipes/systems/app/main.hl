@@ -1,0 +1,44 @@
+// Entrypoint seed demonstrating:
+//   - Configured `main locus` injecting std::env::var via partial construction
+//   - Compiler-checked secret & network isolation claims (`hale verify` -> 0 findings)
+//   - Clean pool separation: blocking fs (`work`) vs outbound HTTP (`edge where async_io`)
+
+import "../client" as client;
+
+group store_g = { client::LocalStore };
+group relay_g = { client::SignedRelay };
+group net_g = { std::http::* };
+
+main locus SystemsApp {
+    claims {
+        store_sealed: require sealed(all store_g);
+        relay_sealed: require sealed(all relay_g);
+        store_no_dial: forbid reaches(store_g, net_g);
+        store_no_secrets: forbid reaches(store_g, effects(secret_use));
+    }
+
+    params {
+        store: client::LocalStore = client::LocalStore { root_dir: "/tmp/hale-systems-recipe" };
+        relay: client::SignedRelay = client::SignedRelay { endpoint: "http://127.0.0.1:9000" };
+    }
+
+    placement {
+        store: cooperative(pool = work);
+        relay: cooperative(pool = edge) where async_io;
+    }
+}
+
+fn main() {
+    let mut root = std::env::var("SYSTEMS_ROOT");
+    if len(root) == 0 {
+        root = "/tmp/hale-systems-recipe";
+    }
+    let mut endpoint = std::env::var("SYSTEMS_ENDPOINT");
+    if len(endpoint) == 0 {
+        endpoint = "http://127.0.0.1:9000";
+    }
+    SystemsApp {
+        store: client::LocalStore { root_dir: root },
+        relay: client::SignedRelay { endpoint: endpoint },
+    };
+}
