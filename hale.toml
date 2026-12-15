@@ -12,6 +12,7 @@ entrypoints = ["gateway", "replicator"]
 entrypoints = [
     "handbook/recipes/fleet/gateway",
     "handbook/recipes/fleet/worker",
+    "handbook/recipes/frontier/app",
     "handbook/recipes/rest_api",
     "handbook/recipes/systems/app",
     "handbook/recipes/tower/app",

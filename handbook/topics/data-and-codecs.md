@@ -60,7 +60,15 @@ type Column = enum { Todo, Doing, Done };
 ```
 
 - `@wire_case` supports `snake`, `screaming_snake`, `kebab`, `lower`.
-- Catch-all variant for unknown wire strings: ``Other(String) `json:",other"` ``.
+- **Open / extensible wire enums (`Other(String) \`json:",other"\``):**
+  ```hale
+  @wire_case(snake)
+  type BackendKind = enum { Local, Mount, Object, Other(String) `json:",other"`, };
+  ```
+  - Unknown wire strings decode into `BackendKind::Other("ceph")` and round-trip back out via `BackendKind::name(...)` instead of failing decode.
+  - **CRITICAL (`parse` becomes infallible!):** On an enum with ``Other(String) `json:",other"` ``, `BackendKind::parse(s)` returns `BackendKind` directly (NOT `fallible(ParseError)` — do NOT attach `or ...`!).
+  - **CRITICAL (use `api_encode` / `api_decode`):** Records containing a payload enum variant (including ``Other(String) `json:",other"` ``) encode/decode via **`T::api_encode` / `T::api_decode`** (not `to_json`/`from_json`).
+  - Match every variant exhaustively (`match kind { .Local -> ..., .Mount -> ..., .Object -> ..., .Other(name) -> ... }`) with no swallowing `_` wildcard!
 - Tagged payload enums (great for errors):
   ```hale
   type ApiError = enum {

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.1.0",
+  "handbook_version": "3.2.0",
   "hale_version": "0.45.0",
   "root": "HANDBOOK.md",
   "hats": [
@@ -87,6 +87,14 @@
       "links": ["data-and-codecs", "systems-and-secrets", "loci-and-packages"]
     },
     {
+      "id": "rpc-mcp-and-streaming",
+      "path": "topics/rpc-mcp-and-streaming.md",
+      "title": "Repositories (@repo), MCP, Unix RPC, WebSocket Hubs & SSE",
+      "summary": "Compiler-verified Hale 0.45 frontier surfaces: @repo(T) CRUD + @effects/@idempotent + wrapper pattern, mounted ws::Hub (hubs pairs + bindings), std::http::SseWriter/BodyWriter, mcp::Rpc + custom BearerSource, unix::Rpc, params declaration order, and receivers nominal typing.",
+      "keywords": ["@repo", "db:key", "@effects", "@idempotent", "ws::Hub", "hubs", "SseWriter", "BodyWriter", "mcp::Rpc", "BearerSource", "unix::Rpc", "params order", "receivers", "hale check --api"],
+      "links": ["http-and-api", "architecture-and-laws", "units-and-strong-types"]
+    },
+    {
       "id": "strings-and-json",
       "path": "topics/strings-and-json.md",
       "title": "Strings, Bytes & Dynamic JSON",
@@ -160,6 +168,17 @@
       "matrix_root": "recipes/fleet",
       "fleet_seed": "recipes/fleet/fleet",
       "summary": "Multi-binary platform: strong Fee/JobId/PriorityLevel/JobCount units, shared policy/law.hl constitution (PlatformBase extends std::law::Standard -> GatewayLaw & WorkerLaw), hale.toml --matrix, closure/on_failure, @form(heap)/@form(lru_cache), and fleet locus."
+    },
+    {
+      "id": "frontier",
+      "path": "recipes/frontier",
+      "check_seeds": ["recipes/frontier/app"],
+      "test_seeds": [],
+      "verify_seeds": ["recipes/frontier/app"],
+      "units_seeds": ["recipes/frontier/app"],
+      "matrix_root": "",
+      "fleet_seed": "",
+      "summary": "Frontier surfaces (Hale 0.45): @repo(Job) behind @sealed JobService, http::Rest + mounted ws::Hub + SseWriter fallback, mcp::Rpc + custom BearerSource, unix::Rpc, open json:\",other\" enum, and FrontierLaw."
     },
     {
       "id": "crud",

@@ -1,0 +1,323 @@
+// Compiler-verified Hale 0.45 frontier recipe (`recipes/frontier/app/main.hl`):
+// Demonstrates `@repo(Job)` behind a `@sealed` wrapper, `http::Rest` + mounted `ws::Hub`
+// + `std::http::SseWriter` fallback, `mcp::Rpc` with a custom `BearerSource`, `unix::Rpc`,
+// compile-time `distinct Int` / `{ range: ... }` types, and `claims` — 0 verify findings!
+
+/// Nominal job identifier (`distinct Int` prevents accidental ID arithmetic).
+type JobId = distinct Int;
+
+/// Bounded priority (`1` = urgent .. `10` = background; validated automatically on JSON decode).
+type PriorityLevel = Int { range: 1..=10; }
+
+/// Non-negative job counter (`fits in: u32`).
+type JobCount = Int { range: 0..1_000_000; }
+
+/// Vendor-neutral extensible runner selector (`json:",other"` catches unknown wire strings).
+@wire_case(snake)
+type RunnerKind = enum { Local, Worker, Other(String) `json:",other"`, };
+
+type Job {
+    id: JobId `json:"id" db:"id,key"`;
+    title: String `json:"title"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    runner: RunnerKind = RunnerKind::Local `json:"runner"`;
+}
+
+type CreateJob {
+    title: String `json:"title"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    runner: RunnerKind = RunnerKind::Local `json:"runner"`;
+}
+
+type JobKey {
+    id: JobId `json:"id"`;
+}
+
+type JobList {
+    total: JobCount `json:"total"`;
+    jobs: bounded[Job; 64] `json:"jobs"`;
+}
+
+type Stats {
+    total: JobCount `json:"total"`;
+}
+
+type Empty { }
+
+type JobEvent {
+    id: JobId `json:"id"`;
+    action: String `json:"action"`;
+}
+
+topic JobChanged {
+    payload: JobEvent;
+    subject: "frontier.job.changed";
+}
+
+type RepoError = enum {
+    @not_found NotFound(String),
+    @conflict Conflict(String),
+    Invalid(String),
+};
+
+fn copy_job(j: Job) -> Job {
+    return Job { id: j.id, title: j.title, priority: j.priority, runner: j.runner };
+}
+
+@form(hashmap)
+locus JobTable {
+    capacity {
+        pool entries of Job indexed_by id;
+    }
+}
+
+/// `@repo(Job)` locus: full CRUD method set with explicit `@effects(is: ...)` and idempotency.
+@sealed
+@repo(Job)
+locus JobRepo {
+    params {
+        table: JobTable = JobTable { };
+    }
+
+    @effects(is: { reads(Job) })
+    fn get(id: JobId) -> Job fallible(RepoError) {
+        return self.table.get(id) or fail RepoError::NotFound("job not found");
+    }
+
+    @effects(is: { creates(Job) }) @not_idempotent @unbounded
+    fn create(o: Job) -> Job fallible(RepoError) {
+        self.table.set(o);
+        return o;
+    }
+
+    @effects(is: { writes(Job) }) @idempotent @unbounded
+    fn put(id: JobId, o: Job) -> Job fallible(RepoError) {
+        self.table.set(o);
+        return o;
+    }
+
+    @effects(is: { deletes(Job) }) @idempotent
+    fn remove(id: JobId) fallible(RepoError) {
+        self.table.remove(id) or fail RepoError::NotFound("job not found");
+    }
+
+    @effects(is: { reads(Job) })
+    @bounded_by(jobs)
+    fn all() -> JobList fallible(RepoError) {
+        let mut out = JobList { total: 0 };
+        for j in self.table.entries {
+            out.jobs.push(copy_job(j)) or discard;
+            out.total = JobCount(Int(out.total) + 1) or clamp;
+        }
+        return out;
+    }
+}
+
+/// `@sealed` service wrapper around `@repo(Job)` (a `@repo` locus is never served directly by `api`).
+@sealed
+locus JobService {
+    params {
+        repo: JobRepo = JobRepo { };
+        next_id: Int = 1;
+    }
+
+    bus {
+        publish JobChanged;
+    }
+
+    fn list() -> JobList {
+        return self.repo.all() or JobList { total: 0 };
+    }
+
+    fn create(req: CreateJob) -> Job fallible(RepoError) {
+        let title = req.title.trim();
+        if len(title) == 0 {
+            fail RepoError::Invalid("title is required");
+        }
+        let job = Job {
+            id: JobId(self.next_id),
+            title: title,
+            priority: req.priority,
+            runner: req.runner,
+        };
+        let made = self.repo.create(job) or raise;
+        self.next_id = self.next_id + 1;
+        JobChanged <- JobEvent { id: made.id, action: "created" };
+        return made;
+    }
+
+    fn get(req: JobKey) -> Job fallible(RepoError) {
+        return self.repo.get(req.id) or raise;
+    }
+
+    fn remove(req: JobKey) -> Empty fallible(RepoError) {
+        self.repo.remove(req.id) or raise;
+        JobChanged <- JobEvent { id: req.id, action: "deleted" };
+        return Empty { };
+    }
+
+    fn stats() -> Stats {
+        let all = self.repo.all() or JobList { total: 0 };
+        return Stats { total: all.total };
+    }
+}
+
+api JobsApi {
+    rpc JobService::list at "GET /api/jobs";
+    rpc JobService::create at "POST /api/jobs" status: 201;
+    rpc JobService::get at "GET /api/jobs/{id}";
+    rpc JobService::remove at "DELETE /api/jobs/{id}" status: 204;
+}
+
+api AdminApi {
+    rpc JobService::stats;
+}
+
+/// Custom BearerSource required for `mcp::Rpc` (which has no `anonymous:` field).
+locus DevBearer {
+    params {
+        token: String = "frontier-dev-token";
+    }
+
+    fn principal(token: String) -> std::api::Principal {
+        if len(self.token) > 0 && token == self.token {
+            return std::api::Principal { mode: "bearer", name: "dev" };
+        }
+        return std::api::Principal { mode: "bearer", name: "" };
+    }
+
+    fn refused() -> String {
+        return "invalid bearer token";
+    }
+}
+
+@form(ring_buffer, cap = 64)
+locus EventRing {
+    capacity {
+        pool events of JobEvent;
+    }
+}
+
+/// Fallback handler serving `/healthz` and `/events` (`std::http::SseWriter`).
+locus FallbackFront {
+    params {
+        ring: EventRing = EventRing { };
+    }
+
+    bus {
+        subscribe JobChanged as on_job;
+    }
+
+    fn on_job(ev: JobEvent) {
+        let _ = self.ring.push(ev);
+    }
+
+    @unbounded
+    fn handle(req: std::http::Request) -> std::http::Response {
+        if req.method == "GET" && req.path == "/healthz" {
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: r#"{"ok":true,"service":"frontier"}"#,
+            };
+        }
+        if req.method == "GET" && req.path == "/events" {
+            let body = std::http::BodyWriter {
+                conn_fd: req.conn_fd,
+                status: 200,
+                content_type: "text/event-stream",
+                headers: "",
+            };
+            let sse = std::http::SseWriter {
+                conn_fd: req.conn_fd,
+                status: 200,
+                headers: "",
+                body: body,
+            };
+            let ready = std::http::SseEvent {
+                data: r#"{"ok":true}"#,
+                event: "ready",
+                id: "",
+                retry: 0ns,
+            };
+            sse.event(ready) or { return sse.end(); };
+            return sse.end();
+        }
+        return std::http::Response { status: 404, content_type: "text/plain", body: "not found" };
+    }
+}
+
+group edge_g = { FallbackFront };
+group repo_g = { JobRepo };
+group gate_g = { JobService };
+group net_g = { std::http::* };
+
+constitution FrontierLaw extends std::law::Standard {
+    repo_is_sealed: require sealed(all repo_g);
+    gate_is_sealed: require sealed(all gate_g);
+    edge_never_bypasses_gate: forbid reaches(edge_g, repo_g) avoiding gate_g;
+    repo_never_dials_http: forbid reaches(repo_g, net_g);
+    one_job_publisher: count publishers(topic JobChanged) == 1;
+}
+
+main locus FrontierApp {
+    claims {
+        adopt FrontierLaw;
+    }
+
+    params {
+        // Strict declaration order: subscribers before publishers, bearer before hub/exposures,
+        // receivers before exposures.
+        front: FallbackFront = FallbackFront { };
+        jobs: JobService = JobService { };
+        bearer: DevBearer = DevBearer { };
+        hub: ws::Hub = ws::Hub { principals: self.bearer, as: "hub" };
+        web: api::Exposure = api::serve(
+            JobsApi,
+            http::Rest {
+                bind: "127.0.0.1:8096",
+                codec: json,
+                principals: self.bearer,
+                anonymous: "public",
+                fallback: self.front,
+                hubs: [("/ws/jobs", self.hub)],
+            },
+            as: "web",
+            receivers: { JobService: self.jobs },
+            bound: 64,
+            on_full: refuse,
+        );
+        mcp: api::Exposure = api::serve(
+            JobsApi,
+            mcp::Rpc { bind: "127.0.0.1:8097", principals: self.bearer },
+            as: "mcp",
+            receivers: { JobService: self.jobs },
+            bound: 64,
+            on_full: refuse,
+        );
+        admin: api::Exposure = api::serve(
+            AdminApi,
+            unix::Rpc { path: "/tmp/frontier-admin.sock" },
+            as: "admin",
+            receivers: { JobService: self.jobs },
+            bound: 64,
+            on_full: refuse,
+        );
+    }
+
+    bindings {
+        JobChanged: self.hub requires: [], bound: 64, on_full: drop_old;
+    }
+
+    placement {
+        jobs: cooperative(pool = work);
+        front: cooperative(pool = edge) where async_io;
+        web: cooperative(pool = edge) where async_io;
+        mcp: cooperative(pool = edge) where async_io;
+        admin: cooperative(pool = edge) where async_io;
+    }
+}
+
+fn main() {
+    FrontierApp { };
+}

@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.1 · Hale 0.45.0)
+# Hale Agent Handbook (v3.2 · Hale 0.45.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -44,6 +44,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 | One monolithic `fn main()` or laws in `.md` prose | **`policy/law.hl` shared `constitution` + `hale.toml` `--matrix` + `@sealed` + `claims { adopt ...; }`** | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
 | Bare `Int` for IDs, sizes, money, priorities, counts, ports | **`distinct Int`/`U64`**, **`quantity Int in B`** (`100MiB`, `0KiB`), **`Int { range: 1..=10; }`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
 | Manual `is_route` + 405 + JSON error escaping | **`api` surface + `http::Rest`** (`at "PATCH /api/x/{id}"`, `status:`, `@not_found`, `fallback:`) | [topics/http-and-api.md](topics/http-and-api.md) |
+| Custom WebSocket / SSE / MCP / Unix-RPC / DB repo glue | **`@repo(T)`**, mounted **`ws::Hub`**, **`std::http::SseWriter`**, **`mcp::Rpc`**, **`unix::Rpc`** | [topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md) |
 | Sibling components calling each other directly | **`topic` + `bus { publish; subscribe; }`** (`Topic <- ev;`) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
 | Manual `has_title`/`has_tags` PATCH struct + `find_string_field` | **`x?: T` optional fields** + **`Type::api_decode` / `Type::api_encode`** (auto `has_x`!) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
 | `valid_priority(s)` / `column_from_str(s)` ladders | **`@wire_case(snake) type E = enum { ... };`** + auto **`E::parse(s)`** & **`E::name(v)`** | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
@@ -85,6 +86,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 - **[topics/data-and-codecs.md](topics/data-and-codecs.md)** `[type, x?: T, has_x, clearable, api_decode/api_encode, valid_object, JsonError, @wire_case, E::parse/name, Time microsecond RFC3339, distinct, @display]`
 - **[topics/collections-and-state.md](topics/collections-and-state.md)** `[@form(hashmap|vec|set|lru_cache|heap|ring_buffer), indexed_by, wrapper records, lru no-iteration, hot-path copy, bounded[T; N], [T; N]]`
 - **[topics/http-and-api.md](topics/http-and-api.md)** `[api surface, http::Rest, route param law, 404/409/422 status table, fallback:, NoBearer, std::http::Server, body_bytes, is_route, path_param]`
+- **[topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md)** `[@repo(T), db:"id,key", @effects(is:), @idempotent, mounted ws::Hub, hubs: pairs, SseWriter, BodyWriter, mcp::Rpc, BearerSource, unix::Rpc, params order, receivers nominal typing, hale check --api]`
 - **[topics/strings-and-json.md](topics/strings-and-json.md)** `[s.trim/lower/cp_count/cut/cut_last/parse_int, s[lo..hi], b'/', r#"..."#, escapes, ByteView, std::regex warning, std::json::*]`
 - **[topics/errors-and-control.md](topics/errors-and-control.md)** `[fallible(E), fail, or { }; semicolon, testing errors, () fallible, named union errors, @raise, match ->, .Variant, if let, no trailing fn comma]`
 - **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, hale verify]`
@@ -94,6 +96,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
   - **[recipes/tower/](recipes/tower/app/main.hl)** *(Recommended default for a service!)* — Multi-seed layered tower (`core/` + `app/` `main locus`, `http::Rest` + `fallback:`, 5 `claims`, `hale verify` 0 findings).
   - **[recipes/systems/](recipes/systems/app/main.hl)** *(Secrets, crypto, outbound HTTP & atomic fs!)* — `@sealed` `Credential.reveal_text()` + `hmac_sha256` + `std::hex::encode` + `std::http::request`, atomic `std::io::fs` + mount sentinel, configured `main locus` env injection, `hale verify` 0 findings!
   - **[recipes/fleet/](recipes/fleet/policy/law.hl)** *(Multi-binary platform, shared constitution & strong units!)* — Pure `proto/` (`Fee`, `JobId`, `PriorityLevel`, `JobCount`, `Duration`), shared `policy/law.hl` (`PlatformBase extends std::law::Standard` → `GatewayLaw`/`WorkerLaw`), `hale.toml` + `hale check --matrix`, `closure`/`on_failure`, `@form(heap)`/`@form(lru_cache)`, `hale fleet check`.
+  - **[recipes/frontier/](recipes/frontier/app/main.hl)** *(Frontier surfaces — `@repo`, `ws::Hub`, `SseWriter`, `mcp::Rpc`, `unix::Rpc` & open enum!)* — `@repo(Job)` behind `@sealed` service, mounted `ws::Hub` + `SseWriter`, `mcp::Rpc` + `BearerSource`, `unix::Rpc`, open ``Other(String) `json:",other"` `` enum, `hale verify` `0 findings`.
   - **[recipes/crud/main.hl](recipes/crud/main.hl)** + **[recipes/crud/tests/crud_test.hl](recipes/crud/tests/crud_test.hl)** — Single-seed `std::http::Server` fallback for exact custom error JSON/status codes.
 - **Role Hats for Agent Harnesses (`wand` / MCP):**
   - **[HAT.md](HAT.md)** — Tier-0 always-on `hale` builder hat (`main`, `<= 1.5K` tokens).

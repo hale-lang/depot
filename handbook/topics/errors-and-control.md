@@ -60,6 +60,9 @@ let mime = match ext {
 };
 ```
 
+- **`match` arm syntax gotchas:**
+  - Always separate arms with **commas `,`** (never `;`).
+  - `match` arms are **expressions**, NOT statements: you cannot write bare `.Other(name) -> fail E::Down(name),` or call a `() fallible(E)` method directly inside an arm. Delegate to a value-returning `fallible(E)` helper (`-> self.unknown_backend(name) or raise,`) — or return `Bool` from unit helpers when dispatching `() fallible` calls exhaustively!
 - Single-pattern checks:
   ```hale
   if let .NotFound(m) = err { eprintln(m); }
