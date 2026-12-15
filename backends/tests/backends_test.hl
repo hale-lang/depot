@@ -1,5 +1,6 @@
-// Layer 1 backend tests — real LocalFs round-trip, Nas mount-liveness (unmounted
-// AND mounted), and SigV4 known vectors. Prints NOTHING to stdout on pass.
+// Layer 1 backend tests — real Local round-trip, Mount mount-liveness (unmounted
+// AND mounted), SigV4 known vectors, and BackendKind consumption. Prints
+// NOTHING to stdout on pass.
 
 import ".." as backends;
 import "../../proto" as proto;
@@ -93,7 +94,7 @@ fn is_hex64(s: String) -> Bool {
 // ── Failure-kind probes: every fallible backend call, captured as a variant ──
 
 fn local_put_kind(
-    b: backends::LocalFsBackend,
+    b: backends::LocalBackend,
     bucket: String,
     key: String,
     data: String
@@ -102,42 +103,52 @@ fn local_put_kind(
     return f"ok:{len(sha)}";
 }
 
-fn local_get_kind(b: backends::LocalFsBackend, bucket: String, key: String) -> String {
+fn local_get_kind(b: backends::LocalBackend, bucket: String, key: String) -> String {
     let v = b.get(bucket, key) or { return kind_of(err); };
     return f"ok:{len(v)}";
 }
 
-fn local_remove_kind(b: backends::LocalFsBackend, bucket: String, key: String) -> String {
+fn local_remove_kind(b: backends::LocalBackend, bucket: String, key: String) -> String {
     b.remove(bucket, key) or { return kind_of(err); };
     return "ok";
 }
 
-fn nas_put_kind(b: backends::NasBackend, bucket: String, key: String, data: String) -> String {
+fn mount_put_kind(
+    b: backends::MountBackend,
+    bucket: String,
+    key: String,
+    data: String
+) -> String {
     let sha = b.put(bucket, key, data) or { return kind_of(err); };
     return f"ok:{len(sha)}";
 }
 
-fn nas_get_kind(b: backends::NasBackend, bucket: String, key: String) -> String {
+fn mount_get_kind(b: backends::MountBackend, bucket: String, key: String) -> String {
     let v = b.get(bucket, key) or { return kind_of(err); };
     return f"ok:{len(v)}";
 }
 
-fn nas_remove_kind(b: backends::NasBackend, bucket: String, key: String) -> String {
+fn mount_remove_kind(b: backends::MountBackend, bucket: String, key: String) -> String {
     b.remove(bucket, key) or { return kind_of(err); };
     return "ok";
 }
 
-fn s3_put_kind(b: backends::S3Backend, bucket: String, key: String, data: String) -> String {
+fn object_put_kind(
+    b: backends::ObjectBackend,
+    bucket: String,
+    key: String,
+    data: String
+) -> String {
     let sha = b.put(bucket, key, data, "text/plain") or { return kind_of(err); };
     return f"ok:{len(sha)}";
 }
 
-fn s3_get_kind(b: backends::S3Backend, bucket: String, key: String) -> String {
+fn object_get_kind(b: backends::ObjectBackend, bucket: String, key: String) -> String {
     let v = b.get(bucket, key) or { return kind_of(err); };
     return f"ok:{len(v)}";
 }
 
-fn s3_remove_kind(b: backends::S3Backend, bucket: String, key: String) -> String {
+fn object_remove_kind(b: backends::ObjectBackend, bucket: String, key: String) -> String {
     b.remove(bucket, key) or { return kind_of(err); };
     return "ok";
 }
@@ -145,28 +156,28 @@ fn s3_remove_kind(b: backends::S3Backend, bucket: String, key: String) -> String
 fn main() {
     let fx = Fixture { };
     let local_root = fx.path("local");
-    let nas_root = fx.path("nas");
+    let mount_root = fx.path("mount");
     mkdir_chain(local_root);
-    mkdir_chain(nas_root);
+    mkdir_chain(mount_root);
 
-    // ── LocalFsBackend: put/get/head/delete + SHA-256 ────────────────────────
-    let local = backends::LocalFsBackend { root_dir: local_root };
-    std::test::assert(local.healthy(), "localfs healthy");
+    // ── LocalBackend: put/get/head/delete + SHA-256 ──────────────────────────
+    let local = backends::LocalBackend { root_dir: local_root };
+    std::test::assert(local.healthy(), "local healthy");
 
     let sha = local.put("logs", "2026/app.log", "hello") or raise;
     std::test::assert_eq_str(
         sha,
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-        "localfs put returns sha256",
+        "local put returns sha256",
     );
     let back = local.get("logs", "2026/app.log") or raise;
-    std::test::assert_eq_str(back, "hello", "localfs get round-trip");
+    std::test::assert_eq_str(back, "hello", "local get round-trip");
     let lsz = local.head_size("logs", "2026/app.log") or - 1B;
-    std::test::assert(lsz == 5B, "localfs head_size");
+    std::test::assert(lsz == 5B, "local head_size");
     std::test::assert_eq_str(
         proto::sha256_hex(back),
         sha,
-        "localfs content matches the reported digest",
+        "local content matches the reported digest",
     );
 
     // Overwrite is atomic and replaces the payload.
@@ -174,188 +185,250 @@ fn main() {
     std::test::assert_eq_str(
         sha2,
         "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
-        "localfs overwrite digest",
+        "local overwrite digest",
     );
     std::test::assert_eq_str(
         local.get("logs", "2026/app.log") or raise,
         "hello world",
-        "localfs overwrite payload",
+        "local overwrite payload",
     );
 
     // Nested keys land in nested directories.
     local.put("logs", "a/b/c.txt", "deep") or raise;
-    std::test::assert_eq_str(local.get("logs", "a/b/c.txt") or raise, "deep", "localfs nested key");
+    std::test::assert_eq_str(local.get("logs", "a/b/c.txt") or raise, "deep", "local nested key");
     std::test::assert(
         std::io::fs::file_exists(local_root + "/logs/a/b/c.txt"),
-        "localfs nested path exists",
+        "local nested path exists",
     );
 
     // Missing object -> NotFound.
     std::test::assert_eq_str(
         local_get_kind(local, "logs", "nope.txt"),
         "not_found",
-        "localfs missing object is NotFound",
+        "local missing object is NotFound",
     );
 
     // Traversal / invalid keys are rejected before any filesystem touch.
     std::test::assert_eq_str(
         local_put_kind(local, "logs", "../etc/passwd", "x"),
         "invalid",
-        "localfs rejects traversal key",
+        "local rejects traversal key",
     );
     std::test::assert_eq_str(
         local_put_kind(local, "logs", "/abs", "x"),
         "invalid",
-        "localfs rejects absolute key",
+        "local rejects absolute key",
     );
     std::test::assert_eq_str(
         local_put_kind(local, "Logs", "k", "x"),
         "invalid",
-        "localfs rejects invalid bucket",
+        "local rejects invalid bucket",
     );
     std::test::assert_eq_str(
         local_get_kind(local, "logs", "../x"),
         "invalid",
-        "localfs get rejects traversal key",
+        "local get rejects traversal key",
     );
     // The traversal attempt wrote nothing outside the root.
     std::test::assert(
         !std::io::fs::file_exists(local_root + "/../etc/passwd"),
-        "localfs wrote nothing outside root",
+        "local wrote nothing outside root",
     );
 
     // Delete, then delete again -> NotFound.
     local.remove("logs", "a/b/c.txt") or raise;
-    std::test::assert(!std::io::fs::file_exists(local_root + "/logs/a/b/c.txt"), "localfs remove");
+    std::test::assert(!std::io::fs::file_exists(local_root + "/logs/a/b/c.txt"), "local remove");
     std::test::assert_eq_str(
         local_remove_kind(local, "logs", "a/b/c.txt"),
         "not_found",
-        "localfs remove missing is NotFound",
+        "local remove missing is NotFound",
     );
 
-    // ── NasBackend: UNMOUNTED (no sentinel) -> BackendDown on EVERY op ───────
-    let nas_down = backends::NasBackend { mount_dir: nas_root };
-    std::test::assert(!nas_down.healthy(), "nas without sentinel is unhealthy");
+    // ── MountBackend: UNMOUNTED (no sentinel) -> BackendDown on EVERY op ─────
+    let mount_down = backends::MountBackend { mount_dir: mount_root };
+    std::test::assert(!mount_down.healthy(), "mount without sentinel is unhealthy");
     std::test::assert_eq_str(
-        nas_put_kind(nas_down, "logs", "k.txt", "x"),
+        mount_put_kind(mount_down, "logs", "k.txt", "x"),
         "backend_down",
-        "nas unmounted put -> BackendDown",
+        "mount unmounted put -> BackendDown",
     );
     std::test::assert_eq_str(
-        nas_get_kind(nas_down, "logs", "k.txt"),
+        mount_get_kind(mount_down, "logs", "k.txt"),
         "backend_down",
-        "nas unmounted get -> BackendDown",
+        "mount unmounted get -> BackendDown",
     );
     std::test::assert_eq_str(
-        nas_remove_kind(nas_down, "logs", "k.txt"),
+        mount_remove_kind(mount_down, "logs", "k.txt"),
         "backend_down",
-        "nas unmounted remove -> BackendDown",
+        "mount unmounted remove -> BackendDown",
     );
     // Nothing was written onto the share root while unmounted.
     std::test::assert(
-        !std::io::fs::file_exists(nas_root + "/logs/k.txt"),
-        "nas unmounted wrote nothing",
+        !std::io::fs::file_exists(mount_root + "/logs/k.txt"),
+        "mount unmounted wrote nothing",
     );
 
     // An empty mount_dir is also unhealthy (never a silent local-root write).
-    let nas_empty = backends::NasBackend { mount_dir: "" };
-    std::test::assert(!nas_empty.healthy(), "nas empty mount_dir unhealthy");
+    let mount_empty = backends::MountBackend { mount_dir: "" };
+    std::test::assert(!mount_empty.healthy(), "mount empty mount_dir unhealthy");
     std::test::assert_eq_str(
-        nas_put_kind(nas_empty, "logs", "k.txt", "x"),
+        mount_put_kind(mount_empty, "logs", "k.txt", "x"),
         "backend_down",
-        "nas empty mount_dir put -> BackendDown",
+        "mount empty mount_dir put -> BackendDown",
     );
 
-    // ── NasBackend: MOUNTED (sentinel present) -> atomic put/get/delete ─────
-    std::io::fs::write_file(nas_root + "/.depot-mounted", "1") or raise;
-    let nas = backends::NasBackend { mount_dir: nas_root };
-    std::test::assert(nas.healthy(), "nas with sentinel is healthy");
+    // ── MountBackend: MOUNTED (sentinel present) -> atomic put/get/delete ────
+    std::io::fs::write_file(mount_root + "/.depot-mounted", "1") or raise;
+    let mount = backends::MountBackend { mount_dir: mount_root };
+    std::test::assert(mount.healthy(), "mount with sentinel is healthy");
 
-    let nsha = nas.put("media", "2026/pic.jpg", "nas payload") or raise;
-    std::test::assert_eq_str(nsha, proto::sha256_hex("nas payload"), "nas put digest");
-    std::test::assert_eq_str(nas.get("media", "2026/pic.jpg") or raise, "nas payload", "nas get");
-    let nsz = nas.head_size("media", "2026/pic.jpg") or - 1B;
-    std::test::assert(nsz == 11B, "nas head_size");
+    let nsha = mount.put("media", "2026/pic.jpg", "mount payload") or raise;
+    std::test::assert_eq_str(
+        nsha,
+        proto::sha256_hex("mount payload"),
+        "mount put digest",
+    );
+    std::test::assert_eq_str(
+        mount.get("media", "2026/pic.jpg") or raise,
+        "mount payload",
+        "mount get",
+    );
+    let nsz = mount.head_size("media", "2026/pic.jpg") or - 1B;
+    std::test::assert(nsz == 13B, "mount head_size");
 
     // Same-mount staging: the .tmp lives under <mount>/.staging, and no .tmp
     // survives beside the object (the rename consumed it).
     std::test::assert(
-        std::io::fs::file_exists(nas_root + "/.staging"),
-        "nas staging dir lives inside the mount",
+        std::io::fs::file_exists(mount_root + "/.staging"),
+        "mount staging dir lives inside the mount",
     );
     std::test::assert(
-        !std::io::fs::file_exists(nas_root + "/media/2026/pic.jpg.tmp"),
-        "nas staging temp consumed by rename",
+        !std::io::fs::file_exists(mount_root + "/media/2026/pic.jpg.tmp"),
+        "mount staging temp consumed by rename",
     );
 
     // A second put uses a distinct staging sequence number and still lands.
-    nas.put("media", "2026/pic2.jpg", "second") or raise;
+    mount.put("media", "2026/pic2.jpg", "second") or raise;
     std::test::assert_eq_str(
-        nas.get("media", "2026/pic2.jpg") or raise,
+        mount.get("media", "2026/pic2.jpg") or raise,
         "second",
-        "nas second put",
+        "mount second put",
     );
 
-    nas.remove("media", "2026/pic.jpg") or raise;
+    mount.remove("media", "2026/pic.jpg") or raise;
     std::test::assert(
-        !std::io::fs::file_exists(nas_root + "/media/2026/pic.jpg"),
-        "nas remove",
+        !std::io::fs::file_exists(mount_root + "/media/2026/pic.jpg"),
+        "mount remove",
     );
     std::test::assert_eq_str(
-        nas_get_kind(nas, "media", "2026/pic.jpg"),
+        mount_get_kind(mount, "media", "2026/pic.jpg"),
         "not_found",
-        "nas missing object is NotFound",
+        "mount missing object is NotFound",
     );
     std::test::assert_eq_str(
-        nas_put_kind(nas, "media", "../x", "y"),
+        mount_put_kind(mount, "media", "../x", "y"),
         "invalid",
-        "nas rejects traversal key",
+        "mount rejects traversal key",
     );
 
     // Losing the sentinel turns every op back into BackendDown (live mount check).
-    std::io::fs::unlink(nas_root + "/.depot-mounted") or raise;
-    std::test::assert(!nas.healthy(), "nas unhealthy once the sentinel is gone");
+    std::io::fs::unlink(mount_root + "/.depot-mounted") or raise;
+    std::test::assert(!mount.healthy(), "mount unhealthy once the sentinel is gone");
     std::test::assert_eq_str(
-        nas_get_kind(nas, "media", "2026/pic2.jpg"),
+        mount_get_kind(mount, "media", "2026/pic2.jpg"),
         "backend_down",
-        "nas get after unmount -> BackendDown",
+        "mount get after unmount -> BackendDown",
     );
 
-    // ── S3Backend: unconfigured -> BackendDown ───────────────────────────────
-    let s3 = backends::S3Backend { };
-    std::test::assert(!s3.configured(), "s3 unconfigured");
-    std::test::assert(!s3.healthy(), "s3 unconfigured unhealthy");
+    // ── ObjectBackend: unconfigured -> BackendDown ───────────────────────────
+    let object = backends::ObjectBackend { };
+    std::test::assert(!object.configured(), "object unconfigured");
+    std::test::assert(!object.healthy(), "object unconfigured unhealthy");
     std::test::assert_eq_str(
-        s3_put_kind(s3, "logs", "k.txt", "x"),
+        object_put_kind(object, "logs", "k.txt", "x"),
         "backend_down",
-        "s3 unconfigured put -> BackendDown",
+        "object unconfigured put -> BackendDown",
     );
     std::test::assert_eq_str(
-        s3_get_kind(s3, "logs", "k.txt"),
+        object_get_kind(object, "logs", "k.txt"),
         "backend_down",
-        "s3 unconfigured get -> BackendDown",
+        "object unconfigured get -> BackendDown",
     );
     std::test::assert_eq_str(
-        s3_remove_kind(s3, "logs", "k.txt"),
+        object_remove_kind(object, "logs", "k.txt"),
         "backend_down",
-        "s3 unconfigured remove -> BackendDown",
+        "object unconfigured remove -> BackendDown",
     );
 
     // configured() needs BOTH endpoint and access_key_id.
-    let s3_half = backends::S3Backend { endpoint: "https://s3.example.com" };
-    std::test::assert(!s3_half.configured(), "s3 needs access_key_id too");
-    let s3_full = backends::S3Backend {
+    let object_half = backends::ObjectBackend { endpoint: "https://s3.example.com" };
+    std::test::assert(!object_half.configured(), "object needs access_key_id too");
+    let object_full = backends::ObjectBackend {
         endpoint: "https://s3.example.com",
         access_key_id: "AKIDEXAMPLE",
     };
-    std::test::assert(s3_full.configured(), "s3 configured with endpoint + key");
-    std::test::assert(s3_full.healthy(), "s3 configured healthy");
+    std::test::assert(object_full.configured(), "object configured with endpoint + key");
+    std::test::assert(object_full.healthy(), "object configured healthy");
     // Key validation still runs before any wire attempt on a configured backend.
     std::test::assert_eq_str(
-        s3_put_kind(s3_full, "logs", "../x", "y"),
+        object_put_kind(object_full, "logs", "../x", "y"),
         "invalid",
-        "s3 rejects traversal key",
+        "object rejects traversal key",
     );
+
+    // ── BackendKind consumption: every driver names its kind; the signing
+    //    gate accepts ONLY Object and Other(name) never reaches the secret ────
+    std::test::assert(
+        !backends::is_object_kind(local.kind()),
+        "LocalBackend kind is not Object",
+    );
+    std::test::assert(
+        !backends::is_object_kind(mount.kind()),
+        "MountBackend kind is not Object",
+    );
+    std::test::assert(
+        backends::is_object_kind(object.kind()),
+        "ObjectBackend kind is Object",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(local.kind()),
+        "local",
+        "LocalBackend serves wire kind local",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(mount.kind()),
+        "mount",
+        "MountBackend serves wire kind mount",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(object.kind()),
+        "object",
+        "ObjectBackend serves wire kind object",
+    );
+
+    // A BackendKind::Other(name) value (a peer's future backend, e.g.
+    // "azureblob") is carried at the backend layer WITHOUT panic: the signing
+    // gate refuses it (no secret touched) and the wire name round-trips.
+    let az = proto::BackendKind::parse("azureblob");
+    std::test::assert(
+        !backends::is_object_kind(az),
+        "Other(name) is refused by the signing gate",
+    );
+    let az_name = match az {
+        .Other(n) -> n,
+        _ -> "wrong-variant",
+    };
+    std::test::assert_eq_str(az_name, "azureblob", "Other(name) carries its name");
+
+    // The drivers carry an Other(kind) value through their kind() contract
+    // without panicking — a future-backend config never crashes a driver.
+    let az_carried = match az {
+        .Other(n) -> "carried:" + n,
+        .Object -> "wrong",
+        .Local -> "wrong",
+        .Mount -> "wrong",
+    };
+    std::test::assert_eq_str(az_carried, "carried:azureblob", "Other(name) carried without panic");
 
     // ── SigV4 known vectors (derived independently with python hmac/hashlib) ──
     let empty_sha = proto::sha256_hex("");

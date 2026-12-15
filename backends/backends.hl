@@ -1,15 +1,18 @@
-// Layer 1 — @sealed storage drivers: LocalFsBackend, NasBackend, S3Backend.
+// Layer 1 — @sealed storage drivers: LocalBackend, MountBackend, ObjectBackend.
 // Imports ONLY `../proto` (pure Σ-proto). All data-plane methods are
 // `fallible(proto::DepotError)`; every driver validates bucket/key FIRST.
 //
-// NasBackend carries the mount-liveness law: an unmounted share NEVER receives a
-// silent write onto the local root disk — every op fails `BackendDown` when the
+// MountBackend carries the mount-liveness law: an unmounted share NEVER receives
+// a silent write onto the local root disk — every op fails `BackendDown` when the
 // sentinel `.depot-mounted` is missing. Its staging file lives INSIDE the mount
 // (`<mount>/.staging/...`) so the final `rename` never crosses a filesystem (EXDEV).
 //
-// S3Backend implements real AWS Signature Version 4 with
+// ObjectBackend implements real AWS Signature Version 4 with
 // std::crypto::hmac_sha256 / std::crypto::sha256 / std::hex::encode directly
 // inside the single-statement `Credential.reveal_text()` wire call (Hale 0.44+).
+// The signing surface is gated on `proto::BackendKind::Object` — a non-object
+// kind fails `Invalid` and never touches the secret, so no signing logic lives
+// in LocalBackend/MountBackend and none leaks to callers.
 
 import "../proto" as proto;
 
@@ -46,12 +49,17 @@ fn key_name(key: String) -> String {
     return n;
 }
 
-// ── LocalFsBackend ────────────────────────────────────────────────────────────
+// ── LocalBackend ──────────────────────────────────────────────────────────────
 
 @sealed
-locus LocalFsBackend {
+locus LocalBackend {
     params {
         root_dir: String = "/tmp/depot-local";
+    }
+
+    /// The backend kind this driver serves.
+    fn kind() -> proto::BackendKind {
+        return proto::BackendKind::Local;
     }
 
     /// Directory holding one object: `<root>/<bucket>/<key dir>`.
@@ -142,14 +150,19 @@ locus LocalFsBackend {
     }
 }
 
-// ── NasBackend ────────────────────────────────────────────────────────────────
+// ── MountBackend ──────────────────────────────────────────────────────────────
 
 @sealed
-locus NasBackend {
+locus MountBackend {
     params {
         mount_dir: String = "";
         sentinel_file: String = ".depot-mounted";
         seq: proto::ItemCount = 0;
+    }
+
+    /// The backend kind this driver serves.
+    fn kind() -> proto::BackendKind {
+        return proto::BackendKind::Mount;
     }
 
     /// A share is alive only when the mount point exists AND carries the sentinel.
@@ -163,7 +176,7 @@ locus NasBackend {
     /// The mount-liveness gate: every data op passes through this first.
     fn ensure_mounted() fallible(proto::DepotError) {
         if !self.healthy() {
-            fail proto::DepotError::BackendDown("nas mount unavailable");
+            fail proto::DepotError::BackendDown("mount unavailable");
         }
     }
 
@@ -200,13 +213,13 @@ locus NasBackend {
         let tmp = staging + "/" + to_string(std::process::pid()) + "-" + to_string(Int(self.seq))
             + ".tmp";
         std::io::fs::write_file(tmp, data) or fail proto::DepotError::Internal(
-            "nas staging write failed",
+            "mount staging write failed",
         );
         mkdir_all(self.obj_dir(bucket, key));
         let full = self.obj_path(bucket, key);
         std::io::fs::rename(tmp, full) or {
             std::io::fs::unlink(tmp) or discard;
-            fail proto::DepotError::Internal("nas rename failed");
+            fail proto::DepotError::Internal("mount rename failed");
         };
         return proto::sha256_hex(data);
     }
@@ -216,9 +229,11 @@ locus NasBackend {
         self.check_key(bucket, key) or raise;
         let full = self.obj_path(bucket, key);
         if !std::io::fs::file_exists(full) {
-            fail proto::DepotError::NotFound("object not found on nas");
+            fail proto::DepotError::NotFound("object not found on mount");
         }
-        return std::io::fs::read_file(full) or fail proto::DepotError::Internal("nas read failed");
+        return std::io::fs::read_file(full) or fail proto::DepotError::Internal(
+            "mount read failed",
+        );
     }
 
     fn head_size(bucket: String, key: String) -> proto::ByteCount fallible(proto::DepotError) {
@@ -226,10 +241,10 @@ locus NasBackend {
         self.check_key(bucket, key) or raise;
         let full = self.obj_path(bucket, key);
         if !std::io::fs::file_exists(full) {
-            fail proto::DepotError::NotFound("object not found on nas");
+            fail proto::DepotError::NotFound("object not found on mount");
         }
         let sz = std::io::fs::file_size(full) or fail proto::DepotError::Internal(
-            "nas stat failed",
+            "mount stat failed",
         );
         return sz * 1B;
     }
@@ -239,13 +254,29 @@ locus NasBackend {
         self.check_key(bucket, key) or raise;
         let full = self.obj_path(bucket, key);
         if !std::io::fs::file_exists(full) {
-            fail proto::DepotError::NotFound("object not found on nas");
+            fail proto::DepotError::NotFound("object not found on mount");
         }
-        std::io::fs::unlink(full) or fail proto::DepotError::Internal("nas unlink failed");
+        std::io::fs::unlink(full) or fail proto::DepotError::Internal("mount unlink failed");
     }
 }
 
-// ── AWS Signature Version 4 (pure, testable without a network) ────────────────
+// ── Object signing (SigV4) — gated on proto::BackendKind, pure and testable
+//    without a network. The whole surface refuses any kind except Object, so
+//    LocalBackend/MountBackend can never reach it and no caller can drive it
+//    with a non-object kind. The secret-touching chain lives ONLY inside
+//    ObjectBackend's own wire statements (single-statement reveal_text rule);
+//    these free helpers take the secret material as a plain argument and are
+//    pinned by known-vector tests only.
+
+/// Whether the kind is `proto::BackendKind::Object` — the signing gate. An
+/// `Other(name)` kind (a peer's future backend) is rejected too, so the secret
+/// is never touched for a non-object backend.
+fn is_object_kind(kind: proto::BackendKind) -> Bool {
+    return match kind {
+        .Object -> true,
+        _ -> false,
+    };
+}
 
 /// RFC 3986 URI encoding for the canonical URI: everything but
 /// `A-Z a-z 0-9 - . _ ~ /` becomes `%XX` (uppercase hex).
@@ -354,15 +385,20 @@ fn sigv4_now() -> (String, String) {
     return (compact, stamp);
 }
 
-// ── S3Backend ─────────────────────────────────────────────────────────────────
+// ── ObjectBackend ─────────────────────────────────────────────────────────────
 
 @sealed
-locus S3Backend {
+locus ObjectBackend {
     params {
         endpoint: String = "";
         region: String = "us-east-1";
         access_key_id: String = "";
-        secret: std::secret::Credential = std::secret::Credential { vault: "depot-s3-secret" };
+        secret: std::secret::Credential = std::secret::Credential { vault: "depot-object-secret" };
+    }
+
+    /// The backend kind this driver serves.
+    fn kind() -> proto::BackendKind {
+        return proto::BackendKind::Object;
     }
 
     fn configured() -> Bool {
@@ -392,7 +428,7 @@ locus S3Backend {
 
     fn endpoint_url(path: String) -> std::http::Url fallible(proto::DepotError) {
         let u = std::http::parse_url(self.endpoint) or fail proto::DepotError::BackendDown(
-            "s3 endpoint invalid",
+            "object endpoint invalid",
         );
         return std::http::Url { scheme: u.scheme, host: u.host, port: u.port, path: path };
     }
@@ -407,7 +443,7 @@ locus S3Backend {
         content_type: String
     ) -> String fallible(proto::DepotError) {
         if !self.configured() {
-            fail proto::DepotError::BackendDown("s3 backend not configured");
+            fail proto::DepotError::BackendDown("object backend not configured");
         }
         self.check_key(bucket, key) or raise;
         let path = "/" + bucket + "/" + key;
@@ -441,7 +477,9 @@ locus S3Backend {
                             std::crypto::hmac_sha256(
                                 std::crypto::hmac_sha256(
                                     std::crypto::hmac_sha256(
-                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(
+                                            "AWS4" + self.secret.reveal_text(),
+                                        ),
                                         std::bytes::from_string(stamp),
                                     ),
                                     std::bytes::from_string(self.region),
@@ -456,10 +494,10 @@ locus S3Backend {
             body: std::bytes::from_string(data),
             follow_redirects: 0,
             ca_file: "",
-        }) or fail proto::DepotError::BackendDown("s3 put failed");
+        }) or fail proto::DepotError::BackendDown("object put failed");
         if resp.status < 200 || resp.status >= 300 {
             fail proto::DepotError::BackendDown(
-                "s3 put rejected with status " + to_string(resp.status),
+                "object put rejected with status " + to_string(resp.status),
             );
         }
         return payload_sha;
@@ -468,7 +506,7 @@ locus S3Backend {
     /// Signed GET.
     fn get(bucket: String, key: String) -> String fallible(proto::DepotError) {
         if !self.configured() {
-            fail proto::DepotError::BackendDown("s3 backend not configured");
+            fail proto::DepotError::BackendDown("object backend not configured");
         }
         self.check_key(bucket, key) or raise;
         let path = "/" + bucket + "/" + key;
@@ -501,7 +539,9 @@ locus S3Backend {
                             std::crypto::hmac_sha256(
                                 std::crypto::hmac_sha256(
                                     std::crypto::hmac_sha256(
-                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(
+                                            "AWS4" + self.secret.reveal_text(),
+                                        ),
                                         std::bytes::from_string(stamp),
                                     ),
                                     std::bytes::from_string(self.region),
@@ -516,13 +556,13 @@ locus S3Backend {
             body: std::bytes::from_string(""),
             follow_redirects: 0,
             ca_file: "",
-        }) or fail proto::DepotError::BackendDown("s3 get failed");
+        }) or fail proto::DepotError::BackendDown("object get failed");
         if resp.status == 404 {
-            fail proto::DepotError::NotFound("object not found on s3");
+            fail proto::DepotError::NotFound("object not found on object backend");
         }
         if resp.status < 200 || resp.status >= 300 {
             fail proto::DepotError::BackendDown(
-                "s3 get rejected with status " + to_string(resp.status),
+                "object get rejected with status " + to_string(resp.status),
             );
         }
         return std::str::from_bytes(resp.body);
@@ -531,7 +571,7 @@ locus S3Backend {
     /// Signed DELETE.
     fn remove(bucket: String, key: String) -> () fallible(proto::DepotError) {
         if !self.configured() {
-            fail proto::DepotError::BackendDown("s3 backend not configured");
+            fail proto::DepotError::BackendDown("object backend not configured");
         }
         self.check_key(bucket, key) or raise;
         let path = "/" + bucket + "/" + key;
@@ -564,7 +604,9 @@ locus S3Backend {
                             std::crypto::hmac_sha256(
                                 std::crypto::hmac_sha256(
                                     std::crypto::hmac_sha256(
-                                        std::bytes::from_string("AWS4" + self.secret.reveal_text()),
+                                        std::bytes::from_string(
+                                            "AWS4" + self.secret.reveal_text(),
+                                        ),
                                         std::bytes::from_string(stamp),
                                     ),
                                     std::bytes::from_string(self.region),
@@ -579,13 +621,13 @@ locus S3Backend {
             body: std::bytes::from_string(""),
             follow_redirects: 0,
             ca_file: "",
-        }) or fail proto::DepotError::BackendDown("s3 delete failed");
+        }) or fail proto::DepotError::BackendDown("object delete failed");
         if resp.status == 404 {
-            fail proto::DepotError::NotFound("object not found on s3");
+            fail proto::DepotError::NotFound("object not found on object backend");
         }
         if resp.status < 200 || resp.status >= 300 {
             fail proto::DepotError::BackendDown(
-                "s3 delete rejected with status " + to_string(resp.status),
+                "object delete rejected with status " + to_string(resp.status),
             );
         }
     }
