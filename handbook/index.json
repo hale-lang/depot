@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.2.0",
-  "hale_version": "0.45.0",
+  "handbook_version": "3.3.0",
+  "hale_version": "0.46.0",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -10,7 +10,7 @@
       "path": "HAT.md",
       "extract_fenced_block": true,
       "max_approx_tokens": 1600,
-      "summary": "Tier-0 always-on Hale 0.45.0 builder hat: %DESIGN v1 worldview, strong units & shared constitutions, idiomatic defaults, top instant-fail gotchas, and fast compiler-oracle hygiene."
+      "summary": "Tier-0 always-on Hale 0.46.0 builder hat: %DESIGN v1 worldview, pond ecosystem, strong units & shared constitutions, idiomatic defaults, top instant-fail gotchas, and fast compiler-oracle hygiene."
     },
     {
       "id": "hale-planner",
@@ -82,9 +82,17 @@
       "id": "http-and-api",
       "path": "topics/http-and-api.md",
       "title": "HTTP Servers & Declarative api Surfaces",
-      "summary": "Declarative api + http::Rest, {param} request-field law, 404/409/422 status mapping table, fallback handlers, std::http::Server NUL-safe body_bytes, and is_route short-circuit gotcha.",
-      "keywords": ["api", "http::Rest", "route param", "status", "@not_found", "@conflict", "422", "fallback", "NoBearer", "std::http::Server", "body_bytes", "is_route", "path_param"],
-      "links": ["data-and-codecs", "systems-and-secrets", "loci-and-packages"]
+      "summary": "Declarative api + http::Rest, {param} request-field law, 404/409/422 status mapping table, fallback handlers, std::http::Server NUL-safe body_bytes & takeover_raw binary downloads, bus+Server co-hosting, and is_route short-circuit gotcha.",
+      "keywords": ["api", "http::Rest", "route param", "status", "@not_found", "@conflict", "422", "fallback", "NoBearer", "std::http::Server", "body_bytes", "takeover_raw", "send_fd", "is_route", "path_param"],
+      "links": ["data-and-codecs", "systems-and-secrets", "loci-and-packages", "pond-ecosystem"]
+    },
+    {
+      "id": "pond-ecosystem",
+      "path": "topics/pond-ecosystem.md",
+      "title": "The pond Ecosystem (hale-lang/pond Contrib Libraries)",
+      "summary": "Vendoring hale-lang/pond via [deps] + hale fetch, NATS bus transport (NatsConn, NatsAdapter, NatsClient, NatsFake), active catalog (pq, sqlite, db, migrations, jobs, units, websocket, sessions, supervisor, tracing, tui/term, agent/*), and legacy paths superseded by std:: on Hale 0.45+.",
+      "keywords": ["pond", "vendor/pond", "hale fetch", "[deps]", "realtime/nats", "NatsConn", "NatsAdapter", "NatsClient", "NatsFake", "pq", "sqlite", "migrations", "units", "websocket", "tui", "superseded"],
+      "links": ["architecture-and-laws", "http-and-api", "systems-and-secrets", "units-and-strong-types"]
     },
     {
       "id": "rpc-mcp-and-streaming",

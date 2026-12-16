@@ -1,6 +1,6 @@
 # HTTP Servers & Declarative `api` Surfaces
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [systems-and-secrets.md](systems-and-secrets.md) · [loci-and-packages.md](loci-and-packages.md) · [recipes/crud/main.hl](../recipes/crud/main.hl) · [recipes/rest_api/main.hl](../recipes/rest_api/main.hl)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [systems-and-secrets.md](systems-and-secrets.md) · [loci-and-packages.md](loci-and-packages.md) · [pond-ecosystem.md](pond-ecosystem.md) · [recipes/crud/main.hl](../recipes/crud/main.hl) · [recipes/rest_api/main.hl](../recipes/rest_api/main.hl)
 
 Choose the right HTTP abstraction for your task:
 
@@ -91,7 +91,40 @@ fn main() {
 - **Request fields:** `req.method`, `req.path`, `req.body`, `req.body_bytes` (NOT `ctx.method` or `ctx.path`!). Since `0.43.0`, `std::http::Server` reads requests as bytes so binary bodies containing NUL bytes arrive whole in `req.body_bytes` (`req.body` is the String view up to the first NUL).
 - **Path & query params:** `std::http::path_param(ctx.params, "id")` (ONLY **after** `is_route` matches!), `std::http::query_param(ctx.params, "q")`. **Short-circuit gotcha:** a subsequent `is_route(ctx, ...)` call that misses clears `ctx.params` captures — always combine `PATCH` and `PUT` with short-circuit `||`: `if std::http::is_route(ctx, "PATCH", "/api/cards/:id") || std::http::is_route(ctx, "PUT", "/api/cards/:id") { ... }`.
 - **Response fields:** `std::http::Response { status: 200, content_type: "application/json", headers: "...", body: "..." }` (`content_type` defaults to `"text/plain"`).
-- **Direct in-process testing:** `let api = app::Api { ... }; let resp = api.handle(std::http::Request { method: "GET", path: "/api/tasks", body: "" });` — zero sockets, runs in milliseconds!
+- **Direct in-process testing:** `let api = app::Api { ... }; let resp = api.handle(std::http::Request { method: "GET", path: "/api/tasks", body: "", conn_fd: -1 });` — zero sockets, runs in milliseconds!
+
+### NUL-Safe Raw Binary Downloads (`takeover_raw: true`)
+`std::http::Response.body` is a NUL-terminated `String`, so arbitrary binary payloads containing NUL bytes (`0x00`) must be written directly to `req.conn_fd` with `std::io::tcp::send_fd` + `close_fd`, returning `takeover_raw: true` (with a `req.conn_fd <= 0` fallback for socket-less unit tests):
+
+```hale
+fn blob_response(
+    req: std::http::Request,
+    content_type: String,
+    etag: String,
+    body: Bytes
+) -> std::http::Response {
+    if req.conn_fd <= 0 {
+        return std::http::Response {
+            status: 200,
+            content_type: content_type,
+            headers: "ETag: \"" + etag + "\"",
+            body: std::str::from_bytes(body),
+        };
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type
+        + "\r\nContent-Length: " + to_string(len(body))
+        + "\r\nETag: \"" + etag + "\"\r\nConnection: close\r\n\r\n";
+    let frame = std::bytes::concat(std::bytes::from_string(head), body);
+    std::io::tcp::send_fd(req.conn_fd, frame) or discard;
+    let _ = std::io::tcp::close_fd(req.conn_fd);
+    return std::http::Response { status: 0, body: "", takeover_raw: true };
+}
+```
+
+### Co-Hosting `std::http::Server` + a `bus` Subscriber in One `main locus`
+When a binary both serves raw binary HTTP via `std::http::Server` (e.g. a storage node doing blocking `std::io::fs`) AND subscribes to a cross-binary `bus` topic:
+- Declare the subscriber locus (`engine`) directly in `main locus` `params`, pass `engine: self.engine` into the HTTP handler (`http`), and pass `handler: self.http` into `web: std::http::Server { port: self.port, handler: self.http }` — so the HTTP-visible instance **is** the exact bus-subscribed instance!
+- Omit any manual `run()` loop (`std::http::Server`'s own `run()` keeps the process alive and yields to bus delivery) and omit `where async_io` placement (so blocking `std::io::fs` in the handler verifies with `0 findings`).
 
 ## Outbound HTTP Client
 

@@ -1,4 +1,4 @@
-# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.44.0`)
+# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.46.0`)
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [recipes/systems/](../recipes/systems/app/main.hl)
 
@@ -22,7 +22,29 @@ locus SignedClient {
 ```
 
 - **Sources & precedence:** `env_var` wins over `vault`. `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes).
-- **Prefer `std::secret::Signer` when you only need a single HMAC:** `Signer { env_var: "KEY" }` exposes `.ready()`, `.sign(m)` (HMAC-SHA256), `.sign_512(m)`, and `.verify(m, mac)` without ever revealing the key!
+- **Prefer `std::secret::Signer` when you only need HMAC sign/verify (zero `reveal_text()` needed!):**
+  - `std::secret::Signer` (`params { env_var: String; key_file: String; key: Bytes; decode: String }`) loads the key from `env_var` (or `key_file`) and exposes `.ready() -> Bool`, `.sign(Bytes) -> Bytes` (HMAC-SHA256), `.sign_512(Bytes) -> Bytes`, and `.verify(Bytes, Bytes) -> Bool` — failing closed (`ready() == false`, empty MAC, `verify == false`) when unset, without ever exposing key bytes!
+  - Combine with `std::hex::encode` / `std::hex::decode` for signed presigned URLs or receipts, and test deterministically in `*_test.hl` by writing a temp file and passing `std::secret::Signer { env_var: "", key_file: tmp_key_path }`:
+
+```hale
+@sealed
+locus TicketSigner {
+    params {
+        signer: std::secret::Signer = std::secret::Signer { env_var: "TICKET_SECRET" };
+    }
+    fn ready() -> Bool { return self.signer.ready(); }
+    fn sign_hex(payload: String) -> String {
+        if !self.signer.ready() { return ""; }
+        let mac = self.signer.sign(std::bytes::from_string(payload));
+        return if len(mac) == 0 { "" } else { std::hex::encode(mac) };
+    }
+    fn verify_hex(payload: String, sig_hex: String) -> Bool {
+        if !self.signer.ready() || len(sig_hex) != 64 { return false; }
+        let mac = std::hex::decode(sig_hex) or { return false; };
+        return len(mac) == 32 && self.signer.verify(std::bytes::from_string(payload), mac);
+    }
+}
+```
 - **`Credential.reveal_text()` / `.reveal()` taint law (fixed in `0.44.0`):**
   - The revealed value MUST reach an **outbound wire write** (`std::http::ClientRequest.headers` / `.body`), a whole-value comparison (`matches`), or a `@secret` parameter in the **same statement**.
   - It may **NEVER** be `let`-bound, stored in a field, returned from a function, branched on, logged, or passed to `std::process`.

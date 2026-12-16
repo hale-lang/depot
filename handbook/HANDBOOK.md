@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.2 · Hale 0.45.0)
+# Hale Agent Handbook (v3.3 · Hale 0.46.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -51,7 +51,8 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 | `String` timestamps + `now_iso()` helpers | Native **`Time`** (`std::time::current()`, `std::time::iso8601(t)`; 27-char RFC 3339!) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
 | Linear `while` `find_index()` + `clone_cards()` + delete rebuild | **`@form(hashmap)`** (`capacity { pool entries of T indexed_by id; }`: `set`/`get`/`remove`) | [topics/collections-and-state.md](topics/collections-and-state.md) |
 | Manual UTF-8 byte loop or `/` scanner (`byte_at == 47`) | **`s.cp_count()`**, **`p.cut_last("/")`**, **`s.trim().lower()`**, **`s[lo..hi]`**, **`b'/'`** | [topics/strings-and-json.md](topics/strings-and-json.md) |
-| Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline in 0.44.0!) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
+| Hand-rolling NATS, Postgres, SQLite, migrations, TUI, or unit tables | Vendor **`hale-lang/pond`** (`[deps] pond = ...` + `hale fetch` + `vendor/pond/realtime/nats`, `pq`, `sqlite`, `units`, …) | [topics/pond-ecosystem.md](topics/pond-ecosystem.md) |
+| Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
 | `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
 | Shell `for`-loops probing stdlib names or `ls ~/.local` | **`Toolchain::doc`** (or `hale doc std::<ns>[::<fn>]` / `hale doc --stdlib <word>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
 
@@ -85,7 +86,8 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 - **[topics/systems-and-secrets.md](topics/systems-and-secrets.md)** `[std::secret::Credential/Signer, reveal_text taint, SigV4, std::crypto, std::hex, base64, std::http::request, ClientRequest, Bytes, BytesBuilder, std::io::fs, mount sentinel]`
 - **[topics/data-and-codecs.md](topics/data-and-codecs.md)** `[type, x?: T, has_x, clearable, api_decode/api_encode, valid_object, JsonError, @wire_case, E::parse/name, Time microsecond RFC3339, distinct, @display]`
 - **[topics/collections-and-state.md](topics/collections-and-state.md)** `[@form(hashmap|vec|set|lru_cache|heap|ring_buffer), indexed_by, wrapper records, lru no-iteration, hot-path copy, bounded[T; N], [T; N]]`
-- **[topics/http-and-api.md](topics/http-and-api.md)** `[api surface, http::Rest, route param law, 404/409/422 status table, fallback:, NoBearer, std::http::Server, body_bytes, is_route, path_param]`
+- **[topics/http-and-api.md](topics/http-and-api.md)** `[api surface, http::Rest, route param law, 404/409/422 status table, fallback:, NoBearer, std::http::Server, body_bytes, takeover_raw binary download, bus+Server co-hosting, is_route, path_param]`
+- **[topics/pond-ecosystem.md](topics/pond-ecosystem.md)** `[hale-lang/pond, [deps], hale fetch, vendor/pond, realtime/nats, NatsConn, NatsAdapter, NatsClient, NatsFake, pq, sqlite, db, migrations, jobs, units, websocket, tui, superseded std::]`
 - **[topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md)** `[@repo(T), db:"id,key", @effects(is:), @idempotent, mounted ws::Hub, hubs: pairs, SseWriter, BodyWriter, mcp::Rpc, BearerSource, unix::Rpc, params order, receivers nominal typing, hale check --api]`
 - **[topics/strings-and-json.md](topics/strings-and-json.md)** `[s.trim/lower/cp_count/cut/cut_last/parse_int, s[lo..hi], b'/', r#"..."#, escapes, ByteView, std::regex warning, std::json::*]`
 - **[topics/errors-and-control.md](topics/errors-and-control.md)** `[fallible(E), fail, or { }; semicolon, testing errors, () fallible, named union errors, @raise, match ->, .Variant, if let, no trailing fn comma]`

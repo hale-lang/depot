@@ -1,6 +1,6 @@
 # Architecture as Law: The Locus Tower, `main locus`, `claims` & `fleet`
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](units-and-strong-types.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [systems-and-secrets.md](systems-and-secrets.md) · [dna-and-habitat.md](dna-and-habitat.md) · [recipes/tower/](../recipes/tower/app/main.hl) · [recipes/fleet/](../recipes/fleet/policy/law.hl)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](units-and-strong-types.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [systems-and-secrets.md](systems-and-secrets.md) · [pond-ecosystem.md](pond-ecosystem.md) · [dna-and-habitat.md](dna-and-habitat.md) · [recipes/tower/](../recipes/tower/app/main.hl) · [recipes/fleet/](../recipes/fleet/policy/law.hl)
 
 Hale is not "Go with `locus` instead of `struct`." Every non-trivial Hale program is a **layered locus tower** (`%DESIGN v1`) with compiler-checked architectural boundaries.
 
@@ -161,7 +161,7 @@ Critical constitution & matrix rules (compiler-verified on Hale 0.45):
 - **Keep `policy/` pure:** Import ONLY `../proto` (never a seed that declares `bus { publish ...; }`), otherwise subscriber binaries importing `../policy` inherit the publisher declaration and trigger an ambiguous bus-binding role error.
 - **Bare `adopt` for imported user constitutions:** Write `claims { adopt GatewayLaw; }` (NOT `policy::GatewayLaw`; only stdlib constitutions take a path like `std::law::Standard`).
 - **Omitted subsystems use `may_be_empty`:** If a binary (like `worker/`) has no HTTP edge surface, declare `group edge_g = { } may_be_empty;` locally so `PlatformBase` still evaluates cleanly across all binaries.
-- **Built-in `program` group:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed.
+- **Built-in `program` group vs `std::http::*`:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed. **Gotcha:** Do **not** write `forbid reaches(program, net_g)` when `net_g = { std::http::* }` on a binary serving `http::Rest` (the HTTP server runtime itself lives in `std::http::*`); quantify `domain_g` instead (`forbid reaches(domain_g, net_g)`) so the exposure is exempt while every domain locus is proven zero-HTTP!
 - **Matrix & workspace CI commands:**
   - `hale check --matrix .` — verifies every `(entrypoint, environment)` pair in `hale.toml` AND fails if any `main locus` directory under `.` is unlisted! (Keep untracked scratch worktrees in dot-directories like `.bench-work/`, which `hale` skips alongside `vendor/` and `target/`.)
   - `hale check --workspace .` — checks every seed and `*_test.hl` independently.
@@ -224,7 +224,7 @@ fleet locus System {
 ```
 
 - **Critical multi-binary seed rule:** Keep `proto/` (Layer 0) **pure** — `type`s, `topic`s, and `constitution`s ONLY, **never** publishing loci! Put publishing loci in a separate Layer 1 seed (e.g. `gate/`) imported only by publisher binaries, otherwise subscriber binaries importing `proto/` pull publisher declarations into their fleet topology.
-- **Transport bindings must match:** A cross-binary topic declared in `fleet`'s `bindings { }` must carry the matching transport (`unix("...")`) in both the publisher binary's and subscriber binary's `bindings { }` blocks.
+- **Transport bindings & NATS adapters:** `bindings { }` recognizes `unix(...)`, `shm_ring(...)`, or a **capitalized custom adapter locus** (there is no bare `nats(...)` keyword — for multi-host NATS topics, vendor `hale-lang/pond` and bind `Topic: nats::NatsAdapter { };` with a `pinned` `nats::NatsConn`; see [pond-ecosystem.md](pond-ecosystem.md)). A cross-binary topic declared in `fleet`'s `bindings { }` must carry the matching transport in both publisher and subscriber binaries.
 - **Multi-binary unix bus boot order (CRITICAL):** The **subscriber** creates the unix socket; starting a publisher before the socket exists hard-fails the publisher's birth (`bus binding for subject ... could not be realized — a declared binding the broker cannot honor fails the declaring locus's birth`). Always delete any stale `.sock` file, launch every **subscriber** first, wait for `[ -S /tmp/...sock ]` (e.g. bounded `100 × 0.1s` loop), then launch publishers.
 - **Worker observability seam:** A bus-only subscriber binary (`run() { while !self.draining { std::time::sleep(100ms); } }`) cannot be probed for delivered event counts during E2E tests unless you expose a tiny loopback health/stats `std::http::Server` or `unix::Rpc` surface on it.
 - **Fleet claim adequacy:** Binaries serving `api::serve(http::Rest)` withdraw whole-binary call-reachability adequacy, so prove intra-binary isolation (`forbid reaches(...) avoiding ...`) inside each `main locus` and prove cross-binary bus topology (`count publishers`, `require subscribes`) in `fleet locus`.
