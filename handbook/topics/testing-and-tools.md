@@ -74,3 +74,20 @@ hale doc --stdlib --json split     # structured JSON output for tools/scripts
 - **Never send heredocs (`<<'EOF'`) or multi-line scripts to `Ops::exec`:** multi-line heredocs can be swallowed silently. Write a `.sh` file via `Files::write` and run `sh script.sh`, or use a clean single-line command.
 - **Avoid blanket `rm -rf`:** prefer `mktemp -d`, `mv` (e.g., renaming a mount sentinel away to simulate an unmount and moving it back), and narrow `rm -f` on specific files you created.
 - **Iterate with the compiler, not shell math:** `Toolchain::check` / `Toolchain::test` takes ~150ms — get `.hl` onto disk early instead of burning multiple rounds checking constants in Python/bash before writing code.
+
+## 5. Operational CLI (Surfaces, Observation, Replay & Benchmarks · `Hale 0.46.0`)
+
+Beyond `check` / `test` / `verify` / `build` / `fmt` / `doc`, the `hale` CLI ships built-in operational tools for live services and CI contract locks:
+
+| Command | Purpose |
+|---|---|
+| `hale api export --surface <S> [--out <dir> \| --check <dir>] <seed>` | Export (or CI-diff with `--check`) a surface's OpenAPI, JSON Schema, MCP manifest, description, and digest |
+| `hale describe <sock\|endpoint>` | Inspect a running `unix:<path>` or `http://host:port` exposure's members and schemas (`--json`, `--bearer`) |
+| `hale call <sock\|endpoint> <Member::fn> [<json>]` | Invoke one RPC on a running exposure (`--bearer`, `--digest`, `--raw`) |
+| `hale watch <ws://hub> <topic>` | Subscribe to a live `ws::Hub` topic stream and print frames as they arrive |
+| `hale admin <endpoint> [--port <n>] [--token <t>]` | Spin up a zero-code local admin page over any running exposure's description |
+| `hale run --observe[=<port>] <seed>` / `hale iris` | Run with `LOTUS_OBS=1` and attach the embedded observer (`:8787`) or inspect topology drift (`hale iris inspect`) |
+| `hale replay <rec> <seed> --diff [--json]` | Deterministic replay of a `LOTUS_OBS_RECORD` tape (`--feed` to re-run against changed code) |
+| `hale bench [dir] [-run <substr>] [--json]` | Run `*_bench.hl` `bench_*` functions with structured latency/throughput stats |
+| `hale deploy render <path>` | Render a program's `placement` as Docker Compose or Kubernetes YAML (never deploys) |
+| `hale model diff <a> <b>` | Semantic diff of two `--dump-topology` artifacts (`--json` \| `--text`) |

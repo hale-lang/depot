@@ -1,5 +1,5 @@
 #!/bin/sh
-# Self-verifying CI gate for the Hale Agent Handbook (v3.4 · Hale 0.46.0).
+# Self-verifying CI gate for the Hale Agent Handbook (v3.5 · Hale 0.46.0).
 # Verifies:
 #   1. index.json schema, paths, relative markdown links, and hat token budgets
 #   2. Every recipe seed passes `hale check`, `hale check --units`, `hale check --matrix`,
@@ -49,6 +49,9 @@ def extract_fenced(text):
 
 print("\n[1/4] Checking manifest paths & hat token budgets...")
 check_md_files = [os.path.join(root, manifest["root"])]
+readme_path = os.path.join(root, "README.md")
+if os.path.isfile(readme_path):
+    check_md_files.append(readme_path)
 for hat in manifest.get("hats", []):
     p = os.path.join(root, hat["path"])
     if not os.path.isfile(p):

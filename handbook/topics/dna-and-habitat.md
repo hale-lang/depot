@@ -1,4 +1,4 @@
-# Autonomous Organisms (`dna`) & Infrastructure (`habitat`) (`Hale 0.44.0`)
+# Autonomous Organisms (`dna`) & Infrastructure (`habitat`) (`Hale 0.46.0`)
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [systems-and-secrets.md](systems-and-secrets.md) · [web-ui-and-habitat-face.md](web-ui-and-habitat-face.md)
 
@@ -53,5 +53,7 @@ hale dna work --key-slot my-delegate-key                            # or HALE_DN
 ```
 
 - **Delegate key scope (`0.44.0`):** A `delegate` key carries identity only (permissions are evaluated live from the record on every request) and is scoped to a single position's subtree (`unfold` edges) — claims inside that subtree are admitted, outside are refused.
+- **Upgrade secret preflight (`0.45.0+`):** `hale habitat organism upgrade` draws newly declared secrets before starting the new revision and stops naming any missing slot instead of letting `body` fail at runtime.
+- **Org-chart `thoughts` layer (`0.46.0+`):** Positions can record directional priorities directly over MCP via `Commands::set_goal` (on a direct report, max 3), `Commands::file_concern` (with the direct parent, max 3), `Commands::add_initiative` (own position, max 5), `drop_thought`, and `thoughts`. Every compiled hat now includes a `thoughts` layer between `hat` and `task` — **always select hat layers by `layer` name, never by positional index!**
 - **Secret hygiene (`0.43.0+`):** `hale dna secret set` warns if piped input still ends in trailing whitespace or an extra newline (a bearer token containing a newline is refused on presentation).
 - **TLS (`ca.pem`):** Habitat memory (Postgres), nerves (NATS), Forgejo, and Face speak TLS 1.3 only against `<habitat>/tls/ca.pem` (`hale habitat tls` prints the CA path; pass `ca_file:` on `std::http::ClientRequest` when dialing habitat services directly from Hale).

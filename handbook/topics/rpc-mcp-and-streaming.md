@@ -2,7 +2,7 @@
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [http-and-api.md](http-and-api.md) · [architecture-and-laws.md](architecture-and-laws.md) · [units-and-strong-types.md](units-and-strong-types.md) · [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl)
 
-All five surfaces below are built into the Hale 0.45 compiler (not free functions under `std::`, so `hale doc --stdlib` may not list them yet). Every signature and constraint below is compiler-verified with `hale verify` (`0 findings`) in [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl).
+All five surfaces below are built into the Hale 0.46 compiler (not free functions under `std::`, so `hale doc --stdlib` may not list them yet). Every signature and constraint below is compiler-verified with `hale verify` (`0 findings`) in [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl).
 
 ## 1. `@repo(T)` Repositories
 
@@ -130,7 +130,7 @@ if req.method == "GET" && req.path == "/events" {
 
 ## 4. MCP Server (`mcp::Rpc`) & Custom `BearerSource`
 
-`mcp::Rpc` serves any declarative `api` as a Streamable HTTP JSON-RPC 2.0 MCP server (`POST /mcp` for `tools/list` and `tools/call`; `GET`/`DELETE` return `405`; tools are auto-named **`Member__fn`**, with `::` replaced by `__`):
+`mcp::Rpc` serves any declarative `api` as a Streamable HTTP JSON-RPC 2.0 MCP server (`POST /mcp` for `tools/list` and `tools/call`; `GET`/`DELETE` return `405`; negotiates protocol version `2025-06-18`; tools are auto-named **`Member__fn`**, with `::` replaced by `__`). Optional fields: `origins:` (enforces HTTP `Origin` allow-list for browser clients) and `max_request_bytes:`:
 
 ```hale
 // `mcp::Rpc` requires `principals:` and has NO `anonymous:` field!

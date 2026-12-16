@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.4.0",
+  "handbook_version": "3.5.0",
   "hale_version": "0.46.0",
   "root": "HANDBOOK.md",
   "hats": [
@@ -129,17 +129,25 @@
     {
       "id": "testing-and-tools",
       "path": "topics/testing-and-tools.md",
-      "title": "Testing, Toolchain & Looking Up Stdlib Docs",
-      "summary": "0.44.0 hale doc std::<ns> / --stdlib --json, Toolchain::* hands, *_test.hl silent stdout, test sandbox limits, dissolve() cleanup, and Ops::exec shell hygiene.",
-      "keywords": ["hale doc", "Toolchain::doc", "std::test", "*_test.hl", "sandbox", "dissolve", "Ops::exec", "heredoc", "shell hygiene"],
-      "links": ["loci-and-packages"]
+      "title": "Testing, Toolchain & Operational CLI",
+      "summary": "hale doc std::<ns> / --stdlib --json, Toolchain::* hands, *_test.hl silent stdout, test sandbox limits, dissolve() cleanup, Ops::exec shell hygiene, and operational CLI (hale api export, describe, call, watch, admin, iris, replay, bench, deploy render).",
+      "keywords": ["hale doc", "Toolchain::doc", "std::test", "*_test.hl", "sandbox", "dissolve", "Ops::exec", "hale api export", "hale describe", "hale call", "hale watch", "hale admin", "hale iris", "hale replay", "hale bench"],
+      "links": ["loci-and-packages", "language-and-ops-stdlib"]
+    },
+    {
+      "id": "language-and-ops-stdlib",
+      "path": "topics/language-and-ops-stdlib.md",
+      "title": "Language Features & Operational Stdlib",
+      "summary": "Structural interfaces, numeric widths and std::math/std::decimal conversions, Drain<T> batch shm_ring subscribers, @ffi(\"c\") externs + hale.toml [ffi], and operational stdlib recipes (std::log, std::cli::Resolver, std::metrics, std::io::tls).",
+      "keywords": ["interface", "U64", "std::math", "std::decimal", "Drain<T>", "shm_ring", "@ffi", "std::log", "StdoutSink", "ConsoleSink", "FileSink", "std::cli::Resolver", "std::metrics", "Endpoint", "std::io::tls"],
+      "links": ["architecture-and-laws", "units-and-strong-types", "systems-and-secrets", "pond-ecosystem", "testing-and-tools"]
     },
     {
       "id": "dna-and-habitat",
       "path": "topics/dna-and-habitat.md",
       "title": "Autonomous Organisms (dna) & Infrastructure (habitat)",
-      "summary": "Tier-1 orientation for dna::Dna organisms, record/memory/nerves/head/spine/legs/skin anatomy, 0.44.0 head-issued delegate keys (hale dna key), and local/remote hale habitat.",
-      "keywords": ["dna", "habitat", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "hale dna key", "delegate", "hale habitat", "TLS"],
+      "summary": "Tier-1 orientation for dna::Dna organisms, record/memory/nerves/head/spine/legs/skin anatomy, 0.46.0 thoughts layer (goals/concerns/initiatives), head-issued delegate keys (hale dna key), and local/remote hale habitat.",
+      "keywords": ["dna", "habitat", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "thoughts", "goals", "concerns", "initiatives", "hale dna key", "delegate", "hale habitat", "TLS"],
       "links": ["architecture-and-laws", "systems-and-secrets", "web-ui-and-habitat-face"]
     },
     {

@@ -91,6 +91,7 @@ fn main() {
 - **Request fields:** `req.method`, `req.path`, `req.body`, `req.body_bytes` (NOT `ctx.method` or `ctx.path`!). Since `0.43.0`, `std::http::Server` reads requests as bytes so binary bodies containing NUL bytes arrive whole in `req.body_bytes` (`req.body` is the String view up to the first NUL).
 - **Path & query params:** `std::http::path_param(ctx.params, "id")` (ONLY **after** `is_route` matches!), `std::http::query_param(ctx.params, "q")`. **Short-circuit gotcha:** a subsequent `is_route(ctx, ...)` call that misses clears `ctx.params` captures — always combine `PATCH` and `PUT` with short-circuit `||`: `if std::http::is_route(ctx, "PATCH", "/api/cards/:id") || std::http::is_route(ctx, "PUT", "/api/cards/:id") { ... }`.
 - **Response fields:** `std::http::Response { status: 200, content_type: "application/json", headers: "...", body: "..." }` (`content_type` defaults to `"text/plain"`).
+- **Ephemeral test port (`0.45+`):** `std::http::Server { port: 0, ready_signal: true, ... }` lets the OS pick a free port and prints the bound `<host:port>` on its ready line (eliminates flaky port collisions in scripts/tests).
 - **Direct in-process testing:** `let api = app::Api { ... }; let resp = api.handle(std::http::Request { method: "GET", path: "/api/tasks", body: "", conn_fd: -1 });` — zero sockets, runs in milliseconds!
 
 ### NUL-Safe Raw Binary Downloads (`takeover_raw: true`)
