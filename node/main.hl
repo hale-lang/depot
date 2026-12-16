@@ -12,10 +12,12 @@
 // gateway's one-time presigned upload/download tickets exactly once, and reports
 // a signed `CommitNotice` receipt back to the gateway.
 //
-// Placement law: the node's engine and its HTTP handler both touch blocking
-// `std::io::fs` (the storage drivers), so they ride the plain
-// `cooperative(pool = work)` pool — NO `where async_io` (which forbids blocking
-// calls reachable from the locus).
+// Placement law: the node keeps NO explicit `placement` block and NO manual
+// `run()` loop. `std::http::Server`'s own `run()` never returns, so a second
+// `run()` on the same cooperative pool would never start (and a `where async_io`
+// pool would forbid the blocking `std::io::fs` the storage drivers reach). On
+// the default cooperative pool the bus subscriber's handler still fires at the
+// Server's sleep/yield drains, so the HTTP-visible engine IS the subscriber.
 
 import "../proto" as proto;
 import "../policy" as policy;
@@ -45,9 +47,11 @@ main locus StorageNode {
         // The listen port (overridable from `DEPOT_NODE_PORT` via partial
         // construction in `fn main`).
         port: Int = 8096;
-        // The bus subscriber (NodeEngine) is instantiated inside `http`, before
-        // the server starts accepting.
-        http: nodestore::NodeHttp = nodestore::NodeHttp { };
+        // The bus subscriber (NodeEngine) is a direct param of the main locus so
+        // the instance the `proto::ObjectChanged` subscription dispatches to is
+        // the SAME instance the HTTP handler reads and writes.
+        engine: nodestore::NodeEngine = nodestore::NodeEngine { };
+        http: nodestore::NodeHttp = nodestore::NodeHttp { engine: self.engine };
         web: std::http::Server = std::http::Server { port: self.port, handler: self.http };
     }
 
@@ -55,20 +59,6 @@ main locus StorageNode {
         proto::ObjectChanged: unix("/tmp/depot-events.sock");
     }
 
-    // The node holds a raw `std::http::Server` (not an `api::Exposure`), so it
-    // keeps its own loop alive while the server serves on its pool.
-    @unbounded
-    run() {
-        while !self.draining {
-            std::time::sleep(100ms);
-        }
-    }
-
-    placement {
-        // Blocking std::io::fs lives here — plain pool, NO `where async_io`.
-        http: cooperative(pool = work);
-        web: cooperative(pool = work);
-    }
 }
 
 // Runtime configuration seam for the live E2E smoke test: the node's listen port,
@@ -98,14 +88,12 @@ fn main() {
     }
     StorageNode {
         port: port,
-        http: nodestore::NodeHttp {
-            engine: nodestore::NodeEngine {
-                local: backends::LocalBackend { root_dir: local_root },
-                mount: backends::MountBackend { mount_dir: mount_dir },
-                gate: tickets::TicketGate { },
-                node_id: node_id,
-                gateway_url: gateway_url,
-            },
+        engine: nodestore::NodeEngine {
+            local: backends::LocalBackend { root_dir: local_root },
+            mount: backends::MountBackend { mount_dir: mount_dir },
+            gate: tickets::TicketGate { },
+            node_id: node_id,
+            gateway_url: gateway_url,
         },
     };
 }
