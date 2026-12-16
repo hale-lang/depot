@@ -55,6 +55,15 @@ main locus StorageNode {
         proto::ObjectChanged: unix("/tmp/depot-events.sock");
     }
 
+    // The node holds a raw `std::http::Server` (not an `api::Exposure`), so it
+    // keeps its own loop alive while the server serves on its pool.
+    @unbounded
+    run() {
+        while !self.draining {
+            std::time::sleep(100ms);
+        }
+    }
+
     placement {
         // Blocking std::io::fs lives here — plain pool, NO `where async_io`.
         http: cooperative(pool = work);
