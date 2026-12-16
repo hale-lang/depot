@@ -1,24 +1,46 @@
-# `depot` — Unified Object Storage Gateway for the Hale Ecosystem
+# `depot` — Object Storage for the Hale Ecosystem
 
-> **One canonical systems API over Local Drives (`Local`), Mounted Shares (`Mount`), and Object Stores (`Object`) — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
+> **A control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
 
 `depot` serves two intentional purposes at once:
 
-1. **The architectural seed & future direction for object storage in the Hale ecosystem** — unifying heterogeneous local, mounted-share, and cloud object storage behind a single typed, quota-enforced, policy-routed systems API and multi-binary replication fleet (the same way a unified model gateway wraps heterogeneous LLM backends behind one clean contract).
-2. **A long-term training, evaluation, and stress-testing ground for Hale coding models, prompts, and agent harnesses** — a real 7-seed, 2-binary, 3,008-LOC Hale workspace with compiler-verified `claims`, `hale verify` (`0 findings`), `hale fleet check`, and a 79-assertion live E2E suite designed to benchmark models, harvest language/handbook friction, and stress-test multi-agent workflows.
+1. **The architectural seed & future direction for object storage in the Hale ecosystem** — unifying heterogeneous
+   local, mounted-share, and cloud object storage behind a single typed, quota-enforced, policy-routed control
+   plane and independent storage-node binaries (the same way a unified model gateway wraps heterogeneous LLM
+   backends behind one clean contract).
+2. **A long-term training, evaluation, and stress-testing ground for Hale coding models, prompts, and agent
+   harnesses** — a real 9-seed, 2-binary Hale workspace with compiler-verified `claims`, `hale verify`
+   (`0 findings`), `hale fleet check`, and a 145-assertion live E2E suite designed to benchmark models, harvest
+   language/handbook friction, and stress-test multi-agent workflows.
 
 ---
 
 ## 1. Why `depot` Exists (Ecosystem Direction)
 
-In local-first and hybrid clusters (workstations, home/lab mounted shares, and cloud object buckets), applications shouldn't care whether bytes live on NVMe, an NFS/SMB share, or a cloud object store — nor should a silently unmounted share ever trick a service into filling the host's root disk.
+In local-first and hybrid clusters (workstations, home/lab mounted shares, and cloud object buckets), applications
+shouldn't care whether bytes live on NVMe, an NFS/SMB share, or a cloud object store — nor should a silently
+unmounted share ever trick a service into filling the host's root disk.
 
 `depot` establishes the Hale-native pattern for infrastructure storage services:
 
-- **One typed surface, three storage tiers:** `Local` (hot local disk), `Mount` (warm mounted share with mandatory mount-sentinel liveness checks and same-mount atomic staging to prevent `EXDEV` and root-disk leaks), and `Object` (cold/remote object store with native AWS SigV4 signing and `std::secret::Credential` taint isolation).
-- **Architecture enforced by one shared constitution, not Markdown prose:** Every isolation and confinement boundary lives in a single Layer-0 policy seed ([`policy/law.hl`](./policy/law.hl), rendered via `hale doc ./policy`) and is enforced across every binary entrypoint by [`hale.toml`](./hale.toml) + **`hale check --matrix .`**, alongside `hale verify` (`0 findings`) and `hale fleet check`.
-- **Compile-time units & bounded domain types:** Byte quotas, sizes, deltas, counters, and mirror priorities use Hale's compile-time `ByteCount` (`quantity Int in B`, `100MiB`, `0KiB`), `ItemCount`, `PriorityLevel` (`1..=10`), and native `Duration` — audited in CI with `hale check --units ./proto`.
-- **Lateral decoupling across binaries:** The HTTP gateway (`gateway/`) publishes `proto::ObjectChanged` events over a `unix` bus socket to independent `replicator/` worker binaries (`gw-0 -> rep-0, rep-1`) that share only pure Layer-0 `proto/` and `policy/` seeds — zero shared database locks or direct coupling.
+- **Control plane and storage capacity are separate binaries.** The **gateway** (`gateway/`) owns bucket/object
+  metadata, quotas and ticket signing; the **storage node** (`node/`) owns the storage drivers and the blob bytes.
+  The gateway never touches a blob and never dials HTTP outbound (`gateway_domain_never_dials_http`): clients
+  upload and download **directly** against the node through one-time presigned URLs the gateway mints.
+- **One typed surface, three storage tiers:** `Local` (hot local disk), `Mount` (warm mounted share with mandatory
+  mount-sentinel liveness checks and same-mount atomic staging to prevent `EXDEV` and root-disk leaks), and
+  `Object` (cold/remote object store with native AWS SigV4 signing and `std::secret::Credential` taint isolation).
+- **Architecture enforced by one shared constitution, not Markdown prose:** every isolation and confinement
+  boundary lives in a single Layer-0 policy seed ([`policy/law.hl`](./policy/law.hl), rendered via
+  `hale doc ./policy`) and is enforced across every binary entrypoint by [`hale.toml`](./hale.toml) +
+  **`hale check --matrix .`**, alongside `hale verify` (`0 findings`) and `hale fleet check`.
+- **Compile-time units & bounded domain types:** byte quotas, sizes, deltas, counters, and mirror priorities use
+  Hale's compile-time `ByteCount` (`quantity Int in B`, `100MiB`, `0KiB`), `ItemCount`, `PriorityLevel`
+  (`1..=10`), and native `Duration` — audited in CI with `hale check --units ./proto`.
+- **Lateral decoupling across binaries:** the gateway publishes `proto::ObjectChanged` events over a `unix` bus
+  socket to independent storage-node binaries (`gw-0 -> nd-0, nd-1`) that share only pure Layer-0 `proto/` and
+  `policy/` seeds — zero shared database locks or direct coupling. The node subscribes to purge blobs and queue
+  replication work; the former `replicator/` seed is gone, its duties folded into `nodestore/`.
 
 ---
 
@@ -26,24 +48,32 @@ In local-first and hybrid clusters (workstations, home/lab mounted shares, and c
 
 ```text
 Layer 0 (pure Σ-proto)  proto/        Compile-time units (`ByteCount`), bounded ranges (`ItemCount`,
-                                      `PriorityLevel`), `@wire_case` enums, `x?: T` PATCH, SHA-256,
-                                      `topic ObjectChanged` (ZERO publishing loci)
+                                      `PriorityLevel`), `@wire_case` enums, `x?: T`, presigned ticket wire
+                                      records (`UploadTicketReq/Resp`, `CommitNotice`, `DownloadTicketResp`,
+                                      `NodeStats`), SHA-256, canonical signing payloads, `topic ObjectChanged`
                         policy/       Shared architectural constitutions (`DepotBase extends std::law::Standard`
-                                      -> `DepotGatewayLaw`, `DepotReplicatorLaw`) + shared `net_g`
+                                      -> `DepotGatewayLaw`, `DepotNodeLaw`) + shared `net_g`
 
-Layer 1 (domain Σ)      catalog/      @sealed BucketCatalog (@form(hashmap) buckets & objects,
-                                      @form(vec) journal, `ByteCount` conservation closure, atomic save)
+Layer 1 (domain Σ)      tickets/      @sealed TicketSigner (HMAC-SHA256 via `std::secret::Signer`),
+                                      @sealed TicketGate (signer + single-use UsedTickets LRU), RFC 3986
+                                      upload/download URL builders, commit receipts
+                        catalog/      @sealed BucketCatalog (@form(hashmap) buckets & objects, @form(vec)
+                                      journal, `ByteCount` conservation closure, atomic save)
                         backends/     @sealed LocalBackend, @sealed MountBackend (sentinel + .staging/),
-                                      @sealed ObjectBackend (AWS SigV4 + `std::secret::Credential` + `std::hex::encode`)
+                                      @sealed ObjectBackend (AWS SigV4 + `std::secret::Credential`);
+                                      string AND binary (`put_bytes`/`get_bytes`) I/O
                         router/       @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
-                                      policy routing, quota gate, on_failure restart, api DepotApi)
+                                      quota gate before mint, on_failure restart, bus publisher, api DepotApi)
+                        nodestore/    @sealed NodeEngine (three drivers, TicketGate, AuditRing ring buffer,
+                                      ReplicationQueue heap, ObjectChanged subscriber) + @sealed NodeHttp
+                                      (`std::http::Handler`: /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
 
-Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
-                                      fallback:, unix bus publisher, split work/edge placement pools)
-                        replicator/   main locus ReplicatorWorker (`adopt DepotReplicatorLaw`, `@form(heap)`
-                                      `Duration`-ordered queue, `@form(ring_buffer)` audit trail, unix subscriber)
+Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:,
+                                      unix bus publisher, 127.0.0.1:8095, ZERO backends import)
+                        node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
+                                      NodeHttp on 127.0.0.1:8096, unix bus subscriber — the node starts FIRST)
 
-Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2× replicator over unix route,
+Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2× node over unix route,
                                       verified end-to-end by `hale fleet check ./fleet`)
 ```
 
@@ -51,18 +81,23 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 
 | Seed | Layer | Key Hale Constructs | Gate |
 |---|---|---|---|
-| `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, `topic`, SHA-256 | `hale check --units` · `hale test` |
-| `policy/` | 0 (`Law`) | `DepotBase extends std::law::Standard`, `DepotGatewayLaw`, `DepotReplicatorLaw`, shared `net_g` | `hale doc ./policy` · `hale check --matrix .` |
+| `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, ticket wire records, `topic`, SHA-256 + canonical payloads | `hale check --units` · `hale test` |
+| `policy/` | 0 (`Law`) | `DepotBase extends std::law::Standard`, `DepotGatewayLaw`, `DepotNodeLaw`, shared `net_g` | `hale doc ./policy` · `hale check --matrix .` |
+| `tickets/` | 1 (`Σ`) | `@sealed`, `std::secret::Signer`, `@form(lru_cache)` single-use tickets, RFC 3986 URL builders | `hale check` · `hale test` |
 | `catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)`, `@form(vec)`, `ByteCount` `closure`, atomic JSON save | `hale check` · `hale test` |
-| `backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
-| `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, `on_failure`, `bus publish`, `api DepotApi` | `hale check` · `hale test` |
+| `backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, binary `put_bytes`/`get_bytes`, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
+| `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
+| `nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
 | `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:`, split `placement` pools | `hale check --matrix .` · `hale verify` (`0 findings`) |
-| `replicator/` | 2 (`Σ.root`) | `main locus`, `adopt DepotReplicatorLaw`, `may_be_empty`, `@form(heap)` (`Duration`), `@form(ring_buffer)` | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, bus subscriber (creates socket) | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `unix` binding, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
 ### Compiler-Proven Shared Constitution (`policy/law.hl`)
 
-Architectural laws are defined **once** in [`policy/law.hl`](./policy/law.hl) and bound to every binary entrypoint in [`hale.toml`](./hale.toml) (`[environments.depot]` enforces `DepotBase`, which extends `std::law::Standard`). Neither `gateway/main.hl` nor `replicator/main.hl` duplicates inline claims; inspect the rendered constitution straight from source with:
+Architectural laws are defined **once** in [`policy/law.hl`](./policy/law.hl) and bound to every binary entrypoint
+in [`hale.toml`](./hale.toml) (`[environments.depot]` enforces `DepotBase`, which extends `std::law::Standard`).
+Neither `gateway/main.hl` nor `node/main.hl` duplicates inline claims; inspect the rendered constitution straight
+from source with:
 
 ```sh
 hale doc ./policy
@@ -82,129 +117,156 @@ hale check --units ./proto
 
 # 2. Typecheck & unit-test all Layer 0/1 seeds (silent stdout on pass)
 hale test ./proto
+hale test ./tickets
 hale test ./catalog
 hale test ./backends
 hale test ./router
+hale test ./nodestore
 
 # 3. Strict architecture & law verification (MUST report 0 findings)
 hale verify ./gateway
-hale verify ./replicator
+hale verify ./node
 
 # 4. Build native binaries
 hale build ./gateway
-hale build ./replicator
+hale build ./node
 
-# 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> rep-0, rep-1)
+# 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> nd-0, nd-1)
 hale fleet check ./fleet
 
-# 6. Verify the Hale Agent Handbook (v3.1) recipes, units, matrix & hat token budgets
+# 6. Verify the Hale Agent Handbook (v3.2) recipes, units, matrix & hat token budgets
 sh handbook/verify_handbook.sh
 ```
 
-### Run the Live 2-Binary Fleet Locally
+### Run the Live 2-Binary Fleet Locally (node first!)
 
-For Hale `unix` bus bindings, the subscriber creates the socket — always start `replicator` before `gateway`:
+For Hale `unix` bus bindings, the **subscriber** creates the socket — the storage node subscribes to
+`proto::ObjectChanged`, so always start `node` before `gateway`:
 
 ```sh
 # Prepare local storage root and a simulated mount share with sentinel
 mkdir -p /tmp/depot-local /tmp/depot-mount
 touch /tmp/depot-mount/.depot-mounted
 
-# Remove any stale socket, start replicator first, wait for socket
+# Remove any stale socket, start the storage node first, wait for the socket
 rm -f /tmp/depot-events.sock
-./replicator/replicator &
-REP_PID=$!
-until [ -S /tmp/depot-events.sock ]; do sleep 0.1; done
-
-# Start gateway (serves HTTP API + status index on 127.0.0.1:8095)
+DEPOT_TICKET_SECRET="$SECRET" \
 DEPOT_LOCAL_ROOT=/tmp/depot-local \
 DEPOT_MOUNT_DIR=/tmp/depot-mount \
+DEPOT_GATEWAY_URL=http://127.0.0.1:8095 \
+DEPOT_NODE_ID=node-1 \
+./node/node &
+until [ -S /tmp/depot-events.sock ]; do sleep 0.1; done
+
+# Start the control-plane gateway (HTTP API + status index on 127.0.0.1:8095)
+DEPOT_TICKET_SECRET="$SECRET" \
+DEPOT_CATALOG_FILE=/tmp/depot-catalog.json \
+DEPOT_NODE_URL=http://127.0.0.1:8096 \
+DEPOT_NODE_ID=node-1 \
 ./gateway/gateway &
-GW_PID=$!
 ```
 
-### Run the Live End-to-End Smoke Suite (79 Assertions)
+Both binaries read `DEPOT_TICKET_SECRET` through `std::secret::Signer` — the same key signs and verifies the
+one-time transfer tickets and the node's commit receipts.
+
+### Run the Live End-to-End Smoke Suite (145 Assertions)
 
 ```sh
 sh smoke_e2e.sh
 ```
 
-`smoke_e2e.sh` exercises `/healthz`, `/`, `/api/stats`, bucket CRUD & `PATCH` partial updates, object PUT/GET/DELETE across `Local` and `Mount`, SHA-256 verification, quota enforcement + overwrite delta math, idempotency keys, live mount-sentinel removal (`BackendDown`) & recovery, path-traversal rejection, and live `gateway` → `replicator` `unix` bus delivery.
+`smoke_e2e.sh` boots the node then the gateway and exercises: health & stats on `:8095` and `:8096`, bucket CRUD,
+`POST /api/uploads` -> direct raw `PUT` to the node's `upload_url` -> catalog lists the object, upload replay
+(`410`), tampered sig/params (`403`), wrong size/sha256 (`400`), pre-upload quota rejection (`422`), duplicate
+`idempotency_key` (`409`), `GET /api/objects/{bucket}/{key}` -> direct `GET` on `download_url` -> exact bytes +
+`ETag`, download replay (`410`), Mount round-trip then removing `.depot-mounted` -> `503 BackendDown` without
+corrupting the catalog, `DELETE` (`204`) -> async blob removal on `$LOCAL_ROOT` with `/node/stats`
+`delete_events >= 1`, and a gateway restart reloading the catalog and minting fresh working download URLs.
 
-### HTTP API Surface (`127.0.0.1:8095`)
+### HTTP API Surface
+
+**Control-plane gateway (`127.0.0.1:8095`)** — metadata, quotas, ticket minting; never touches blobs:
 
 | Method & Path | Handler | Notes |
 |---|---|---|
 | `GET /healthz` | `DepotFallback` | `200` `{"ok":true,"service":"depot"}` |
 | `GET /` | `DepotFallback` | Compact HTML status & API index |
-| `GET /api/stats` | `StorageRouter` | Catalog counts + `local_ok`, `mount_ok`, `object_configured` |
+| `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded` |
 | `GET /api/buckets` | `StorageRouter` | List all configured buckets |
 | `POST /api/buckets` | `StorageRouter` | Create bucket (`201`; `backend`: `local \| mount \| object`, `storage_class`: `hot \| warm \| cold`) |
 | `GET /api/buckets/{name}` | `StorageRouter` | Fetch bucket config & usage |
 | `PATCH /api/buckets/{name}` | `StorageRouter` | Partial update (`storage_class?`, `backend?`, `max_bytes?`) |
 | `DELETE /api/buckets/{name}` | `StorageRouter` | Delete empty bucket (`204`; `409` if non-empty) |
 | `GET /api/buckets/{name}/objects` | `StorageRouter` | List object metadata in bucket |
-| `POST /api/objects` | `StorageRouter` | Put object (`201`; optional `idempotency_key`) |
-| `GET /api/objects/{bucket}/{key}` | `StorageRouter` | Read object metadata + payload (verifies SHA-256) |
-| `DELETE /api/objects/{bucket}/{key}` | `StorageRouter` | Delete object (`204`) |
+| `POST /api/uploads` | `StorageRouter` | Mint a one-time presigned upload URL (`201`; quota gate before mint, `409` duplicate idempotency key) |
+| `POST /api/commits` | `StorageRouter` | Record a node's signed commit receipt (`200` -> `ObjectMeta`) |
+| `GET /api/objects/{bucket}/{key}` | `StorageRouter` | Mint a one-time presigned download URL (`200` -> `DownloadTicketResp`) |
+| `DELETE /api/objects/{bucket}/{key}` | `StorageRouter` | Delete object metadata (`204`; node purges the blob asynchronously) |
+
+**Storage node (`127.0.0.1:8096`)** — owns the drivers and the blob bytes:
+
+| Method & Path | Notes |
+|---|---|
+| `GET /healthz` | `200` `{"ok":true,"service":"depot-node","node_id":"..."}` |
+| `GET /node/stats` | `200` JSON `NodeStats` (driver health, event counters, `used_tickets`, upload/download counts) |
+| `PUT /u/:ticket_id` | Redeem a one-time upload ticket (`403` bad sig, `410` expired/spent, `400` size/sha256 mismatch, `503` backend down, `200` committed `ObjectMeta`) |
+| `GET /d/:ticket_id` | Redeem a one-time download ticket (`403` bad sig, `410` expired/spent, `404` missing, `503` backend down, `500` sha mismatch, `200` raw bytes + `ETag: "<sha256>"`) |
+
+### Binary Backend API (`backends/`)
+
+Every driver exposes both a string API and a **binary-safe** pair for the node's transfer routes:
+
+| Driver | String | Binary (`Bytes`) |
+|---|---|---|
+| `LocalBackend` | `put(bucket, key, data) -> sha256`, `get(bucket, key) -> String` | `put_bytes(bucket, key, data) -> sha256`, `get_bytes(bucket, key) -> Bytes` |
+| `MountBackend` | `put`, `get` | `put_bytes`, `get_bytes` (same `.staging/` + `rename` discipline) |
+| `ObjectBackend` | `put`, `get` | `put_bytes`, `get_bytes` (SigV4 over raw bytes) |
+
+All three also keep `head_size(bucket, key) -> ByteCount`, `remove(bucket, key)`, and `kind()`.
 
 ---
 
 ## 4. Roadmap: Toward Production Hale Object Storage
 
-`depot` currently ships a complete, verified vertical slice of the control plane, drivers, router, laws, and replication event bus. Next milestones toward a daily-driver storage service for the Hale ecosystem:
+`depot` currently ships a complete, verified vertical slice of the control plane, storage node, drivers, laws, and
+replication event bus. Next milestones toward a daily-driver storage service for the Hale ecosystem:
 
-1. **Streaming Binary & Object-Store Wire Plane:** Raw binary `PUT`/`GET`/`HEAD` routes, streaming chunked/multipart uploads, `Range` reads, and optional S3-compatible auth so existing S3 CLI/SDK clients can talk directly to `depot`.
-2. **Active Tiering & Background Scrubbing in `replicator/`:** Turn the `ReplicationQueue` (`@form(heap)`) into an active background worker that mirrors `Hot` objects across tiers (`Local` → `Mount` → `Object`), executes lifecycle transitions (`Hot` → `Warm` → `Cold`), and runs periodic SHA-256 bit-rot verification.
-3. **Resilient Failover & Read-Through Caching:** Configurable primary + mirror backends per bucket so reads survive an offline mount share or cold-tier latency via local cache promotion.
-4. **Live Web Console on `fallback:`:** Replace the minimal HTML index in `gateway/main.hl` with an interactive browser console showing bucket utilization, live `Local`/`Mount`/`Object` mount health, object browser, and recent replication activity.
+1. **Streaming & Range reads:** chunked/multipart uploads, `Range` reads, and optional S3-compatible auth so
+   existing S3 CLI/SDK clients can talk directly to a storage node.
+2. **Active tiering in `nodestore/`:** turn the `ReplicationQueue` (`@form(heap)`) into an active background
+   worker that mirrors `Hot` objects across tiers (`Local` -> `Mount` -> `Object`), executes lifecycle
+   transitions (`Hot` -> `Warm` -> `Cold`), and runs periodic SHA-256 bit-rot verification.
+3. **Resilient failover & read-through caching:** multiple storage nodes per bucket so reads survive an offline
+   mount share or cold-tier latency via local cache promotion.
+4. **Live Web Console on `fallback:`:** replace the minimal HTML index in `gateway/main.hl` with an interactive
+   browser console showing bucket utilization, live node health, object browser, and recent replication activity.
 
 ---
 
 ## 5. `depot` as an Agentic Training & Evaluation Ground
 
-Because Hale is out-of-distribution for frontier and local models alike, simple CRUD toy benchmarks saturate too early. `depot` was specifically engineered as a **multi-seed, multi-binary, compiler-verified evaluation ground** that stresses every hard dimension of autonomous software engineering at once:
+Because Hale is out-of-distribution for frontier and local models alike, simple CRUD toy benchmarks saturate too
+early. `depot` was specifically engineered as a **multi-seed, multi-binary, compiler-verified evaluation ground**
+that stresses every hard dimension of autonomous software engineering at once:
 
-- **Architectural decomposition & seam discipline** across 7 seeds (`SPEC.md` → `SEAMS.md` → 3 parallel workers → integration → E2E QA).
-- **Compile-time law proving** (`hale verify` `0 findings`, `adopt`, `forbid reaches ... avoiding`, `effects(secret_use)`, `placement` sync/async I/O separation, `hale fleet check`).
-- **Real systems engineering edge cases** (atomic same-mount staging, mount-sentinel liveness, AWS SigV4 byte/HMAC crypto under secret taint analysis, `unix` socket boot ordering).
-
-### Reference Baseline Run (`depot-team@2` on `wand` + `voice`, 2+1 DGX Spark)
-
-Built live using **2× DeepSeek v4.1 Flash** (`do.standard`) + **1× Qwen 4** (`think.deep`) with the `~1.5K`-token Tier-0 Hale hat + on-demand `Toolchain::doc`:
-
-| Stage | Role | Model | Wall Time | Rounds | Compile Errs | `verify` | Deliverable |
-|---|---|---|---:|---:|---:|---:|---|
-| 1 | `Architect` | Qwen 4 | 27m08s | 103 | 10 | 2 (`0 findings`) | `proto/` (`322` LOC) + `SEAMS.md` (**0 seam mismatches**) |
-| 2 (∥) | `CatalogDev` | DeepSeek | 12m14s | 42 | 3 | 1 (`0 findings`) | `catalog/` (`689` LOC) |
-| 2 (∥) | `BackendsDev` | DeepSeek | 65m57s | 200 | 30 | 3 (`0 findings`) | `backends/` (`1,113` LOC; diagnosed & worked around `hale #2422`) |
-| 2 (∥) | `ReplicatorDev` | Qwen 4 | **2m35s** | **26** | **0** | 1 (`0 findings`) | `replicator/` (`88` LOC — 1-shotted) |
-| 3 | `Integrator` | DeepSeek | 10m11s | 55 | 4 | 5 (`0 findings`) | `router/` + `gateway/` + `fleet/` (`796` LOC, 2 `doc` calls) |
-| 4 | `QA` | DeepSeek | 13m07s | 61 | **0** | 6 (`0 findings`) | `smoke_e2e.sh` (**79/79** green) + `HANDBOOK_GAPS.md` |
-
-### Closed-Loop Value Already Harvested
-
-Running agents on `depot` directly drove measurable improvements up the entire stack:
-
-- **Hale Agent Handbook v3.0:** Every compiler surprise and operational pitfall captured in [`HANDBOOK_GAPS.md`](./HANDBOOK_GAPS.md) (secret taint sinks, `http::Rest` `422` wire format, `std::regex` pattern-first/no-anchors, `or { ... };` cascades, `std::process::run` newline-delimited argv, `unix` bus boot order, configured `main locus` partial construction) was distilled back into the `~1.5K`-token `hale` hat and 8 on-demand topics shipped in `wand`.
-- **Hale Compiler (`hale #2422` / PR #2423):** `BackendsDev` implementing AWS SigV4 inside `std::secret::Credential::reveal_text()` uncovered stale `std::encoding::*` paths in the compiler's reveal allowlist — fixed upstream on Hale `main` the same day.
-- **`wand` Harness:** Validated `Toolchain::verify`, flat memory under `parallel: 3` streaming, and `Work::done` reliability across 487 rounds and 2+ hours of continuous multi-agent execution.
+- **Architectural decomposition & seam discipline** across 9 seeds (`SPEC.md` -> `SEAMS.md` -> parallel workers
+  -> integration -> E2E QA).
+- **Compile-time law proving** (`hale verify` `0 findings`, `adopt`, `forbid reaches ... avoiding`,
+  `effects(secret_use)`, `placement` sync/async I/O separation, `hale fleet check`).
+- **Real systems engineering edge cases** (atomic same-mount staging, mount-sentinel liveness, AWS SigV4
+  byte/HMAC crypto under secret taint analysis, one-time HMAC ticket replay protection, `unix` socket boot
+  ordering, bus-delivery scheduling on a cooperative pool).
 
 ### Using `depot` to Benchmark New Models, Hats, or Harnesses
 
-`depot` supports three repeatable benchmark tiers against the same objective oracle (`hale test` + `hale verify` `0 findings` + `hale fleet check` + `smoke_e2e.sh`):
+`depot` supports three repeatable benchmark tiers against the same objective oracle (`hale test` + `hale verify`
+`0 findings` + `hale fleet check` + `smoke_e2e.sh`):
 
-1. **Single-seed slice (10–25 min):** Keep `proto/` and `SEAMS.md` fixed; wipe `catalog/` (stateful `@form` + `closure` + persistence) or `backends/` (FS + Mount + SigV4 crypto + secrets) and benchmark a single model/prompt.
-2. **Integration & law-proving slice (10–15 min):** Keep Layers 0–1 fixed; wipe `router/`, `gateway/`, and `fleet/` and measure how cleanly a model composes `main locus`, 6 `claims`, `placement`, and `fleet locus`.
-3. **Full clean-room team run (4 stages):** Start from [`SPEC.md`](./SPEC.md) alone in a fresh worktree and score wall time, total rounds, compile errors, `Toolchain::doc` lookups, seam defects, `hale verify` findings, and `smoke_e2e.sh` pass rate.
-
----
-
-## Key Files
-
-- [`policy/law.hl`](./policy/law.hl) — Shared compiler-enforced constitutional law (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotReplicatorLaw`; rendered with `hale doc ./policy`)
-- [`handbook/`](./handbook/HANDBOOK.md) — Hale Agent Handbook v3.1 (Hale 0.45.0) + self-verifying CI gate (`sh handbook/verify_handbook.sh`)
-- [`bench/results/OVERNIGHT_REPORT_20261215.md`](./bench/results/OVERNIGHT_REPORT_20261215.md) — Controlled 4-way model & handbook benchmark report (`depot-bench-v1`)
-- [`SPEC.md`](./SPEC.md) & [`SEAMS.md`](./SEAMS.md) — Architectural specification & cross-seed contracts
-- [`smoke_e2e.sh`](./smoke_e2e.sh) — 79-assertion live HTTP + Mount + `unix` bus E2E verification script
-- [`HANDBOOK_GAPS.md`](./HANDBOOK_GAPS.md) — Empirical friction log harvested from the reference build into Handbook v3.0/v3.1
+1. **Single-seed slice (10–25 min):** Keep `proto/` and `SEAMS.md` fixed; wipe `catalog/` (stateful `@form` +
+   `closure` + persistence) or `backends/` (FS + Mount + SigV4 crypto + secrets) and benchmark a single model/prompt.
+2. **Integration & law-proving slice (10–15 min):** Keep Layers 0–1 fixed; wipe `router/`, `nodestore/`,
+   `gateway/`, `node/`, and `fleet/` and measure how cleanly a model composes `main locus`, `claims`, `placement`,
+   and `fleet locus`.
+3. **Full clean-room team run (4 stages):** Start from [`SPEC.md`](./SPEC.md) alone in a fresh worktree and score
+   wall time, total rounds, compile errors, `Toolchain::doc` lookups, seam defects, `hale verify` findings, and
+   `smoke_e2e.sh` pass rate.

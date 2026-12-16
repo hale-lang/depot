@@ -28,7 +28,7 @@ Units & strong types (`proto/proto.hl`, audited by `hale check --units ./proto`)
 - `DepotError = enum { @not_found NotFound(String), @conflict Conflict(String), Invalid(String), QuotaExceeded(String), BackendDown(String), Internal(String) }` — THE single error type for every Layer-1 method below (`fallible(proto::DepotError)`).
 - `ObjectEvent { bucket; key; kind; backend; size: ByteCount; sha256; priority: PriorityLevel = 5; target_delay: Duration = 5s }` — `kind` is `"put"` | `"deleted"`.
 - `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
-- **Shared constitution (`policy/law.hl`):** Single source of truth for ALL architectural laws (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotReplicatorLaw` + shared `net_g`). Inspect with `hale doc ./policy` and enforce across all binaries with `hale check --matrix .`!
+- **Shared constitution (`policy/law.hl`):** Single source of truth for ALL architectural laws (`DepotBase extends std::law::Standard` → `DepotGatewayLaw`, `DepotNodeLaw` + shared `net_g`). Inspect with `hale doc ./policy` and enforce across all binaries with `hale check --matrix .`!
 
 Pure helpers (infallible, no state):
 - `fn validate_bucket_name(s: String) -> Bool` — `[a-z0-9-]`, 2..48 codepoints.
@@ -36,7 +36,7 @@ Pure helpers (infallible, no state):
 - `fn object_id(bucket: String, key: String) -> String` — `bucket + "/" + key`.
 - `fn sha256_hex(data: String) -> String` — lowercase hex (verified vs known vectors).
 
-`proto/` holds **ZERO loci** (no publishers, no `bus`) — replicator imports it freely.
+`proto/` holds **ZERO loci** (no publishers, no `bus`) — the storage node (`node/`) imports it freely.
 
 ## 1. `catalog/` seam (CatalogDev)
 
@@ -146,22 +146,24 @@ SigV4 determinism + `AWS4-HMAC-SHA256 ... Signature=<64 hex>` format (use a fake
 
 ## 3. `router/` seam (Integrator)
 
-`import "../proto" as proto; import "../catalog" as catalog; import "../backends" as backends;`
+`import "../proto" as proto; import "../catalog" as catalog; import "../tickets" as tickets;` — NO `../backends` import,
+NO storage drivers in the router (the control plane mints one-time presigned URLs to the storage node instead).
 
 ```hale
 @form(lru_cache, cap = 256) locus MetaCache { capacity { pool entries of proto::ObjectMeta indexed_by id; } }
-@form(lru_cache, cap = 256) locus IdemCache { capacity { pool entries of proto::ObjectKeyReq indexed_by idempotency_key; } }
+@form(lru_cache, cap = 256) locus IdemCache { capacity { pool entries of SeenPut indexed_by idempotency_key; } }
     // NOTE: for IdemCache, store a small record `type SeenPut { idempotency_key: String; object_id: String; }`
     // (hashmap/lru `indexed_by` needs a String field on the stored record).
 
 @sealed locus StorageRouter {
     params {
         catalog: catalog::BucketCatalog;
-        local: backends::LocalBackend;
-        mount: backends::MountBackend;
-        object: backends::ObjectBackend;
+        signer: tickets::TicketSigner;
         meta_cache: MetaCache;
         idem: IdemCache;
+        node_id: String = "node-1";
+        node_url: String = "http://127.0.0.1:8096";
+        ticket_ttl: Duration = 300s;
     }
     bus { publish proto::ObjectChanged; }
     on_failure(c: catalog::BucketCatalog, err: ClosureViolation) { restart(c) for 3; }
@@ -173,9 +175,10 @@ SigV4 determinism + `AWS4-HMAC-SHA256 ... Signature=<64 hex>` format (use a fake
     fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError);
     fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError);
     fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError);
-    fn list_objects(req: proto::ObjectKeyReq) -> proto::ObjectList;
-    fn put_object(req: proto::PutObjectReq) -> proto::ObjectMeta fallible(proto::DepotError);   // status 201
-    fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectResp fallible(proto::DepotError);
+    fn list_objects(req: proto::BucketKey) -> proto::ObjectList;
+    fn request_upload(req: proto::UploadTicketReq) -> proto::UploadTicketResp fallible(proto::DepotError);  // status 201
+    fn commit_upload(req: proto::CommitNotice) -> proto::ObjectMeta fallible(proto::DepotError);
+    fn get_object(req: proto::ObjectKeyReq) -> proto::DownloadTicketResp fallible(proto::DepotError);
     fn delete_object(req: proto::ObjectKeyReq) -> proto::Empty fallible(proto::DepotError);     // status 204
 }
 
@@ -187,27 +190,28 @@ api DepotApi {
     rpc StorageRouter::patch_bucket   at "PATCH /api/buckets/{name}";
     rpc StorageRouter::delete_bucket  at "DELETE /api/buckets/{name}" status: 204;
     rpc StorageRouter::list_objects   at "GET /api/buckets/{name}/objects";
-    rpc StorageRouter::put_object     at "POST /api/objects" status: 201;
+    rpc StorageRouter::request_upload at "POST /api/uploads" status: 201;
+    rpc StorageRouter::commit_upload  at "POST /api/commits";
     rpc StorageRouter::get_object     at "GET /api/objects/{bucket}/{key}";
     rpc StorageRouter::delete_object  at "DELETE /api/objects/{bucket}/{key}" status: 204;
 }
 ```
 
-Policy: route by bucket's `backend`; `catalog.check_quota` BEFORE backend write; verify `sha256_hex` on read;
-publish `proto::ObjectChanged <- ObjectEvent { .. }` after every successful put/delete (router is the ONE publisher).
-`PUT` path: `{bucket}/{key}` → `object_id` → MetaCache; delete invalidates.
-`GET /api/buckets/{name}/objects` maps `{name}` → `ObjectKeyReq { bucket: name, key: "" }` (list ignores key) — or
-have the Integrator adapt; keep the route string locked.
+Policy: route by bucket's `backend`; `catalog.check_quota` BEFORE minting a ticket AND re-checked on commit;
+publish `proto::ObjectChanged <- ObjectEvent { .. }` after every successful commit/delete (router is the ONE publisher).
+`GET /api/buckets/{name}/objects` maps `{name}` → `ObjectKeyReq { bucket: name, key: "" }` via `BucketKey` (list ignores key).
 
 Tests: `router/tests/router_test.hl` — in-process `StorageRouter { .. }` construction + direct method calls
-(no ports): Local + Mount buckets (plus the exhaustive `.Other(name)` → `BackendDown` arm), quota, idempotency duplicate → `Conflict`, cache invalidation, delete + 404.
+(no ports): upload ticket minting (quota gate before mint, duplicate idempotency → `Conflict`, exhaustive
+`.Other(name)` → `BackendDown`), commit receipt verification + `ObjectChanged` "put", download ticket minting with
+MetaCache read-through, delete + `ObjectChanged` "deleted", cache hit/miss counters, 404s.
 
 ## 4. `gateway/` seam (Integrator) — Layer 2 binary #1
 
-`import "../proto" as proto; import "../policy" as policy; import "../catalog" as catalog; import "../backends" as backends; import "../router" as router;`
+`import "../proto" as proto; import "../policy" as policy; import "../catalog" as catalog; import "../tickets" as tickets; import "../router" as router;` — ZERO `../backends` import.
 
 - Local role-group bindings (`net_g` is imported from `policy/law.hl`; ALL architectural laws live in `policy/law.hl`, NOT inline here):
-  `domain_g`, `catalog_g`, `backends_g`, `router_g`, `edge_g`, `no_net_g`.
+  `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter }`, `catalog_g`, `router_g`, `edge_g`, `no_net_g`.
 - `locus DepotFallback` with `@unbounded fn handle(req: std::http::Request) -> std::http::Response`
   (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404).
 - `main locus DepotGateway`: **`claims { adopt DepotGatewayLaw; }`** (BARE; enforced across the repo by `hale check --matrix .`).
@@ -218,34 +222,54 @@ Tests: `router/tests/router_test.hl` — in-process `StorageRouter { .. }` const
   (NO `where async_io` on router — it does blocking `std::io::fs`!)
 - Gates: `hale check --matrix .`, `Toolchain::verify ./gateway` (0 findings), `Toolchain::build ./gateway`.
 
-## 5. `replicator/` seam (ReplicatorDev) — Layer 2 binary #2
+## 5. `nodestore/` + `node/` seam (Storage node) — Layer 1 engine + Layer 2 binary #2
 
-`import "../proto" as proto; import "../policy" as policy;` ONLY — never catalog/ or backends/!
+The storage node absorbs the former `replicator/` (removed): it owns the storage drivers and the blob bytes,
+redeems the gateway's one-time presigned tickets, and subscribes to `proto::ObjectChanged` to purge blobs and
+queue replication work.
+
+`nodestore/` imports ONLY `../proto`, `../backends`, `../tickets`:
 
 - `ReplicationQueue`: `@form(heap)` `heap jobs of proto::ObjectEvent ordered_by min target_delay;`
 - `AuditRing`: `@form(ring_buffer, cap = 64)` `pool events of proto::ObjectEvent;`
-- `@sealed locus Replicator`: `ItemCount` counters, subscribes `proto::ObjectChanged as on_object`.
-- Local role-group bindings (`net_g` imported from `policy/law.hl`): `domain_g = { Replicator }`, `no_net_g = { Replicator }`, `edge_g = { } may_be_empty;`.
-- `main locus ReplicatorWorker`: **`claims { adopt DepotReplicatorLaw; }`** (ZERO inline claims!).
-- Gates: `hale check --matrix .`, `Toolchain::verify ./replicator` (0 findings), `Toolchain::build ./replicator`.
+- `@sealed locus NodeEngine`: three drivers (`LocalBackend`, `MountBackend`, `ObjectBackend`), `tickets::TicketGate`
+  (`TicketSigner` + single-use `UsedTickets` LRU), `audit`, `queue`, `node_id`, `gateway_url`, `ItemCount` counters,
+  and `bus { subscribe proto::ObjectChanged as on_object; }` (`"put"` -> audit + queue; `"deleted"` -> audit +
+  exhaustive `BackendKind` blob purge).
+- `@sealed locus NodeHttp` (`std::http::Handler`) owning `engine: NodeEngine`: `GET /healthz`,
+  `GET /node/stats`, `PUT /u/:ticket_id`, `GET /d/:ticket_id` (403 sig, 410 expiry/spent, 400 size/sha256,
+  503 backend down, 500 sha mismatch, 200 committed `ObjectMeta` / raw bytes + `ETag`).
+
+`node/main.hl` (`main locus StorageNode`): `import "../proto" as proto; import "../policy" as policy;
+import "../backends" as backends; import "../tickets" as tickets; import "../nodestore" as nodestore;`
+
+- Local role-group bindings (`net_g` imported from `policy/law.hl`):
+  `domain_g = { nodestore::NodeEngine, nodestore::NodeHttp }`,
+  `local_backends_g = { backends::LocalBackend, backends::MountBackend }`,
+  `no_net_g = { backends::LocalBackend, backends::MountBackend }`, `edge_g = { } may_be_empty;`.
+- `main locus StorageNode`: **`claims { adopt DepotNodeLaw; }`** (ZERO inline claims!).
+- `params`: `port: Int = 8096`, `engine: nodestore::NodeEngine`, `http: nodestore::NodeHttp { engine: self.engine }`,
+  `web: std::http::Server { port: self.port, handler: self.http }`; `bindings { proto::ObjectChanged:
+  unix("/tmp/depot-events.sock"); }` (the node is the SUBSCRIBER and creates the socket).
+- Gates: `hale check --matrix .`, `Toolchain::verify ./node` (0 findings), `Toolchain::build ./node`.
 
 ## 6. `fleet/` seam (Integrator) — Layer 3
 
-`import "../gateway" as gateway; import "../replicator" as replicator; import "../proto" as proto;`
+`import "../gateway" as gateway; import "../node" as node; import "../proto" as proto;`
 
 ```hale
 fleet locus DepotFleet {
-    params { gw: gateway::DepotGateway; rep: replicator::ReplicatorWorker; }
-    placement { gw: replicas(1); rep: replicas(2); }
+    params { gw: gateway::DepotGateway; nd: node::StorageNode; }
+    placement { gw: replicas(1); nd: replicas(2); }
     bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }
     claims {
         single_object_writer_across_fleet: count publishers(topic proto::ObjectChanged) == 1;
-        replicators_consume_events: require subscribes(some rep, topic proto::ObjectChanged);
+        node_consumes_events: require subscribes(some nd, topic proto::ObjectChanged);
     }
 }
 ```
 
-Gate: `hale fleet check ./fleet` (derived route `gw-0 -> rep-0, rep-1`). Socket path MUST be
+Gate: `hale fleet check ./fleet` (derived route `gw-0 -> nd-0, nd-1`). Socket path MUST be
 `/tmp/depot-events.sock` in all three `bindings` blocks.
 
 ## 7. Hale gotchas already hit (all stages, don't re-litigate)
@@ -274,6 +298,6 @@ Gate: `hale fleet check ./fleet` (derived route `gw-0 -> rep-0, rep-1`). Socket 
 22. **`api` route params must name fields of the request record.** `rpc StorageRouter::list_objects at "GET /api/buckets/{name}/objects"` is a HARD ERROR when the handler takes `proto::ObjectKeyReq` (`the parameter {name} names no field of its request`). Fix: keep the route string locked and take `proto::BucketKey` (has `name`), mapping to `ObjectKeyReq { bucket: req.name, key: "" }` internally — SEAMS §3 explicitly allows this adaptation.
 23. **`@form(lru_cache)` has NO `.entries` iteration** (`codegen error: no field entries on locus MetaCache`). Only `put/get/contains/remove/len`. So a router cannot sweep its cache by bucket — invalidate per object id instead. Safe because `delete_bucket` can only succeed on an EMPTY bucket, and every object removal goes through `delete_object`, which removes that exact id.
 24. **`put_object` populates MetaCache, so a read right after a write is a HIT.** To test a genuine cache MISS, build a SECOND router instance over the same `data_file` (cold cache) and read through it: miss 1, then hit.
-25. **START ORDER FOR THE LIVE E2E SMOKE TEST: replicator FIRST, then gateway.** The gateway publishes `proto::ObjectChanged` over `unix("/tmp/depot-events.sock")`; if nothing has created the socket, the gateway's birth fails hard with `Hale structural failure: bus binding for subject depot.object.changed (unix:///tmp/depot-events.sock) could not be realized — a declared binding the broker cannot honor fails the declaring locus's birth`. The replicator (subscriber) creates the socket; so QA's `smoke_e2e.sh` must `rm -f /tmp/depot-events.sock`, start `./replicator/replicator`, wait for the socket to appear, and only THEN start `./gateway/gateway`. Verified live: healthz/stats/create-bucket/put/get/404/index all correct with that order.
+25. **START ORDER FOR THE LIVE E2E SMOKE TEST: storage node FIRST, then gateway.** The gateway publishes `proto::ObjectChanged` over `unix("/tmp/depot-events.sock")`; if nothing has created the socket, the gateway's birth fails hard with `Hale structural failure: bus binding for subject depot.object.changed (unix:///tmp/depot-events.sock) could not be realized — a declared binding the broker cannot honor fails the declaring locus's birth`. The storage node (subscriber) creates the socket; so QA's `smoke_e2e.sh` must `rm -f /tmp/depot-events.sock`, start `./node/node` with `DEPOT_TICKET_SECRET`, `DEPOT_LOCAL_ROOT`, `DEPOT_MOUNT_DIR`, `DEPOT_GATEWAY_URL`, `DEPOT_NODE_ID`, wait for the socket AND `:8096/healthz`, and only THEN start `./gateway/gateway` with `DEPOT_TICKET_SECRET`, `DEPOT_CATALOG_FILE`, `DEPOT_NODE_URL`, `DEPOT_NODE_ID`.
 26. **MountBackend data path is `<mount>/<bucket>/<key>`** (bucket segment included), staging under `<mount>/.staging/`. A test asserting a mounted-share file must include the bucket segment: `<mount>/share/docs/report.txt`.
 27. **`@form(lru_cache)` `indexed_by` needs a String field on the STORED record** — for idempotency keys store a wrapper record `SeenPut { idempotency_key: String; object_id: String; }`, not the request type.

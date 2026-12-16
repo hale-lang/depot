@@ -122,7 +122,7 @@ The **subscriber** creates the socket. So the only working order is:
 
 ```sh
 rm -f /tmp/depot-events.sock          # stale socket also blocks
-./replicator/replicator &             # SUBSCRIBER first — creates the socket
+./node/node &                         # SUBSCRIBER first — creates the socket
 # wait until [ -S /tmp/depot-events.sock ]
 ./gateway/gateway &                   # publisher second
 ```
@@ -311,11 +311,12 @@ Combined with G4, this means test cleanup is *files-only, always*. **v3:** a "te
 capabilities" table (fs: read/write/unlink files; no dir removal; no subprocess; no network).
 
 ### 7.2 No observability seam for a bus-only binary
-`replicator`'s `main locus` has `run() { while !self.draining { sleep(100ms); } }` and **no HTTP
-surface**, so there is no way to ask it how many events it consumed. QA could not assert lateral
-delivery end-to-end — only that the socket exists and the gateway stays healthy. **v3:** document
-the idiom for making a worker inspectable (a tiny `std::http::Server` on a side port, or a
-`unix::Rpc` surface), since "prove the message arrived" is a routine QA need.
+A bus-only subscriber binary with just `run() { while !self.draining { sleep(100ms); } }` and **no
+HTTP surface** leaves no way to ask it how many events it consumed. (The storage node now exposes
+`/node/stats` on its `std::http::Server`, so the smoke test CAN assert lateral delivery —
+`put_events` / `delete_events` / `total_events`.) **v3:** document the idiom for making a worker
+inspectable (a tiny `std::http::Server` on a side port, or a `unix::Rpc` surface), since "prove the
+message arrived" is a routine QA need.
 
 ### 7.3 The ops/guard layer rejects legitimate temp-file scripts
 Writing a probe that does `rm -rf /tmp/...` or `rm -f <sentinel>` was refused by the shell
@@ -411,6 +412,7 @@ Toolchain::verify { target: "./gateway" }            # 0 findings with env-fed p
 
 ---
 
-*End of audit. `depot` certification at the time of writing: 7/7 seeds check; 4/4 test suites
-pass with silent stdout; `verify` 0 findings on `gateway` and `replicator`; both binaries build;
-`hale fleet check ./fleet` derives `gw-0 -> rep-0, rep-1`; `smoke_e2e.sh` 79 passed / 0 failed.*
+*End of audit. `depot` certification at the time of writing (v2 control-plane/storage-node split):
+9/9 seeds check; 6/6 test suites pass with silent stdout; `verify` 0 findings on `gateway` and
+`node`; both binaries build; `hale fleet check ./fleet` derives `gw-0 -> nd-0, nd-1`;
+`smoke_e2e.sh` 145 passed / 0 failed.*
