@@ -1,0 +1,550 @@
+// Layer 1 — `@sealed locus NodeEngine` + `@sealed locus NodeHttp`: the per-host
+// storage-node engine and its one-time presigned transfer surface.
+//
+// The storage node redeems the gateway's HMAC-signed presigned URLs exactly once:
+//   • `NodeEngine` owns the three storage drivers (`LocalBackend`, `MountBackend`,
+//     `ObjectBackend`), the shared `tickets::TicketGate` (`TicketSigner` + the
+//     single-use `UsedTickets` LRU), a bounded `AuditRing` of recent
+//     `proto::ObjectChanged` events, a `ReplicationQueue` heap (`ordered_by min
+//     target_delay`), and subscribes to `proto::ObjectChanged`:
+//       "put"     -> AuditRing + ReplicationQueue
+//       "deleted" -> AuditRing + purge the blob from the matching backend
+//                    (exhaustive `BackendKind` match; a missing blob is discarded)
+//   • `NodeHttp` is the `std::http::Handler` served on the node port:
+//       GET /healthz       -> `200 {"ok":true,"service":"depot-node","node_id":"..."}`
+//       GET /node/stats    -> `200` JSON `proto::NodeStats`
+//       PUT /u/:ticket_id  -> HMAC (`403`), expiry (`410`), single-use (`410`),
+//                             size/sha256 (`400`), write raw bytes to the backend
+//                             (`503` on `BackendDown`), mark spent, sign and POST a
+//                             `CommitNotice` to `<gateway_url>/api/commits`
+//                             (best-effort rollback unlink on commit failure),
+//                             answer `200` committed `proto::ObjectMeta` JSON
+//       GET /d/:ticket_id  -> HMAC (`403`), expiry (`410`), single-use (`410`),
+//                             read raw bytes (`404`/`503`), verify SHA-256 (`500`),
+//                             mark spent, answer `200` with `ETag: "<sha256>"`
+//
+// Imports ONLY `../proto`, `../backends`, `../tickets` (Layer 0/1).
+
+import "../proto" as proto;
+import "../backends" as backends;
+import "../tickets" as tickets;
+
+// ── Bounded state collections ────────────────────────────────────────────────
+
+/// Bounded audit ring of the most recent `proto::ObjectChanged` events.
+@form(ring_buffer, cap = 64)
+locus AuditRing {
+    capacity {
+        pool events of proto::ObjectEvent;
+    }
+}
+
+/// Replication work queue: a min-heap keyed by `target_delay`.
+@form(heap)
+locus ReplicationQueue {
+    capacity {
+        heap jobs of proto::ObjectEvent ordered_by min target_delay;
+    }
+}
+
+// ── The storage-node engine ───────────────────────────────────────────────────
+
+@sealed
+locus NodeEngine {
+    params {
+        local: backends::LocalBackend = backends::LocalBackend { };
+        mount: backends::MountBackend = backends::MountBackend { };
+        object: backends::ObjectBackend = backends::ObjectBackend { };
+        gate: tickets::TicketGate = tickets::TicketGate { };
+        audit: AuditRing = AuditRing { };
+        queue: ReplicationQueue = ReplicationQueue { };
+        node_id: String = "node-1";
+        gateway_url: String = "";
+        total_events: proto::ItemCount = 0;
+        put_events: proto::ItemCount = 0;
+        delete_events: proto::ItemCount = 0;
+        purged: proto::ItemCount = 0;
+        uploads_completed: proto::ItemCount = 0;
+        downloads_completed: proto::ItemCount = 0;
+    }
+
+    bus {
+        subscribe proto::ObjectChanged as on_object;
+    }
+
+    /// Bookkeeping for every `proto::ObjectChanged` event: `"put"` records the
+    /// replication job; `"deleted"` purges the blob from the matching backend.
+    @bounded_by(audit)
+    fn on_object(ev: proto::ObjectEvent) {
+        self.total_events = proto::ItemCount(Int(self.total_events) + 1) or clamp;
+        let _ = self.audit.push(ev);
+        if ev.kind == "put" {
+            self.put_events = proto::ItemCount(Int(self.put_events) + 1) or clamp;
+            self.queue.push(ev);
+        }
+        if ev.kind == "deleted" {
+            self.delete_events = proto::ItemCount(Int(self.delete_events) + 1) or clamp;
+            if self.purge_for(ev.backend, ev.bucket, ev.key) {
+                self.purged = proto::ItemCount(Int(self.purged) + 1) or clamp;
+            }
+        }
+    }
+
+    // ── Exhaustive BackendKind dispatch ───────────────────────────────────────
+
+    /// The `.Other(name)` arm for every dispatch: an unknown backend is never
+    /// silently swallowed nor routed to a fallback driver.
+    fn unknown_backend(name: String) -> String fallible(proto::DepotError) {
+        fail proto::DepotError::BackendDown(f"unknown backend: {name}");
+    }
+
+    fn unknown_backend_bytes(name: String) -> Bytes fallible(proto::DepotError) {
+        fail proto::DepotError::BackendDown(f"unknown backend: {name}");
+    }
+
+    /// Whether the kind is one this node can serve at all.
+    fn backend_servable(kind: proto::BackendKind) -> Bool {
+        return match kind {
+            .Local -> true,
+            .Mount -> true,
+            .Object -> true,
+            .Other(_) -> false,
+        };
+    }
+
+    // ── Blob I/O (binary-safe, exhaustive over BackendKind) ───────────────────
+
+    /// Write raw `Bytes` to the backend named by the ticket. Returns the lowercase
+    /// hex SHA-256 of the written bytes.
+    fn write_blob(
+        kind: proto::BackendKind,
+        bucket: String,
+        key: String,
+        data: Bytes,
+        content_type: String
+    ) -> String fallible(proto::DepotError) {
+        return match kind {
+            .Local -> self.local.put_bytes(bucket, key, data) or raise,
+            .Mount -> self.mount.put_bytes(bucket, key, data) or raise,
+            .Object -> self.object.put_bytes(bucket, key, data, content_type) or raise,
+            .Other(name) -> self.unknown_backend(name) or raise,
+        };
+    }
+
+    /// Read raw `Bytes` from the backend named by the ticket.
+    fn read_blob(
+        kind: proto::BackendKind,
+        bucket: String,
+        key: String
+    ) -> Bytes fallible(proto::DepotError) {
+        return match kind {
+            .Local -> self.local.get_bytes(bucket, key) or raise,
+            .Mount -> self.mount.get_bytes(bucket, key) or raise,
+            .Object -> self.object.get_bytes(bucket, key) or raise,
+            .Other(name) -> self.unknown_backend_bytes(name) or raise,
+        };
+    }
+
+    /// Best-effort blob removal used by the rollback path and by `"deleted"`
+    /// events. Returns false when the blob was absent or the backend was down.
+    fn remove_blob(kind: proto::BackendKind, bucket: String, key: String) -> Bool {
+        return match kind {
+            .Local -> self.purge_local(bucket, key),
+            .Mount -> self.purge_mount(bucket, key),
+            .Object -> self.purge_object(bucket, key),
+            .Other(_) -> false,
+        };
+    }
+
+    fn purge_for(kind: proto::BackendKind, bucket: String, key: String) -> Bool {
+        return self.remove_blob(kind, bucket, key);
+    }
+
+    fn purge_local(bucket: String, key: String) -> Bool {
+        self.local.remove(bucket, key) or { return false; };
+        return true;
+    }
+
+    fn purge_mount(bucket: String, key: String) -> Bool {
+        self.mount.remove(bucket, key) or { return false; };
+        return true;
+    }
+
+    fn purge_object(bucket: String, key: String) -> Bool {
+        self.object.remove(bucket, key) or { return false; };
+        return true;
+    }
+
+    // ── Ticket redemption surface (the gate owns the signer + spent LRU) ──────
+
+    fn ticket_ready() -> Bool {
+        return self.gate.ready();
+    }
+
+    fn check_upload_ticket(
+        ticket_id: String,
+        bucket: String,
+        key: String,
+        size: proto::ByteCount,
+        sha256: String,
+        content_type: String,
+        backend: proto::BackendKind,
+        node_id: String,
+        exp_unix: Int,
+        sig: String
+    ) -> tickets::TicketVerdict {
+        return self.gate.check_upload(
+            ticket_id,
+            bucket,
+            key,
+            size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+            sig,
+        );
+    }
+
+    fn check_download_ticket(
+        ticket_id: String,
+        bucket: String,
+        key: String,
+        sha256: String,
+        backend: proto::BackendKind,
+        node_id: String,
+        exp_unix: Int,
+        sig: String
+    ) -> tickets::TicketVerdict {
+        return self.gate.check_download(
+            ticket_id,
+            bucket,
+            key,
+            sha256,
+            backend,
+            node_id,
+            exp_unix,
+            sig,
+        );
+    }
+
+    /// Mark a ticket spent. Returns false when it had already been redeemed.
+    fn consume_ticket(ticket_id: String) -> Bool {
+        return self.gate.consume(ticket_id);
+    }
+
+    fn sign_commit(
+        ticket_id: String,
+        bucket: String,
+        key: String,
+        size: proto::ByteCount,
+        sha256: String,
+        content_type: String,
+        backend: proto::BackendKind,
+        node_id: String,
+        exp_unix: Int
+    ) -> String {
+        return self.gate.sign_commit(
+            ticket_id,
+            bucket,
+            key,
+            size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+        );
+    }
+
+    // ── Observability ─────────────────────────────────────────────────────────
+
+    fn node_ident() -> String {
+        return self.node_id;
+    }
+
+    fn gateway_base() -> String {
+        return self.gateway_url;
+    }
+
+    fn note_upload() {
+        self.uploads_completed = proto::ItemCount(Int(self.uploads_completed) + 1) or clamp;
+    }
+
+    fn note_download() {
+        self.downloads_completed = proto::ItemCount(Int(self.downloads_completed) + 1) or clamp;
+    }
+
+    fn queued_count() -> proto::ItemCount {
+        return proto::ItemCount(self.queue.len()) or clamp;
+    }
+
+    fn audit_count() -> proto::ItemCount {
+        return proto::ItemCount(self.audit.len()) or clamp;
+    }
+
+    fn stats() -> proto::NodeStats {
+        return proto::NodeStats {
+            node_id: self.node_id,
+            local_ok: self.local.healthy(),
+            mount_ok: self.mount.healthy(),
+            object_configured: self.object.configured(),
+            total_events: self.total_events,
+            put_events: self.put_events,
+            delete_events: self.delete_events,
+            queued_jobs: self.queued_count(),
+            used_tickets: self.gate.spent_count(),
+            uploads_completed: self.uploads_completed,
+            downloads_completed: self.downloads_completed,
+        };
+    }
+}
+
+// ── HTTP status helpers ───────────────────────────────────────────────────────
+
+fn json_response(status: Int, body: String) -> std::http::Response {
+    return std::http::Response {
+        status: status,
+        content_type: "application/json",
+        body: body,
+    };
+}
+
+fn json_error(status: Int, msg: String) -> std::http::Response {
+    return json_response(status, "{\"error\":\"" + std::json::escape_string(msg) + "\"}");
+}
+
+/// Map a `proto::DepotError` variant to its HTTP status + message.
+fn depot_status(e: proto::DepotError) -> (Int, String) {
+    return match e {
+        .NotFound(m) -> (404, m),
+        .Conflict(m) -> (409, m),
+        .Invalid(m) -> (400, m),
+        .QuotaExceeded(m) -> (422, m),
+        .BackendDown(m) -> (503, m),
+        .Internal(m) -> (500, m),
+    };
+}
+
+fn depot_error_response(e: proto::DepotError) -> std::http::Response {
+    let (status, msg) = depot_status(e);
+    return json_error(status, msg);
+}
+
+/// Map a ticket verdict to its HTTP status + message (`0` = accepted).
+fn verdict_status(v: tickets::TicketVerdict) -> (Int, String) {
+    return match v {
+        .Accepted -> (0, ""),
+        .BadSignature -> (403, "bad ticket signature"),
+        .Expired -> (410, "ticket expired"),
+        .AlreadySpent -> (410, "ticket already spent"),
+    };
+}
+
+// ── The node's HTTP surface ───────────────────────────────────────────────────
+
+@sealed
+locus NodeHttp {
+    params {
+        engine: NodeEngine = NodeEngine { };
+    }
+
+    @unbounded
+    fn handle(req: std::http::Request) -> std::http::Response {
+        let ctx = std::http::build_context(req);
+        if std::http::is_route(ctx, "GET", "/healthz") {
+            return json_response(
+                200,
+                "{\"ok\":true,\"service\":\"depot-node\",\"node_id\":\""
+                    + std::json::escape_string(self.engine.node_ident()) + "\"}",
+            );
+        }
+        if std::http::is_route(ctx, "GET", "/node/stats") {
+            return json_response(200, proto::NodeStats::api_encode(self.engine.stats()));
+        }
+        if std::http::is_route(ctx, "PUT", "/u/:ticket_id") {
+            return self.handle_upload(req, ctx);
+        }
+        if std::http::is_route(ctx, "GET", "/d/:ticket_id") {
+            return self.handle_download(req, ctx);
+        }
+        return json_error(404, "not found");
+    }
+
+    /// `PUT /u/:ticket_id` — redeem a one-time upload ticket.
+    fn handle_upload(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
+        let ticket_id = std::http::path_param(ctx.params, "ticket_id");
+        let bucket = std::http::query_param(ctx.params, "bucket");
+        let key = std::http::query_param(ctx.params, "key");
+        let size_raw = std::http::query_param(ctx.params, "size").parse_int() or - 1;
+        let size: proto::ByteCount = size_raw * 1B;
+        let sha256 = std::http::query_param(ctx.params, "sha256");
+        let content_type = std::http::query_param(ctx.params, "content_type");
+        let backend = proto::BackendKind::parse(std::http::query_param(ctx.params, "backend"));
+        let node_id = std::http::query_param(ctx.params, "node_id");
+        let exp_unix = std::http::query_param(ctx.params, "exp").parse_int() or - 1;
+        let sig = std::http::query_param(ctx.params, "sig");
+
+        if !self.engine.ticket_ready() {
+            return json_error(503, "ticket signer is not configured");
+        }
+        let verdict = self.engine.check_upload_ticket(
+            ticket_id,
+            bucket,
+            key,
+            size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+            sig,
+        );
+        let (vstatus, vmsg) = verdict_status(verdict);
+        if vstatus != 0 {
+            return json_error(vstatus, vmsg);
+        }
+        if !self.engine.backend_servable(backend) {
+            return json_error(503, "unsupported backend");
+        }
+        let body = req.body_bytes;
+        if len(body) * 1B != size {
+            return json_error(400, "body size does not match the ticket");
+        }
+        if proto::sha256_bytes_hex(body) != sha256 {
+            return json_error(400, "body sha256 does not match the ticket");
+        }
+        self.engine.write_blob(backend, bucket, key, body, content_type) or {
+            return depot_error_response(err);
+        };
+        if !self.engine.consume_ticket(ticket_id) {
+            return json_error(410, "ticket already spent");
+        }
+        let now = std::time::current();
+        let meta = proto::ObjectMeta {
+            id: proto::object_id(bucket, key),
+            bucket: bucket,
+            key: key,
+            size: size,
+            sha256: sha256,
+            content_type: content_type,
+            backend: backend,
+            node_id: node_id,
+            created_at: now,
+            updated_at: now,
+        };
+        let commit_sig = self.engine.sign_commit(
+            ticket_id,
+            bucket,
+            key,
+            size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+        );
+        let notice = proto::CommitNotice {
+            ticket_id: ticket_id,
+            bucket: bucket,
+            key: key,
+            size: size,
+            sha256: sha256,
+            content_type: content_type,
+            backend: backend,
+            node_id: node_id,
+            exp_unix: exp_unix,
+            sig: commit_sig,
+        };
+        if len(self.engine.gateway_base()) > 0 {
+            if !self.post_commit(notice) {
+                let _ = self.engine.remove_blob(backend, bucket, key);
+                return json_error(502, "gateway rejected the commit receipt");
+            }
+        }
+        self.engine.note_upload();
+        return json_response(200, proto::ObjectMeta::api_encode(meta));
+    }
+
+    /// `GET /d/:ticket_id` — redeem a one-time download ticket.
+    fn handle_download(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
+        let ticket_id = std::http::path_param(ctx.params, "ticket_id");
+        let bucket = std::http::query_param(ctx.params, "bucket");
+        let key = std::http::query_param(ctx.params, "key");
+        let sha256 = std::http::query_param(ctx.params, "sha256");
+        let backend = proto::BackendKind::parse(std::http::query_param(ctx.params, "backend"));
+        let node_id = std::http::query_param(ctx.params, "node_id");
+        let exp_unix = std::http::query_param(ctx.params, "exp").parse_int() or - 1;
+        let sig = std::http::query_param(ctx.params, "sig");
+
+        if !self.engine.ticket_ready() {
+            return json_error(503, "ticket signer is not configured");
+        }
+        let verdict = self.engine.check_download_ticket(
+            ticket_id,
+            bucket,
+            key,
+            sha256,
+            backend,
+            node_id,
+            exp_unix,
+            sig,
+        );
+        let (vstatus, vmsg) = verdict_status(verdict);
+        if vstatus != 0 {
+            return json_error(vstatus, vmsg);
+        }
+        let body = self.engine.read_blob(backend, bucket, key) or {
+            return depot_error_response(err);
+        };
+        if proto::sha256_bytes_hex(body) != sha256 {
+            return json_error(500, "stored blob sha256 mismatch");
+        }
+        if !self.engine.consume_ticket(ticket_id) {
+            return json_error(410, "ticket already spent");
+        }
+        self.engine.note_download();
+        return self.blob_response(req, "application/octet-stream", sha256, body);
+    }
+
+    /// `200` with the raw blob bytes and `ETag: "<sha256>"`. On a live connection
+    /// the response frame is written straight to the socket (`takeover_raw`) so a
+    /// NUL byte in the payload survives; an in-process `handle` call (no socket)
+    /// answers with the String view for text payloads.
+    fn blob_response(
+        req: std::http::Request,
+        content_type: String,
+        sha: String,
+        body: Bytes
+    ) -> std::http::Response {
+        if req.conn_fd < 0 {
+            return std::http::Response {
+                status: 200,
+                content_type: content_type,
+                headers: "ETag: \"" + sha + "\"",
+                body: std::str::from_bytes(body),
+            };
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\nContent-Length: "
+            + to_string(len(body)) + "\r\nETag: \"" + sha + "\"\r\nConnection: close\r\n\r\n";
+        let frame = std::bytes::concat(std::bytes::from_string(head), body);
+        std::io::tcp::send_fd(req.conn_fd, frame) or discard;
+        let _ = std::io::tcp::close_fd(req.conn_fd);
+        return std::http::Response { status: 0, body: "", takeover_raw: true };
+    }
+
+    /// Sign-and-POST the `CommitNotice` receipt to the gateway. Best-effort: a
+    /// non-2xx answer or a transport failure returns false and the caller rolls
+    /// the blob back.
+    fn post_commit(notice: proto::CommitNotice) -> Bool {
+        let url = self.engine.gateway_base() + "/api/commits";
+        let payload = proto::CommitNotice::api_encode(notice);
+        let resp = std::http::post(
+            url,
+            std::bytes::from_string(payload),
+            "application/json",
+        ) or { return false; };
+        return resp.status >= 200 && resp.status < 300;
+    }
+}

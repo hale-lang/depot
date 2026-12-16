@@ -1,0 +1,622 @@
+// nodestore/tests/nodestore_test.hl — storage-node engine + HTTP surface tests
+// (no ports, no sockets): binary blob round-trip across Local/Mount, exhaustive
+// BackendKind dispatch (incl. Other(name) -> BackendDown), bus handling for
+// "put"/"deleted" events (AuditRing + ReplicationQueue + blob purge), and the
+// NodeHttp routes: /healthz, /node/stats, PUT /u/:ticket_id (HMAC 403, expiry
+// 410, single-use 410, size/sha256 400, 200 committed meta) and
+// GET /d/:ticket_id (200 bytes + ETag, replay 410, missing 404).
+// Prints NOTHING to stdout on pass.
+
+import ".." as nodestore;
+import "../../proto" as proto;
+import "../../backends" as backends;
+import "../../tickets" as tickets;
+
+// ── Temp fixture (pid-isolated, cleaned up in dissolve) ──────────────────────
+
+locus Fixture {
+    params {
+        root: String = "";
+        key_file: String = "";
+    }
+
+    birth() {
+        self.root = "/tmp/depot-nodestore-test-" + to_string(std::process::pid());
+        mkdir_chain(self.root);
+        self.key_file = self.root + "/ticket.key";
+        std::io::fs::write_file(self.key_file, "depot-nodestore-test-secret-0123456789")
+        or discard;
+    }
+
+    fn path(sub: String) -> String {
+        return self.root + "/" + sub;
+    }
+
+    dissolve() {
+        purge_files(self.root);
+        std::process::run("/bin/rm -rf " + self.root) or discard;
+    }
+}
+
+fn mkdir_chain(dir: String) {
+    let mut cur = "";
+    let mut first = true;
+    for seg in dir.split("/") {
+        if first && len(seg) == 0 {
+            cur = "/";
+            first = false;
+            continue;
+        }
+        first = false;
+        if len(seg) == 0 {
+            continue;
+        }
+        cur = if len(cur) == 0 || cur == "/" { cur + seg } else { cur + "/" + seg };
+        std::io::fs::mkdir(cur) or discard;
+    }
+}
+
+fn purge_files(dir: String) {
+    let n = std::io::fs::list_dir_count(dir) or 0;
+    for i in 0..n {
+        let name = std::io::fs::list_dir_at(dir, i) or "";
+        if len(name) == 0 {
+            continue;
+        }
+        let full = dir + "/" + name;
+        let kids = std::io::fs::list_dir_count(full) or 0;
+        if kids == 0 {
+            std::io::fs::unlink(full) or discard;
+        } else {
+            purge_files(full);
+        }
+    }
+}
+
+fn kind_of(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(_) -> "not_found",
+        .Conflict(_) -> "conflict",
+        .Invalid(_) -> "invalid",
+        .QuotaExceeded(_) -> "quota_exceeded",
+        .BackendDown(_) -> "backend_down",
+        .Internal(_) -> "internal",
+    };
+}
+
+/// A binary payload that cannot survive a NUL-terminated String path: `a`, NUL, `b`, 0xFF.
+fn nul_payload() -> Bytes {
+    let mut b = std::bytes::from_string("a");
+    b = std::bytes::concat(b, std::bytes::from_int(0));
+    b = std::bytes::concat(b, std::bytes::from_string("b"));
+    b = std::bytes::concat(b, std::bytes::from_int(255));
+    return b;
+}
+
+/// A `proto::ObjectEvent` for a bus delivery test.
+fn ev(
+    bucket: String,
+    key: String,
+    kind: String,
+    backend: proto::BackendKind
+) -> proto::ObjectEvent {
+    return proto::ObjectEvent {
+        bucket: bucket,
+        key: key,
+        kind: kind,
+        backend: backend,
+        size: 4B,
+        sha256: proto::sha256_bytes_hex(nul_payload()),
+        priority: 5,
+        target_delay: 5s,
+    };
+}
+
+/// Parse the path+query half of a signed ticket URL.
+fn url_path(url: String) -> String {
+    let u = std::http::parse_url(url) or raise;
+    return u.path;
+}
+
+/// Build the upload request for a signed ticket URL with `payload` as its body.
+fn put_req(path: String, payload: Bytes) -> std::http::Request {
+    return std::http::Request { method: "PUT", path: path, body_bytes: payload };
+}
+
+fn get_req(path: String) -> std::http::Request {
+    return std::http::Request { method: "GET", path: path };
+}
+
+/// The error variant tag of a `write_blob` call (or `"ok:<sha-len>"`).
+fn write_blob_tag(
+    e: nodestore::NodeEngine,
+    kind: proto::BackendKind,
+    bucket: String,
+    key: String,
+    data: Bytes
+) -> String {
+    let sha = e.write_blob(kind, bucket, key, data, "text/plain") or { return kind_of(err); };
+    return f"ok:{len(sha)}";
+}
+
+/// Flip one nibble of a 64-hex signature so the HMAC no longer matches.
+fn flip_sig(sig: String) -> String {
+    let mut out = sig[0..63];
+    out += if sig[63..64] == "0" { "1" } else { "0" };
+    return out;
+}
+
+/// The JSON field value of `field` inside a JSON object body.
+fn field_of(body: String, field: String) -> String {
+    return std::json::find_string_field(body, field);
+}
+
+fn main() {
+    let fx = Fixture { };
+    let local_root = fx.path("local");
+    let mount_root = fx.path("mount");
+    mkdir_chain(local_root);
+    mkdir_chain(mount_root);
+    std::io::fs::write_file(mount_root + "/.depot-mounted", "1") or raise;
+
+    let signer = tickets::TicketSigner {
+        signer: std::secret::Signer { key_file: fx.key_file },
+    };
+    std::test::assert(signer.ready(), "test signer is ready");
+
+    let payload = nul_payload();
+    let sha = proto::sha256_bytes_hex(payload);
+    let size: proto::ByteCount = len(payload) * 1B;
+    std::test::assert_eq_int(len(payload), 4, "binary payload is 4 bytes");
+    let node_id = "node-test";
+    let exp = std::time::unix(std::time::current()) + 300;
+
+    // ── Engine: exhaustive BackendKind blob I/O (binary-safe) ─────────────────
+    let engine = nodestore::NodeEngine {
+        local: backends::LocalBackend { root_dir: local_root },
+        mount: backends::MountBackend { mount_dir: mount_root },
+        gate: tickets::TicketGate {
+            signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: fx.key_file } },
+        },
+        node_id: node_id,
+        gateway_url: "",
+    };
+
+    std::test::assert_eq_str(
+        engine.write_blob(proto::BackendKind::Local, "logs", "bin/a.dat", payload, "text/plain")
+        or "err",
+        sha,
+        "local write_blob returns the raw-bytes sha256",
+    );
+    let lback = engine.read_blob(proto::BackendKind::Local, "logs", "bin/a.dat") or raise;
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(lback),
+        sha,
+        "local read_blob returns the exact bytes",
+    );
+    std::test::assert_eq_str(
+        engine.write_blob(proto::BackendKind::Mount, "media", "bin/b.dat", payload, "text/plain")
+        or "err",
+        sha,
+        "mount write_blob returns the raw-bytes sha256",
+    );
+    let mback = engine.read_blob(proto::BackendKind::Mount, "media", "bin/b.dat") or raise;
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(mback),
+        sha,
+        "mount read_blob returns the exact bytes",
+    );
+
+    // ObjectBackend is unconfigured -> BackendDown (fail closed).
+    std::test::assert_eq_str(
+        write_blob_tag(engine, proto::BackendKind::Object, "logs", "x", payload),
+        "backend_down",
+        "object write_blob unconfigured -> BackendDown",
+    );
+
+    // BackendKind::Other(name) is refused by the exhaustive dispatch.
+    std::test::assert_eq_str(
+        write_blob_tag(engine, proto::BackendKind::parse("azureblob"), "logs", "x", payload),
+        "backend_down",
+        "Other(name) write_blob -> BackendDown",
+    );
+    std::test::assert(
+        !engine.backend_servable(proto::BackendKind::parse("azureblob")),
+        "Other(name) is not servable",
+    );
+    std::test::assert(engine.backend_servable(proto::BackendKind::Local), "Local is servable");
+
+    // ── Engine: bus handling ("put" -> audit + queue; "deleted" -> purge) ─────
+    std::test::assert_eq_int(Int(engine.audit_count()), 0, "audit starts empty");
+    std::test::assert_eq_int(Int(engine.queued_count()), 0, "queue starts empty");
+
+    engine.on_object(ev("logs", "bin/a.dat", "put", proto::BackendKind::Local));
+    let st1 = engine.stats();
+    std::test::assert_eq_int(Int(st1.total_events), 1, "one event recorded");
+    std::test::assert_eq_int(Int(st1.put_events), 1, "put event counted");
+    std::test::assert_eq_int(Int(st1.delete_events), 0, "no delete events yet");
+    std::test::assert_eq_int(Int(st1.queued_jobs), 1, "put event queued for replication");
+    std::test::assert_eq_int(Int(engine.audit_count()), 1, "audit ring holds the event");
+    std::test::assert_eq_int(Int(st1.used_tickets), 0, "no tickets spent yet");
+
+    // "deleted" for the local backend purges the blob (exhaustive match).
+    std::test::assert(
+        std::io::fs::file_exists(local_root + "/logs/bin/a.dat"),
+        "local blob exists before the deleted event",
+    );
+    engine.on_object(ev("logs", "bin/a.dat", "deleted", proto::BackendKind::Local));
+    let st2 = engine.stats();
+    std::test::assert_eq_int(Int(st2.delete_events), 1, "delete event counted");
+    std::test::assert_eq_int(Int(st2.total_events), 2, "two events recorded");
+    std::test::assert(
+        !std::io::fs::file_exists(local_root + "/logs/bin/a.dat"),
+        "local blob purged by the deleted event",
+    );
+    std::test::assert_eq_int(Int(st2.queued_jobs), 1, "deleted events are not queued");
+
+    // "deleted" for the mount backend purges its blob too.
+    engine.on_object(ev("media", "bin/b.dat", "deleted", proto::BackendKind::Mount));
+    std::test::assert(
+        !std::io::fs::file_exists(mount_root + "/media/bin/b.dat"),
+        "mount blob purged by the deleted event",
+    );
+
+    // A "deleted" for an unknown backend never crashes and purges nothing.
+    engine.on_object(ev("logs", "x", "deleted", proto::BackendKind::parse("azureblob")));
+    std::test::assert_eq_int(
+        Int(engine.stats().delete_events),
+        3,
+        "Other(name) deleted event still counted",
+    );
+
+    // ── NodeHttp: routes over a shared engine ────────────────────────────────
+    let http = nodestore::NodeHttp {
+        engine: nodestore::NodeEngine {
+            local: backends::LocalBackend { root_dir: local_root },
+            mount: backends::MountBackend { mount_dir: mount_root },
+            gate: tickets::TicketGate {
+                signer: tickets::TicketSigner {
+                    signer: std::secret::Signer { key_file: fx.key_file },
+                },
+            },
+            node_id: node_id,
+            gateway_url: "",
+        },
+    };
+
+    let health = http.handle(get_req("/healthz"));
+    std::test::assert_eq_int(health.status, 200, "GET /healthz -> 200");
+    std::test::assert(std::str::contains(health.body, "\"ok\":true"), "healthz reports ok");
+    std::test::assert(
+        std::str::contains(health.body, "\"service\":\"depot-node\""),
+        "healthz names the service",
+    );
+    std::test::assert(
+        std::str::contains(health.body, "\"node_id\":\"" + node_id + "\""),
+        "healthz reports the node id",
+    );
+
+    let stats_resp = http.handle(get_req("/node/stats"));
+    std::test::assert_eq_int(stats_resp.status, 200, "GET /node/stats -> 200");
+    std::test::assert(
+        std::str::contains(stats_resp.body, "\"local_ok\":true"),
+        "stats reports local_ok",
+    );
+    std::test::assert(
+        std::str::contains(stats_resp.body, "\"mount_ok\":true"),
+        "stats reports mount_ok",
+    );
+    std::test::assert(
+        std::str::contains(stats_resp.body, "\"object_configured\":false"),
+        "stats reports object_configured=false",
+    );
+
+    let unknown = http.handle(get_req("/nope"));
+    std::test::assert_eq_int(unknown.status, 404, "unknown path -> 404");
+
+    // ── PUT /u/:ticket_id — one-time presigned upload ────────────────────────
+    let ticket_id = "up-node-test-1";
+    let bucket = "media";
+    let key = "docs/blob.bin";
+    let ctype = "application/octet-stream";
+    let backend = proto::BackendKind::Local;
+    let up_sig = signer.sign_upload(
+        ticket_id,
+        bucket,
+        key,
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+    );
+    let up_url = signer.upload_url(
+        "http://127.0.0.1:8096",
+        ticket_id,
+        bucket,
+        key,
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        up_sig,
+    );
+    let up_path = url_path(up_url);
+    std::test::assert(
+        std::str::contains(up_path, "&key=docs%2Fblob.bin"),
+        "upload URL query-encodes the key",
+    );
+
+    // Tampered signature -> 403 (checked before any state change).
+    let bad_sig_url = signer.upload_url(
+        "http://127.0.0.1:8096",
+        ticket_id,
+        bucket,
+        key,
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        flip_sig(up_sig),
+    );
+    let bad_sig_resp = http.handle(put_req(url_path(bad_sig_url), payload));
+    std::test::assert_eq_int(bad_sig_resp.status, 403, "tampered upload sig -> 403");
+
+    // Wrong size -> 400.
+    let wrong_size_resp = http.handle(put_req(up_path, std::bytes::from_string("toolong")));
+    std::test::assert_eq_int(wrong_size_resp.status, 400, "wrong body size -> 400");
+
+    // Wrong sha256 (same size) -> 400.
+    let wrong_sha_resp = http.handle(put_req(up_path, std::bytes::from_string("abcd")));
+    std::test::assert_eq_int(wrong_sha_resp.status, 400, "wrong body sha256 -> 400");
+
+    // None of the rejected attempts spent the ticket or wrote a blob.
+    std::test::assert(
+        !std::io::fs::file_exists(local_root + "/media/docs/blob.bin"),
+        "rejected uploads wrote no blob",
+    );
+
+    // The real upload succeeds and returns the committed ObjectMeta JSON.
+    let ok_resp = http.handle(put_req(up_path, payload));
+    std::test::assert_eq_int(ok_resp.status, 200, "valid upload -> 200");
+    std::test::assert_eq_str(field_of(ok_resp.body, "bucket"), bucket, "meta carries bucket");
+    std::test::assert_eq_str(field_of(ok_resp.body, "key"), key, "meta carries key");
+    std::test::assert_eq_str(field_of(ok_resp.body, "sha256"), sha, "meta carries sha256");
+    std::test::assert_eq_str(field_of(ok_resp.body, "node_id"), node_id, "meta carries node_id");
+    std::test::assert(
+        std::str::contains(ok_resp.body, "\"size\":4"),
+        "meta carries the byte size",
+    );
+    let stored = std::io::fs::read_bytes(local_root + "/media/docs/blob.bin") or raise;
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(stored),
+        sha,
+        "the blob on disk matches the ticket sha256",
+    );
+
+    // Replaying the same upload ticket -> 410 (single-use).
+    let replay_resp = http.handle(put_req(up_path, payload));
+    std::test::assert_eq_int(replay_resp.status, 410, "upload replay -> 410");
+
+    // Expired upload ticket -> 410 (signed with an expiry in the past).
+    let past_exp = std::time::unix(std::time::current()) - 10;
+    let old_tid = "up-node-test-old";
+    let old_sig = signer.sign_upload(
+        old_tid,
+        bucket,
+        "docs/old.bin",
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        past_exp,
+    );
+    let old_url = signer.upload_url(
+        "http://127.0.0.1:8096",
+        old_tid,
+        bucket,
+        "docs/old.bin",
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        past_exp,
+        old_sig,
+    );
+    let old_resp = http.handle(put_req(url_path(old_url), payload));
+    std::test::assert_eq_int(old_resp.status, 410, "expired upload ticket -> 410");
+
+    // The stats route now reports one completed upload and one spent ticket.
+    let stats_after = http.handle(get_req("/node/stats"));
+    std::test::assert(
+        std::str::contains(stats_after.body, "\"uploads_completed\":1"),
+        "stats reports uploads_completed=1",
+    );
+    std::test::assert(
+        std::str::contains(stats_after.body, "\"used_tickets\":1"),
+        "stats reports used_tickets=1",
+    );
+
+    // ── GET /d/:ticket_id — one-time presigned download ──────────────────────
+    let dl_tid = "dl-node-test-1";
+    let dl_sig = signer.sign_download(dl_tid, bucket, key, sha, backend, node_id, exp);
+    let dl_url = signer.download_url(
+        "http://127.0.0.1:8096",
+        dl_tid,
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+        dl_sig,
+    );
+    let dl_path = url_path(dl_url);
+
+    // Tampered download sig -> 403.
+    let bad_dl_url = signer.download_url(
+        "http://127.0.0.1:8096",
+        dl_tid,
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+        flip_sig(dl_sig),
+    );
+    let bad_dl_resp = http.handle(get_req(url_path(bad_dl_url)));
+    std::test::assert_eq_int(bad_dl_resp.status, 403, "tampered download sig -> 403");
+
+    // The real download returns 200 with the ETag header. (The in-process
+    // `handle` answer carries the NUL-terminated String view; the live server
+    // writes the raw frame through `takeover_raw` so the binary payload survives.)
+    let dl_resp = http.handle(get_req(dl_path));
+    std::test::assert_eq_int(dl_resp.status, 200, "valid download -> 200");
+    std::test::assert(
+        std::str::contains(dl_resp.headers, "ETag: \"" + sha + "\""),
+        "download carries the sha256 ETag",
+    );
+    std::test::assert_eq_str(
+        dl_resp.content_type,
+        "application/octet-stream",
+        "download serves the object content type",
+    );
+
+    // Replaying the download ticket -> 410 (single-use).
+    let dl_replay = http.handle(get_req(dl_path));
+    std::test::assert_eq_int(dl_replay.status, 410, "download replay -> 410");
+
+    // A text object round-trips byte-for-byte through the in-process surface.
+    let text = "hello depot";
+    let text_sha = proto::sha256_hex(text);
+    let text_size: proto::ByteCount = len(text) * 1B;
+    let t_tid = "up-node-test-text";
+    let t_sig = signer.sign_upload(
+        t_tid,
+        bucket,
+        "docs/hello.txt",
+        text_size,
+        text_sha,
+        "text/plain",
+        backend,
+        node_id,
+        exp,
+    );
+    let t_url = signer.upload_url(
+        "http://127.0.0.1:8096",
+        t_tid,
+        bucket,
+        "docs/hello.txt",
+        text_size,
+        text_sha,
+        "text/plain",
+        backend,
+        node_id,
+        exp,
+        t_sig,
+    );
+    let t_up = http.handle(put_req(url_path(t_url), std::bytes::from_string(text)));
+    std::test::assert_eq_int(t_up.status, 200, "text upload -> 200");
+    let td_tid = "dl-node-test-text";
+    let td_sig = signer.sign_download(
+        td_tid,
+        bucket,
+        "docs/hello.txt",
+        text_sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let td_url = signer.download_url(
+        "http://127.0.0.1:8096",
+        td_tid,
+        bucket,
+        "docs/hello.txt",
+        text_sha,
+        backend,
+        node_id,
+        exp,
+        td_sig,
+    );
+    let td_resp = http.handle(get_req(url_path(td_url)));
+    std::test::assert_eq_int(td_resp.status, 200, "text download -> 200");
+    std::test::assert_eq_str(td_resp.body, text, "text download returns the exact bytes");
+    std::test::assert(
+        std::str::contains(td_resp.headers, "ETag: \"" + text_sha + "\""),
+        "text download carries the sha256 ETag",
+    );
+
+    // A download ticket for a missing blob -> 404.
+    let miss_tid = "dl-node-test-miss";
+    let miss_sha = proto::sha256_bytes_hex(payload);
+    let miss_sig = signer.sign_download(
+        miss_tid,
+        bucket,
+        "docs/gone.bin",
+        miss_sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let miss_url = signer.download_url(
+        "http://127.0.0.1:8096",
+        miss_tid,
+        bucket,
+        "docs/gone.bin",
+        miss_sha,
+        backend,
+        node_id,
+        exp,
+        miss_sig,
+    );
+    let miss_resp = http.handle(get_req(url_path(miss_url)));
+    std::test::assert_eq_int(miss_resp.status, 404, "download of a missing blob -> 404");
+
+    // Download on an unmounted share -> 503 BackendDown.
+    std::io::fs::unlink(mount_root + "/.depot-mounted") or raise;
+    let m_tid = "dl-node-test-mount";
+    let m_sig = signer.sign_download(
+        m_tid,
+        "media",
+        "bin/absent.dat",
+        miss_sha,
+        proto::BackendKind::Mount,
+        node_id,
+        exp,
+    );
+    let m_url = signer.download_url(
+        "http://127.0.0.1:8096",
+        m_tid,
+        "media",
+        "bin/absent.dat",
+        miss_sha,
+        proto::BackendKind::Mount,
+        node_id,
+        exp,
+        m_sig,
+    );
+    let m_resp = http.handle(get_req(url_path(m_url)));
+    std::test::assert_eq_int(m_resp.status, 503, "download from an unmounted share -> 503");
+
+    // The download counter advanced for the two successful downloads.
+    let stats_end = http.handle(get_req("/node/stats"));
+    std::test::assert(
+        std::str::contains(stats_end.body, "\"downloads_completed\":2"),
+        "stats reports downloads_completed=2",
+    );
+
+    // A node with no configured signer fails closed on the transfer routes.
+    let unconfigured = nodestore::NodeHttp { };
+    let closed = unconfigured.handle(put_req(up_path, payload));
+    std::test::assert_eq_int(closed.status, 503, "unconfigured signer fails closed -> 503");
+
+    std::test::assert(std::io::fs::file_exists(fx.root), "fixture root exists before dissolve");
+}

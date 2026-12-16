@@ -153,6 +153,62 @@ fn object_remove_kind(b: backends::ObjectBackend, bucket: String, key: String) -
     return "ok";
 }
 
+fn local_put_bytes_kind(
+    b: backends::LocalBackend,
+    bucket: String,
+    key: String,
+    data: Bytes
+) -> String {
+    let sha = b.put_bytes(bucket, key, data) or { return kind_of(err); };
+    return f"ok:{len(sha)}";
+}
+
+fn local_get_bytes_kind(b: backends::LocalBackend, bucket: String, key: String) -> String {
+    let v = b.get_bytes(bucket, key) or { return kind_of(err); };
+    return f"ok:{len(v)}";
+}
+
+fn mount_put_bytes_kind(
+    b: backends::MountBackend,
+    bucket: String,
+    key: String,
+    data: Bytes
+) -> String {
+    let sha = b.put_bytes(bucket, key, data) or { return kind_of(err); };
+    return f"ok:{len(sha)}";
+}
+
+fn mount_get_bytes_kind(b: backends::MountBackend, bucket: String, key: String) -> String {
+    let v = b.get_bytes(bucket, key) or { return kind_of(err); };
+    return f"ok:{len(v)}";
+}
+
+fn object_put_bytes_kind(
+    b: backends::ObjectBackend,
+    bucket: String,
+    key: String,
+    data: Bytes
+) -> String {
+    let sha = b.put_bytes(bucket, key, data, "application/octet-stream") or {
+        return kind_of(err);
+    };
+    return f"ok:{len(sha)}";
+}
+
+fn object_get_bytes_kind(b: backends::ObjectBackend, bucket: String, key: String) -> String {
+    let v = b.get_bytes(bucket, key) or { return kind_of(err); };
+    return f"ok:{len(v)}";
+}
+
+/// A binary payload that cannot survive a NUL-terminated String path: `a`, NUL, `b`, 0xFF.
+fn nul_payload() -> Bytes {
+    let mut b = std::bytes::from_string("a");
+    b = std::bytes::concat(b, std::bytes::from_int(0));
+    b = std::bytes::concat(b, std::bytes::from_string("b"));
+    b = std::bytes::concat(b, std::bytes::from_int(255));
+    return b;
+}
+
 fn main() {
     let fx = Fixture { };
     let local_root = fx.path("local");
@@ -244,6 +300,42 @@ fn main() {
         "local remove missing is NotFound",
     );
 
+    // ── Binary-safe put_bytes / get_bytes: NUL bytes survive the round-trip ──
+    let raw = nul_payload();
+    let raw_sha = proto::sha256_bytes_hex(raw);
+    std::test::assert_eq_int(len(raw), 4, "binary payload is 4 bytes");
+
+    let bsha = local.put_bytes("logs", "bin/blob.dat", raw) or raise;
+    std::test::assert_eq_str(bsha, raw_sha, "local put_bytes returns sha256 of raw bytes");
+    let bback = local.get_bytes("logs", "bin/blob.dat") or raise;
+    std::test::assert_eq_int(len(bback), 4, "local get_bytes returns all 4 bytes");
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(bback),
+        raw_sha,
+        "local get_bytes returns the exact bytes",
+    );
+    let bsz = local.head_size("logs", "bin/blob.dat") or - 1B;
+    std::test::assert(bsz == 4B, "local head_size agrees with put_bytes");
+    // The String path cannot carry the NUL: the byte path is the only faithful one.
+    let sv = std::str::bytes_view("ab");
+    std::test::assert_eq_int(sv.n, 2, "string view is 2 bytes");
+    std::test::assert_eq_str(
+        local_get_bytes_kind(local, "logs", "nope.dat"),
+        "not_found",
+        "local get_bytes missing -> NotFound",
+    );
+    std::test::assert_eq_str(
+        local_put_bytes_kind(local, "logs", "../x", raw),
+        "invalid",
+        "local put_bytes rejects traversal key",
+    );
+    local.remove("logs", "bin/blob.dat") or raise;
+    std::test::assert_eq_str(
+        local_get_bytes_kind(local, "logs", "bin/blob.dat"),
+        "not_found",
+        "local get_bytes after remove -> NotFound",
+    );
+
     // ── MountBackend: UNMOUNTED (no sentinel) -> BackendDown on EVERY op ─────
     let mount_down = backends::MountBackend { mount_dir: mount_root };
     std::test::assert(!mount_down.healthy(), "mount without sentinel is unhealthy");
@@ -315,6 +407,31 @@ fn main() {
         "mount second put",
     );
 
+    // Binary-safe same-mount staging: put_bytes / get_bytes round-trip raw bytes.
+    let mbsha = mount.put_bytes("media", "2026/raw.bin", raw) or raise;
+    std::test::assert_eq_str(mbsha, raw_sha, "mount put_bytes digest of raw bytes");
+    let mbback = mount.get_bytes("media", "2026/raw.bin") or raise;
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(mbback),
+        raw_sha,
+        "mount get_bytes returns the exact bytes",
+    );
+    std::test::assert(
+        std::io::fs::file_exists(mount_root + "/.staging"),
+        "mount put_bytes stages inside the mount",
+    );
+    std::test::assert_eq_str(
+        mount_get_bytes_kind(mount, "media", "2026/missing.bin"),
+        "not_found",
+        "mount get_bytes missing -> NotFound",
+    );
+    std::test::assert_eq_str(
+        mount_put_bytes_kind(mount, "media", "../x", raw),
+        "invalid",
+        "mount put_bytes rejects traversal key",
+    );
+    mount.remove("media", "2026/raw.bin") or raise;
+
     mount.remove("media", "2026/pic.jpg") or raise;
     std::test::assert(
         !std::io::fs::file_exists(mount_root + "/media/2026/pic.jpg"),
@@ -360,6 +477,19 @@ fn main() {
         "object unconfigured remove -> BackendDown",
     );
 
+    // Binary-safe ObjectBackend paths fail closed when unconfigured and still
+    // validate the key before any wire attempt when configured.
+    std::test::assert_eq_str(
+        object_put_bytes_kind(object, "logs", "k.bin", raw),
+        "backend_down",
+        "object unconfigured put_bytes -> BackendDown",
+    );
+    std::test::assert_eq_str(
+        object_get_bytes_kind(object, "logs", "k.bin"),
+        "backend_down",
+        "object unconfigured get_bytes -> BackendDown",
+    );
+
     // configured() needs BOTH endpoint and access_key_id.
     let object_half = backends::ObjectBackend { endpoint: "https://s3.example.com" };
     std::test::assert(!object_half.configured(), "object needs access_key_id too");
@@ -374,6 +504,16 @@ fn main() {
         object_put_kind(object_full, "logs", "../x", "y"),
         "invalid",
         "object rejects traversal key",
+    );
+    std::test::assert_eq_str(
+        object_put_bytes_kind(object_full, "logs", "../x", raw),
+        "invalid",
+        "object put_bytes rejects traversal key",
+    );
+    std::test::assert_eq_str(
+        object_get_bytes_kind(object_full, "logs", "../x"),
+        "invalid",
+        "object get_bytes rejects traversal key",
     );
 
     // ── BackendKind consumption: every driver names its kind; the signing

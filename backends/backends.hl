@@ -118,6 +118,45 @@ locus LocalBackend {
         );
     }
 
+    /// Binary-safe atomic write: raw `Bytes` via `write_bytes`, then `rename`.
+    /// Returns the lowercase hex SHA-256 of the written bytes.
+    fn put_bytes(bucket: String, key: String, data: Bytes) -> String fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        mkdir_all(self.obj_dir(bucket, key));
+        let full = self.obj_path(bucket, key);
+        let tmp = full + "." + to_string(std::process::pid()) + ".tmp";
+        std::io::fs::write_bytes(tmp, data) or fail proto::DepotError::Internal(
+            "local write failed",
+        );
+        std::io::fs::rename(tmp, full) or {
+            std::io::fs::unlink(tmp) or discard;
+            fail proto::DepotError::Internal("local rename failed");
+        };
+        return proto::sha256_bytes_hex(data);
+    }
+
+    /// Binary-safe read: raw `Bytes` via `read_bytes` (NUL bytes survive intact).
+    fn get_bytes(bucket: String, key: String) -> Bytes fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on local fs");
+        }
+        return std::io::fs::read_bytes(full) or fail proto::DepotError::Internal(
+            "local read failed",
+        );
+    }
+
     fn head_size(bucket: String, key: String) -> proto::ByteCount fallible(proto::DepotError) {
         if !proto::validate_bucket_name(bucket) {
             fail proto::DepotError::Invalid("invalid bucket name");
@@ -232,6 +271,41 @@ locus MountBackend {
             fail proto::DepotError::NotFound("object not found on mount");
         }
         return std::io::fs::read_file(full) or fail proto::DepotError::Internal(
+            "mount read failed",
+        );
+    }
+
+    /// Binary-safe same-mount staging: raw `Bytes` via `write_bytes`, renamed
+    /// onto `<mount>/<bucket>/<key>` — never across filesystems.
+    fn put_bytes(bucket: String, key: String, data: Bytes) -> String fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let staging = self.mount_dir + "/.staging";
+        mkdir_all(staging);
+        self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
+        let tmp = staging + "/" + to_string(std::process::pid()) + "-" + to_string(Int(self.seq))
+            + ".tmp";
+        std::io::fs::write_bytes(tmp, data) or fail proto::DepotError::Internal(
+            "mount staging write failed",
+        );
+        mkdir_all(self.obj_dir(bucket, key));
+        let full = self.obj_path(bucket, key);
+        std::io::fs::rename(tmp, full) or {
+            std::io::fs::unlink(tmp) or discard;
+            fail proto::DepotError::Internal("mount rename failed");
+        };
+        return proto::sha256_bytes_hex(data);
+    }
+
+    /// Binary-safe read: raw `Bytes` via `read_bytes`.
+    fn get_bytes(bucket: String, key: String) -> Bytes fallible(proto::DepotError) {
+        self.ensure_mounted() or raise;
+        self.check_key(bucket, key) or raise;
+        let full = self.obj_path(bucket, key);
+        if !std::io::fs::file_exists(full) {
+            fail proto::DepotError::NotFound("object not found on mount");
+        }
+        return std::io::fs::read_bytes(full) or fail proto::DepotError::Internal(
             "mount read failed",
         );
     }
@@ -501,6 +575,140 @@ locus ObjectBackend {
             );
         }
         return payload_sha;
+    }
+
+    /// Signed binary PUT: raw `Bytes` body (NUL-safe), signed over the exact
+    /// byte payload. Returns the lowercase hex SHA-256 of the written bytes.
+    fn put_bytes(
+        bucket: String,
+        key: String,
+        data: Bytes,
+        content_type: String
+    ) -> String fallible(proto::DepotError) {
+        if !self.configured() {
+            fail proto::DepotError::BackendDown("object backend not configured");
+        }
+        self.check_key(bucket, key) or raise;
+        let path = "/" + bucket + "/" + key;
+        let url = self.endpoint_url(path) or raise;
+        let host = self.host_header(url);
+        let enc_path = uri_encode_path(path);
+        let payload_sha = proto::sha256_bytes_hex(data);
+        let (amz_date, stamp) = sigv4_now();
+        let (signed, scope, to_sign) = sigv4_parts(
+            "PUT",
+            host,
+            enc_path,
+            "",
+            payload_sha,
+            amz_date,
+            stamp,
+            self.region,
+        );
+        let resp = std::http::request(std::http::ClientRequest {
+            method: "PUT",
+            url: url,
+            headers: "Content-Type: " + content_type + "\r\n"
+                + "x-amz-date: " + amz_date + "\r\n"
+                + "x-amz-content-sha256: " + payload_sha + "\r\n"
+                + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
+                + ", SignedHeaders=" + signed
+                + ", Signature="
+                + std::hex::encode(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::bytes::from_string(
+                                            "AWS4" + self.secret.reveal_text(),
+                                        ),
+                                        std::bytes::from_string(stamp),
+                                    ),
+                                    std::bytes::from_string(self.region),
+                                ),
+                                std::bytes::from_string("s3"),
+                            ),
+                            std::bytes::from_string("aws4_request"),
+                        ),
+                        std::bytes::from_string(to_sign),
+                    ),
+                ),
+            body: data,
+            follow_redirects: 0,
+            ca_file: "",
+        }) or fail proto::DepotError::BackendDown("object put failed");
+        if resp.status < 200 || resp.status >= 300 {
+            fail proto::DepotError::BackendDown(
+                "object put rejected with status " + to_string(resp.status),
+            );
+        }
+        return payload_sha;
+    }
+
+    /// Signed binary GET: returns the raw `Bytes` body intact.
+    fn get_bytes(bucket: String, key: String) -> Bytes fallible(proto::DepotError) {
+        if !self.configured() {
+            fail proto::DepotError::BackendDown("object backend not configured");
+        }
+        self.check_key(bucket, key) or raise;
+        let path = "/" + bucket + "/" + key;
+        let url = self.endpoint_url(path) or raise;
+        let host = self.host_header(url);
+        let enc_path = uri_encode_path(path);
+        let payload_sha = proto::sha256_hex("");
+        let (amz_date, stamp) = sigv4_now();
+        let (signed, scope, to_sign) = sigv4_parts(
+            "GET",
+            host,
+            enc_path,
+            "",
+            payload_sha,
+            amz_date,
+            stamp,
+            self.region,
+        );
+        let resp = std::http::request(std::http::ClientRequest {
+            method: "GET",
+            url: url,
+            headers: "x-amz-date: " + amz_date + "\r\n"
+                + "x-amz-content-sha256: " + payload_sha + "\r\n"
+                + "Authorization: AWS4-HMAC-SHA256 Credential=" + self.access_key_id + "/" + scope
+                + ", SignedHeaders=" + signed
+                + ", Signature="
+                + std::hex::encode(
+                    std::crypto::hmac_sha256(
+                        std::crypto::hmac_sha256(
+                            std::crypto::hmac_sha256(
+                                std::crypto::hmac_sha256(
+                                    std::crypto::hmac_sha256(
+                                        std::bytes::from_string(
+                                            "AWS4" + self.secret.reveal_text(),
+                                        ),
+                                        std::bytes::from_string(stamp),
+                                    ),
+                                    std::bytes::from_string(self.region),
+                                ),
+                                std::bytes::from_string("s3"),
+                            ),
+                            std::bytes::from_string("aws4_request"),
+                        ),
+                        std::bytes::from_string(to_sign),
+                    ),
+                ),
+            body: std::bytes::from_string(""),
+            follow_redirects: 0,
+            ca_file: "",
+        }) or fail proto::DepotError::BackendDown("object get failed");
+        if resp.status == 404 {
+            fail proto::DepotError::NotFound("object not found on object backend");
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            fail proto::DepotError::BackendDown(
+                "object get rejected with status " + to_string(resp.status),
+            );
+        }
+        return resp.body;
     }
 
     /// Signed GET.

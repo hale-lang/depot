@@ -1,0 +1,102 @@
+// Layer 2 — Binary #2: `main locus StorageNode` (the per-host storage node that
+// absorbs the former `replicator/`).
+//
+// Closes the node's app graph: adopts the shared `DepotNodeLaw`, proves the
+// compiler claims (sealing, node-subscribes-to-ObjectChanged, local/mount drivers
+// never touch secrets, the node never publishes object events), serves
+// `nodestore::NodeHttp` through `std::http::Server` on port 8096, and binds
+// `proto::ObjectChanged` to the unix bus socket the node CREATES (the node starts
+// first, the gateway attaches second).
+//
+// The node holds the blobs: it owns the three storage drivers, redeems the
+// gateway's one-time presigned upload/download tickets exactly once, and reports
+// a signed `CommitNotice` receipt back to the gateway.
+//
+// Placement law: the node's engine and its HTTP handler both touch blocking
+// `std::io::fs` (the storage drivers), so they ride the plain
+// `cooperative(pool = work)` pool — NO `where async_io` (which forbids blocking
+// calls reachable from the locus).
+
+import "../proto" as proto;
+import "../policy" as policy;
+import "../backends" as backends;
+import "../tickets" as tickets;
+import "../nodestore" as nodestore;
+
+// ── Local role-group bindings for the shared `policy/law.hl` constitution ─────
+// (`net_g` is imported from `../policy`; all architectural laws live there.)
+
+/// All stateful domain loci inside the storage-node binary.
+group domain_g = { nodestore::NodeEngine, nodestore::NodeHttp };
+/// The local and mount storage drivers (they never touch secret material).
+group local_backends_g = { backends::LocalBackend, backends::MountBackend };
+/// Non-network domain loci forbidden from dialing outbound HTTP.
+group no_net_g = { backends::LocalBackend, backends::MountBackend };
+/// The node exposes no unprivileged static edge fallback.
+group edge_g = { } may_be_empty;
+
+main locus StorageNode {
+    claims {
+        // Shared constitution from `policy/law.hl` (extends `DepotBase` -> `std::law::Standard`).
+        adopt DepotNodeLaw;
+    }
+
+    params {
+        // The listen port (overridable from `DEPOT_NODE_PORT` via partial
+        // construction in `fn main`).
+        port: Int = 8096;
+        // The bus subscriber (NodeEngine) is instantiated inside `http`, before
+        // the server starts accepting.
+        http: nodestore::NodeHttp = nodestore::NodeHttp { };
+        web: std::http::Server = std::http::Server { port: self.port, handler: self.http };
+    }
+
+    bindings {
+        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+    }
+
+    placement {
+        // Blocking std::io::fs lives here — plain pool, NO `where async_io`.
+        http: cooperative(pool = work);
+        web: cooperative(pool = work);
+    }
+}
+
+// Runtime configuration seam for the live E2E smoke test: the node's listen port,
+// identity, gateway base URL, and the two local storage roots are selectable from
+// the environment. Unset/empty keeps the certified defaults.
+//
+// The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
+// reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
+
+fn main() {
+    let port = std::env::var("DEPOT_NODE_PORT").parse_int() or 8096;
+    let mut node_id = std::env::var("DEPOT_NODE_ID");
+    if len(node_id) == 0 {
+        node_id = "node-1";
+    }
+    let mut gateway_url = std::env::var("DEPOT_GATEWAY_URL");
+    if len(gateway_url) == 0 {
+        gateway_url = "http://127.0.0.1:8095";
+    }
+    let mut local_root = std::env::var("DEPOT_LOCAL_ROOT");
+    if len(local_root) == 0 {
+        local_root = "/tmp/depot-local";
+    }
+    let mut mount_dir = std::env::var("DEPOT_MOUNT_DIR");
+    if len(mount_dir) == 0 {
+        mount_dir = "/tmp/depot-mount";
+    }
+    StorageNode {
+        port: port,
+        http: nodestore::NodeHttp {
+            engine: nodestore::NodeEngine {
+                local: backends::LocalBackend { root_dir: local_root },
+                mount: backends::MountBackend { mount_dir: mount_dir },
+                gate: tickets::TicketGate { },
+                node_id: node_id,
+                gateway_url: gateway_url,
+            },
+        },
+    };
+}
