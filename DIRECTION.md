@@ -1,0 +1,61 @@
+# Depot Direction & Roadmap
+
+Depot is a multi-host, tier-aware object storage system written in [Hale](https://hale-lang.org). It separates a stateless/metadata control plane (`gateway/`) from per-host storage capacity (`node/`), letting clients stream bytes directly to and from storage nodes using one-time HMAC-signed presigned transfer URLs.
+
+## Where Depot Stands (v2)
+
+- **Control plane (`gateway/` + `router/` + `catalog/` + `tickets/`):** Owns bucket/object metadata, quotas, idempotency, atomic catalog snapshots, and `std::secret::Signer`-backed one-time presigned transfer tickets. Holds zero storage drivers and makes zero outbound HTTP calls (proven by `policy/law.hl`).
+- **Per-host storage node (`node/` + `nodestore/` + `backends/`):** Owns vendor-neutral storage tiers (`local`, `mount` with `.depot-mounted` liveness law + same-mount atomic staging, `object` with AWS SigV4, plus open `Other(String)` catch-all), redeems one-time upload/download tickets with NUL-safe raw binary HTTP transfers (`req.body_bytes` / `takeover_raw`), posts signed `CommitNotice` receipts back to `gateway`, and consumes `ObjectChanged` events for audit, replication queueing, and async delete cleanup.
+- **Verified architecture:** Shared `policy/law.hl` constitution enforced across all entrypoints via `hale check --matrix .`, compile-time units (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`), `0` `hale verify` findings, `hale fleet check ./fleet`, and live E2E coverage (`smoke_e2e.sh`).
+
+---
+
+## Next Milestones
+
+### v2.1 — NATS Bus & Scatter-Gather Placement Auctions (`pond/realtime/nats`)
+
+Single-machine local storage is just a filesystem; Depot's real target is multi-host storage across a cluster over NATS.
+
+- **Vendor `hale-lang/pond` (`realtime/nats`):** Pin `pond` in `hale.toml` `[deps]` + `hale.lock` (`hale fetch`) and import `vendor/pond/realtime/nats` (`NatsConn`, `NatsAdapter`, `NatsClient`, `NatsFake`).
+- **Move cross-binary bus to NATS:** Replace `unix("/tmp/depot-events.sock")` with `nats::NatsAdapter` + `nats::NatsConn` so `gateway` and any number of `node` daemons can join/leave in any boot order across hosts.
+- **Placement auction with short-lived node reservations:**
+  1. On `POST /api/uploads`, `gateway` broadcasts `PlacementBidReq` (`auction_id`, `bucket`, `key`, `backend`, `size`, `storage_class`) on NATS (`depot.placement.bid`) with a unique reply inbox (`nats::new_inbox()`) and short collection window.
+  2. Each `node` whose requested `BackendKind` is healthy/mounted and whose `free_bytes - reserved_bytes >= size` takes a short tentative hold (`bid_ttl`, e.g. `2s`) in a bounded `@form(hashmap)` `ReservationTable` and replies with `PlacementBid { auction_id, node_id, transfer_url, free_bytes, active_transfers }`.
+  3. `gateway` scores the collected bids deterministically (healthy backend + sufficient headroom, preferring highest headroom / lowest active load), mints the one-time HMAC `PUT` URL targeting the winning node's `transfer_url`, and publishes `PlacementAwarded`:
+     - **Losers** immediately drop their tentative hold (and auto-expire on `bid_ttl` if a message is missed).
+     - **Winner** upgrades its hold to the ticket TTL, releasing on commit or expiry.
+  4. `ObjectMeta` records `node_id` and `node_url` (or resolves `node_id` -> `transfer_url`) so `GET /api/objects/{bucket}/{key}` mints a one-time `GET` URL straight to the holding node.
+- **Testing:** Deterministic broker-less unit tests via `nats::NatsFake` + live multi-node E2E (`smoke_e2e.sh` running NATS + 1 `gateway` + **2 live `node`s**, proving routing across heterogeneous backends/capacities, mount-down avoidance, reservation accounting, and delete propagation).
+
+### v2.2 — Admin Plane & Habitat Organism Seam
+
+Make Depot a first-class autonomous organism that works identically standalone or grafted into a `hale habitat` deployment (matching `voice`'s organism contract):
+
+- **Habitat manifest (`hale.toml` `[dna.*]`):**
+  - `[dna]`: `needs = ["memory", "nerves", "broker"]`, `brings = ["broker"]`.
+  - `[dna.ui.admin]`: registers Depot's admin console on the Habitat dashboard (`label = "depot admin"`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`).
+  - `[dna.secrets.operator-token]` & `[dna.secrets.ticket-secret]`: drawn by the habitat at graft (`readers = ["gateway", "host.node"]`; `operator-token` `person = "read"` for `hale dna secret show operator-token`). Standalone runs accept `DEPOT_OPERATOR_TOKEN` / `DEPOT_TICKET_SECRET`.
+  - `[dna.host.node]`: per-host `depot-node` service installation for Linux (systemd) and macOS (launchd).
+- **Admin API & live event stream:**
+  - Protect `/admin/v1/*` with a `BearerSource` checking `operator-token` (keeping the compiler-enforced trust boundary at `gateway`).
+  - Expose `GET /admin/v1/events` (`std::http::SseWriter`) fed by `ObjectChanged` and placement auction outcomes so UIs stay live without polling.
+  - Serve built static SPA files from `DepotFallback` (`DEPOT_UI_DIR` / `--ui DIR`, single-origin at `/` with SPA fallback and immutable `/assets/*` caching) while preserving `edge_never_touches_secrets` and `edge_never_bypasses_router_to_catalog` in `policy/law.hl`.
+
+### v2.3 — Admin UI (Built on the Hale UI Kit)
+
+- **Shared visual system:** Build `ui/` on the domain-agnostic **Hale UI kit** (`@hale/tokens` — 7 themes including `carbon`, `paper`, high-contrast, `blueprint`, `VFD`, `ledger` — and `@hale/components` React 19 laboratory-instrument primitives: `Shell`, `RailNav`, `Panel`, `Table`, `Detail`, `Form`, `SchemaForm`, `Gauge`, `Sparkline`, `Status`, `States`), either consumed from a shared `hale-lang/ui` package once extracted from `voice/ui/packages/` or synced cleanly as workspace packages.
+- **OpenAPI-driven client:** Generate TypeScript types and client directly from Depot's `hale check --api` OpenAPI export so contract drift is a compile error.
+- **Standalone + Habitat:** Same single-origin static bundle served by `gateway` at `/` works out of the box locally (`DEPOT_UI_DIR`), in Docker Compose, and linked from Habitat's dashboard with `operator-token` sign-in.
+- **Initial screens:**
+  1. **Overview:** bucket/object/byte totals, ticket & commit counters, active storage nodes, live event feed.
+  2. **Buckets & Objects:** CRUD buckets (`local` / `mount` / `object` / `Other`), quota usage bars, object browser, direct-to-node presigned upload/download and delete.
+  3. **Nodes & Placement:** live storage nodes, per-tier liveness (`local_ok` / `mount_ok` / `object_configured`), active space reservations, replication queue depth, auction outcomes.
+  4. **Activity / Audit:** live SSE feed of `ObjectChanged`, auction awards, and quota/backend alerts.
+
+---
+
+## Longer-Term Open Questions
+
+- **Commit transport:** Keep synchronous `POST /api/commits` for immediate read-after-write consistency, or move commits to NATS request-reply so `node` never needs outbound HTTP reachability to `gateway`?
+- **Replica placement:** Select 1 primary + `k-1` secondary nodes up front in `PlacementAwarded`, or keep primary placement 1-node and let the node's `ReplicationQueue` replicate asynchronously on `ObjectChanged`?
+- **Catalog HA:** Keep JSON snapshot persistence (`DEPOT_CATALOG_FILE`) for single-gateway deployments, and put `BucketCatalog` behind a persistence seam ready for Postgres (`pond/pq`) or JetStream KV in multi-gateway deployments.
