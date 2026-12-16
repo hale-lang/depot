@@ -25,7 +25,8 @@ constitution DepotBase extends std::law::Standard {
     domain_is_sealed: require sealed(all domain_g);
     /// Edge/HTTP fallback surfaces never touch secrets directly.
     edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
-    /// Non-network domain loci (catalog, router, node engine) never dial outbound HTTP.
+    /// Non-network domain loci (the catalog, the ticket signer, the local/mount
+    /// storage drivers) never dial outbound HTTP.
     isolated_never_dials_http: forbid reaches(no_net_g, net_g);
 }
 
