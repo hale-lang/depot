@@ -1,19 +1,19 @@
-// Layer 1 — @sealed StorageRouter: the ONE policy router & object-event publisher.
+// Layer 1 — @sealed StorageRouter: the control-plane policy router & object-event publisher.
 //
-// Unifies Local / Mount / Object behind one canonical systems API:
-//   • routes every object op by the bucket's `backend` (storage_class sets the
-//     mirror priority: Hot = 1 urgent, Warm = 3, Cold = 5 scrub),
-//   • gates quota through catalog::BucketCatalog BEFORE touching any backend,
-//   • verifies SHA-256 on every read,
-//   • keeps a @form(lru_cache) MetaCache (hit/miss counters) + IdemCache,
-//   • supervises the catalog's `closure quota_conserved` via on_failure,
-//   • publishes proto::ObjectChanged laterally on every put/delete.
+// Owns NO storage drivers: the control plane mints one-time HMAC-signed presigned
+// transfer URLs pointing at the per-host storage `node/`, and records object
+// metadata once the node reports a signed `CommitNotice` receipt.
+//   • BucketCatalog (supervised via `on_failure`) holds buckets, objects and quotas,
+//   • TicketSigner (shared `tickets/` module) mints upload / download URLs,
+//   • MetaCache (`@form(lru_cache)`) is read-through; IdemCache blocks duplicate keys,
+//   • quota is gated BEFORE minting a ticket AND re-checked on commit,
+//   • publishes proto::ObjectChanged laterally on every put/delete (the ONE publisher).
 //
-// Imports Layer 0 (proto) + Layer 1 (catalog, backends) only.
+// Imports ONLY Layer 0/1: proto, catalog, tickets — never `../backends`.
 
 import "../proto" as proto;
 import "../catalog" as catalog;
-import "../backends" as backends;
+import "../tickets" as tickets;
 
 // ── Idempotency record: an LRU entry must be indexed by a String field ────────
 
@@ -44,14 +44,18 @@ locus IdemCache {
 locus StorageRouter {
     params {
         catalog: catalog::BucketCatalog = catalog::BucketCatalog { };
-        local: backends::LocalBackend = backends::LocalBackend { };
-        mount: backends::MountBackend = backends::MountBackend { };
-        object: backends::ObjectBackend = backends::ObjectBackend { };
+        signer: tickets::TicketSigner = tickets::TicketSigner { };
         meta_cache: MetaCache = MetaCache { };
         idem: IdemCache = IdemCache { };
+        node_id: String = "node-1";
+        node_url: String = "http://127.0.0.1:8096";
+        ticket_ttl: Duration = 300s;
         // Observability for the cache-law tests (hit/invalidation behaviour).
         cache_hits: proto::ItemCount = 0;
         cache_misses: proto::ItemCount = 0;
+        tickets_minted: proto::ItemCount = 0;
+        commits_recorded: proto::ItemCount = 0;
+        seq: proto::ItemCount = 0;
     }
 
     bus {
@@ -86,12 +90,7 @@ locus StorageRouter {
         return 10s;
     }
 
-    // ── Backend dispatch (policy routing by bucket `backend`) ─────────────────
-    //
-    // Every dispatch matches proto::BackendKind EXHAUSTIVELY — there is no
-    // wildcard arm: adding a variant to BackendKind is a compile error here
-    // until it is routed, and unknown vendor names arrive as `.Other(name)`
-    // and surface as BackendDown carrying the unknown backend name.
+    // ── Backend policy (no drivers live here: only the kind the node must use) ──
 
     /// The `.Other(name)` arm for every dispatch: unknown backends are never
     /// silently swallowed nor routed to a fallback driver — the signal carries
@@ -100,67 +99,17 @@ locus StorageRouter {
         fail proto::DepotError::BackendDown(f"unknown backend: {name}");
     }
 
-    // Unit-returning helpers: a `()` call cannot bind in a `match` EXPRESSION arm
-    // (`or` produces no value there), so the remove dispatch routes through these
-    // Bool wrappers — still fully exhaustive, no wildcard arm.
-    fn remove_local(bucket: String, key: String) -> Bool {
-        self.local.remove(bucket, key) or raise;
-        return true;
-    }
-
-    fn remove_mount(bucket: String, key: String) -> Bool {
-        self.mount.remove(bucket, key) or raise;
-        return true;
-    }
-
-    fn remove_object(bucket: String, key: String) -> Bool {
-        self.object.remove(bucket, key) or raise;
-        return true;
-    }
-
-    fn remove_unknown(name: String) -> Bool {
-        self.unknown_backend(name) or raise;
-        return true;
-    }
-
-    fn backend_put(
-        kind: proto::BackendKind,
-        bucket: String,
-        key: String,
-        data: String,
-        content_type: String
-    ) -> String fallible(proto::DepotError) {
+    /// Whether the control plane can route a bucket to a storage node for this
+    /// backend kind. Exhaustive over `proto::BackendKind` (no wildcard arm).
+    fn backend_routable(kind: proto::BackendKind) -> Bool fallible(proto::DepotError) {
         return match kind {
-            .Local -> self.local.put(bucket, key, data) or raise,
-            .Mount -> self.mount.put(bucket, key, data) or raise,
-            .Object -> self.object.put(bucket, key, data, content_type) or raise,
-            .Other(name) -> self.unknown_backend(name) or raise,
-        };
-    }
-
-    fn backend_get(
-        kind: proto::BackendKind,
-        bucket: String,
-        key: String
-    ) -> String fallible(proto::DepotError) {
-        return match kind {
-            .Local -> self.local.get(bucket, key) or raise,
-            .Mount -> self.mount.get(bucket, key) or raise,
-            .Object -> self.object.get(bucket, key) or raise,
-            .Other(name) -> self.unknown_backend(name) or raise,
-        };
-    }
-
-    fn backend_remove(
-        kind: proto::BackendKind,
-        bucket: String,
-        key: String
-    ) -> () fallible(proto::DepotError) {
-        let _ = match kind {
-            .Local -> self.remove_local(bucket, key),
-            .Mount -> self.remove_mount(bucket, key),
-            .Object -> self.remove_object(bucket, key),
-            .Other(name) -> self.remove_unknown(name),
+            .Local -> true,
+            .Mount -> true,
+            .Object -> true,
+            .Other(name) -> {
+                let _ = self.unknown_backend(name) or raise;
+                return false;
+            },
         };
     }
 
@@ -192,26 +141,25 @@ locus StorageRouter {
         return t;
     }
 
-    // ── Cache invalidation ────────────────────────────────────────────────────
-    //
-    // `@form(lru_cache)` exposes only put/get/contains/remove/len — no `.entries`
-    // iteration — so there is no bucket-wide sweep. Invalidation is per-object:
-    // every delete goes through `delete_object`, which removes the exact id, and
-    // `delete_bucket` can only succeed on an EMPTY bucket, so no stale entry can
-    // survive a bucket deletion.
+    // ── Ticket minting ────────────────────────────────────────────────────────
+
+    fn next_ticket_id(prefix: String) -> String {
+        self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
+        return f"{prefix}-{self.node_id}-{std::process::pid()}-{Int(self.seq)}";
+    }
 
     // ── Control plane ─────────────────────────────────────────────────────────
 
     fn stats(req: proto::Empty) -> proto::DepotStats {
-        let base = self.catalog.stats(req);
-        // Compose the real backend liveness flags (the catalog owns no backend).
+        let counts = self.catalog.stats(req);
         return proto::DepotStats {
-            buckets: base.buckets,
-            objects: base.objects,
-            total_bytes: base.total_bytes,
-            local_ok: self.local.healthy(),
-            mount_ok: self.mount.healthy(),
-            object_configured: self.object.configured(),
+            buckets: counts.buckets,
+            objects: counts.objects,
+            total_bytes: counts.total_bytes,
+            default_node_id: self.node_id,
+            default_node_url: self.node_url,
+            tickets_minted: self.tickets_minted,
+            commits_recorded: self.commits_recorded,
         };
     }
 
@@ -237,20 +185,30 @@ locus StorageRouter {
 
     /// Route keeps `{name}` (locked); the request record must therefore carry a
     /// `name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key
-    /// ignored by the list). SEAMS §3 allows this minimal adaptation.
+    /// ignored by the list).
     fn list_objects(req: proto::BucketKey) -> proto::ObjectList {
         return self.catalog.list_objects(proto::ObjectKeyReq { bucket: req.name, key: "" });
     }
 
-    // ── Object plane: PUT ─────────────────────────────────────────────────────
+    // ── Object plane: mint upload ticket ─────────────────────────────────────
 
-    @bounded_by(meta_cache)
-    fn put_object(req: proto::PutObjectReq) -> proto::ObjectMeta fallible(proto::DepotError) {
+    /// Validate the request, gate quota BEFORE minting, then issue a one-time
+    /// HMAC-signed PUT URL directly to the storage node.
+    @bounded_by(idem)
+    fn request_upload(
+        req: proto::UploadTicketReq
+    ) -> proto::UploadTicketResp fallible(proto::DepotError) {
         if !proto::validate_bucket_name(req.bucket) {
             fail proto::DepotError::Invalid("invalid bucket name");
         }
         if !proto::validate_object_key(req.key) {
             fail proto::DepotError::Invalid("invalid object key");
+        }
+        if !proto::validate_sha256_hex(req.sha256) {
+            fail proto::DepotError::Invalid("sha256 must be 64 lowercase hex chars");
+        }
+        if req.size < 0KiB {
+            fail proto::DepotError::Invalid("size must be non-negative");
         }
         let id = proto::object_id(req.bucket, req.key);
         // Idempotency law: a repeated key is a Conflict, never a silent rewrite.
@@ -263,60 +221,154 @@ locus StorageRouter {
             }
         }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
-        let size: proto::ByteCount = len(req.body) * 1B;
-        let keyreq = proto::ObjectKeyReq { bucket: req.bucket, key: req.key };
-        // Quota gate BEFORE any backend write (net delta accounts for overwrites).
-        self.catalog.check_quota(req.bucket, req.key, size) or raise;
+        self.backend_routable(cfg.backend) or raise;
+        // Quota gate BEFORE minting: no URL is handed out for a doomed upload.
+        self.catalog.check_quota(req.bucket, req.key, req.size) or raise;
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let exp_unix = std::time::unix(expires_at);
+        let ticket_id = self.next_ticket_id("up");
+        let sig = self.signer.sign_upload(
+            ticket_id,
+            req.bucket,
+            req.key,
+            req.size,
+            req.sha256,
+            req.content_type,
+            cfg.backend,
+            self.node_id,
+            exp_unix,
+        );
+        let url = self.signer.upload_url(
+            self.node_url,
+            ticket_id,
+            req.bucket,
+            req.key,
+            req.size,
+            req.sha256,
+            req.content_type,
+            cfg.backend,
+            self.node_id,
+            exp_unix,
+            sig,
+        );
+        self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        if req.has_idempotency_key {
+            self.idem.put(SeenPut { idempotency_key: req.idempotency_key, object_id: id });
+        }
+        return proto::UploadTicketResp {
+            ticket_id: ticket_id,
+            method: "PUT",
+            upload_url: url,
+            node_id: self.node_id,
+            backend: cfg.backend,
+            expires_at: expires_at,
+        };
+    }
+
+    // ── Object plane: record a node's signed commit ──────────────────────────
+
+    /// Verify the node's HMAC receipt + expiry, re-check quota, record metadata,
+    /// update MetaCache and publish `proto::ObjectChanged` (`kind: "put"`).
+    @bounded_by(meta_cache)
+    fn commit_upload(notice: proto::CommitNotice) -> proto::ObjectMeta fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(notice.bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(notice.key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        if !proto::validate_sha256_hex(notice.sha256) {
+            fail proto::DepotError::Invalid("sha256 must be 64 lowercase hex chars");
+        }
+        if !self.signer.verify_commit(notice) {
+            fail proto::DepotError::Invalid("commit receipt signature rejected");
+        }
+        if tickets::expired(notice.exp_unix) {
+            fail proto::DepotError::Invalid("commit receipt expired");
+        }
+        let cfg = self.catalog.get_bucket(proto::BucketKey { name: notice.bucket }) or raise;
+        self.backend_routable(cfg.backend) or raise;
+        // Re-check quota at commit time: the bucket cap may have moved since mint.
+        self.catalog.check_quota(notice.bucket, notice.key, notice.size) or raise;
+        let keyreq = proto::ObjectKeyReq { bucket: notice.bucket, key: notice.key };
         let created = self.prior_created_at(keyreq);
-        let sha = self.backend_put(cfg.backend, req.bucket, req.key, req.body, req.content_type)
-        or raise;
         let now = std::time::current();
         let meta = proto::ObjectMeta {
-            id: id,
-            bucket: req.bucket,
-            key: req.key,
-            size: size,
-            sha256: sha,
-            content_type: req.content_type,
-            backend: cfg.backend,
+            id: proto::object_id(notice.bucket, notice.key),
+            bucket: notice.bucket,
+            key: notice.key,
+            size: notice.size,
+            sha256: notice.sha256,
+            content_type: notice.content_type,
+            backend: notice.backend,
+            node_id: notice.node_id,
             created_at: created,
             updated_at: now,
         };
         self.catalog.record_put(meta) or raise;
         self.meta_cache.put(meta);
-        if req.has_idempotency_key {
-            self.idem.put(SeenPut { idempotency_key: req.idempotency_key, object_id: id });
-        }
+        self.commits_recorded = proto::ItemCount(Int(self.commits_recorded) + 1) or clamp;
         // Lateral publication: the router is the ONE publisher of ObjectChanged.
         proto::ObjectChanged <- proto::ObjectEvent {
-            bucket: req.bucket,
-            key: req.key,
+            bucket: notice.bucket,
+            key: notice.key,
             kind: "put",
-            backend: cfg.backend,
-            size: size,
-            sha256: sha,
+            backend: notice.backend,
+            size: notice.size,
+            sha256: notice.sha256,
             priority: self.event_priority(cfg.storage_class),
             target_delay: self.event_target_delay(cfg.storage_class),
         };
         return meta;
     }
 
-    // ── Object plane: GET (SHA-256 verified on read) ──────────────────────────
+    // ── Object plane: mint download ticket ───────────────────────────────────
 
-    fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectResp fallible(proto::DepotError) {
+    /// Read object metadata through MetaCache and mint a one-time signed GET URL
+    /// to the node holding the blob.
+    fn get_object(
+        req: proto::ObjectKeyReq
+    ) -> proto::DownloadTicketResp fallible(proto::DepotError) {
         let meta = self.load_meta(req) or raise;
-        let body = self.backend_get(meta.backend, req.bucket, req.key) or raise;
-        if proto::sha256_hex(body) != meta.sha256 {
-            fail proto::DepotError::Internal("sha256 mismatch on read");
-        }
-        return proto::ObjectResp { meta: meta, body: body };
+        self.backend_routable(meta.backend) or raise;
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let exp_unix = std::time::unix(expires_at);
+        let ticket_id = self.next_ticket_id("dl");
+        let sig = self.signer.sign_download(
+            ticket_id,
+            meta.bucket,
+            meta.key,
+            meta.sha256,
+            meta.backend,
+            meta.node_id,
+            exp_unix,
+        );
+        let url = self.signer.download_url(
+            self.node_url,
+            ticket_id,
+            meta.bucket,
+            meta.key,
+            meta.sha256,
+            meta.backend,
+            meta.node_id,
+            exp_unix,
+            sig,
+        );
+        self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        return proto::DownloadTicketResp {
+            meta: meta,
+            method: "GET",
+            download_url: url,
+            ticket_id: ticket_id,
+            node_id: meta.node_id,
+            expires_at: expires_at,
+        };
     }
 
-    // ── Object plane: DELETE ──────────────────────────────────────────────────
+    // ── Object plane: DELETE (metadata only; the node purges the blob) ───────
 
     fn delete_object(req: proto::ObjectKeyReq) -> proto::Empty fallible(proto::DepotError) {
         let meta = self.catalog.get_object(req) or raise;
-        self.backend_remove(meta.backend, req.bucket, req.key) or raise;
         self.catalog.record_delete(req.bucket, req.key) or raise;
         self.meta_cache.remove(meta.id) or discard;
         proto::ObjectChanged <- proto::ObjectEvent {
@@ -345,6 +397,14 @@ locus StorageRouter {
     fn idem_len() -> proto::ItemCount {
         return proto::ItemCount(self.idem.len()) or clamp;
     }
+
+    fn tickets_minted_count() -> proto::ItemCount {
+        return self.tickets_minted;
+    }
+
+    fn commits_recorded_count() -> proto::ItemCount {
+        return self.commits_recorded;
+    }
 }
 
 // ── Declarative external surface (served by the gateway over http::Rest) ──────
@@ -357,7 +417,8 @@ api DepotApi {
     rpc StorageRouter::patch_bucket at "PATCH /api/buckets/{name}";
     rpc StorageRouter::delete_bucket at "DELETE /api/buckets/{name}" status: 204;
     rpc StorageRouter::list_objects at "GET /api/buckets/{name}/objects";
-    rpc StorageRouter::put_object at "POST /api/objects" status: 201;
+    rpc StorageRouter::request_upload at "POST /api/uploads" status: 201;
+    rpc StorageRouter::commit_upload at "POST /api/commits";
     rpc StorageRouter::get_object at "GET /api/objects/{bucket}/{key}";
     rpc StorageRouter::delete_object at "DELETE /api/objects/{bucket}/{key}" status: 204;
 }

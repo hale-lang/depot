@@ -14,6 +14,14 @@ type JournalEntry {
     at: Time `json:"at"`;
 }
 
+// ── Read-only metadata counts (composed by the router into `proto::DepotStats`) ─
+
+type CatalogCounts {
+    buckets: proto::ItemCount `json:"buckets"`;
+    objects: proto::ItemCount `json:"objects"`;
+    total_bytes: proto::ByteCount `json:"total_bytes"`;
+}
+
 // ── Persistence snapshot: the exact JSON written atomically to `data_file` ────
 
 type CatalogSnapshot {
@@ -359,17 +367,13 @@ locus BucketCatalog {
 
     // ── Read-only views (0-arg api shapes) ────────────────────────────────────
 
-    fn stats(req: proto::Empty) -> proto::DepotStats {
-        // Backend liveness flags are composed by the router (this locus owns no backend);
-        // `local_ok` reports that the metadata file itself is reachable.
-        let local_ok = len(self.data_file) == 0 || std::io::fs::file_exists(self.data_file);
-        return proto::DepotStats {
+    fn stats(req: proto::Empty) -> CatalogCounts {
+        // This locus owns no storage node or backend: it reports metadata counts
+        // only; the router composes the control-plane `proto::DepotStats`.
+        return CatalogCounts {
             buckets: proto::ItemCount(self.buckets.len()) or clamp,
             objects: proto::ItemCount(self.objects.len()) or clamp,
             total_bytes: self.total_used,
-            local_ok: local_ok,
-            mount_ok: false,
-            object_configured: false,
         };
     }
 

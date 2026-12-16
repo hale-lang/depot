@@ -1,24 +1,28 @@
-// Layer 2 — Binary #1: `main locus DepotGateway`.
+// Layer 2 — Binary #1: `main locus DepotGateway` (the control plane).
 //
-// Closes the app graph: adopts the shared `DepotLaw`, proves all six compiler
-// claims (sealing, edge-never-bypasses-router for both catalog and backends,
-// catalog-never-dials-http, edge-never-touches-secrets, single publisher), serves
-// `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with the static fallback
-// on the same port, and binds `proto::ObjectChanged` to the unix bus socket the
-// replicator subscribes to.
+// Closes the app graph: adopts the shared `DepotGatewayLaw`, proves the compiler
+// claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
+// ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
+// publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with
+// the static fallback on the same port, and binds `proto::ObjectChanged` to the
+// unix bus socket the storage node subscribes to.
 //
-// Placement law: `router` touches blocking std::io::fs, so it rides the plain
-// `cooperative(pool = work)` pool (NO `where async_io`); `web` and `front` are
-// network loci and ride `cooperative(pool = edge) where async_io`.
+// The gateway owns NO storage drivers and NO blob bytes: it holds bucket/object
+// metadata and mints one-time HMAC-signed presigned transfer URLs pointing at the
+// per-host storage node (`node/`), which redeems them directly.
+//
+// Placement law: `router` touches blocking std::io::fs (catalog persistence), so
+// it rides the plain `cooperative(pool = work)` pool (NO `where async_io`); `web`
+// and `front` are network loci and ride `cooperative(pool = edge) where async_io`.
 
 import "../proto" as proto;
 import "../policy" as policy;
 import "../catalog" as catalog;
-import "../backends" as backends;
+import "../tickets" as tickets;
 import "../router" as router;
 
 // ── Static front: health + status/index page, 404 otherwise ───────────────────
-// Never touches catalog or backends directly — proven by `claims`!
+// Never touches the catalog directly — proven by `claims`!
 
 locus DepotFallback {
     params { }
@@ -35,18 +39,19 @@ locus DepotFallback {
         if req.method == "GET" && req.path == "/" {
             let mut body: String = "<!doctype html><html><head><meta charset=\"utf-8\">";
             body += "<title>Depot</title></head><body>";
-            body += "<h1>Depot — unified object storage gateway</h1>";
-            body += "<p>Local + Mount + Object behind one policy router.</p>";
+            body += "<h1>Depot — control-plane gateway for object storage</h1>";
+            body += "<p>Bucket metadata and one-time presigned transfer URLs to per-host storage nodes.</p>";
             body += "<h2>API index</h2><ul>";
-            body += "<li><code>GET /api/stats</code> — catalog &amp; backend health</li>";
+            body += "<li><code>GET /api/stats</code> — catalog &amp; node summary</li>";
             body += "<li><code>GET /api/buckets</code> — list buckets</li>";
             body += "<li><code>POST /api/buckets</code> — create a bucket</li>";
             body += "<li><code>GET /api/buckets/{name}</code> — read a bucket</li>";
             body += "<li><code>PATCH /api/buckets/{name}</code> — patch a bucket</li>";
             body += "<li><code>DELETE /api/buckets/{name}</code> — delete an empty bucket</li>";
             body += "<li><code>GET /api/buckets/{name}/objects</code> — list objects</li>";
-            body += "<li><code>POST /api/objects</code> — put an object</li>";
-            body += "<li><code>GET /api/objects/{bucket}/{key}</code> — read an object</li>";
+            body += "<li><code>POST /api/uploads</code> — mint a presigned upload URL</li>";
+            body += "<li><code>POST /api/commits</code> — record a node's signed commit receipt</li>";
+            body += "<li><code>GET /api/objects/{bucket}/{key}</code> — mint a presigned download URL</li>";
             body += "<li><code>DELETE /api/objects/{bucket}/{key}</code> — delete an object</li>";
             body += "</ul></body></html>";
             return std::http::Response {
@@ -65,21 +70,17 @@ locus DepotFallback {
 /// All stateful domain loci inside the gateway binary.
 group domain_g = {
     catalog::BucketCatalog,
-    backends::LocalBackend,
-    backends::MountBackend,
-    backends::ObjectBackend,
+    tickets::TicketSigner,
     router::StorageRouter,
 };
 /// The metadata catalog locus.
 group catalog_g = { catalog::BucketCatalog };
-/// The storage backend drivers.
-group backends_g = { backends::LocalBackend, backends::MountBackend, backends::ObjectBackend };
 /// The single policy router mediating all edge traffic.
 group router_g = { router::StorageRouter };
 /// The unprivileged static HTTP edge fallback.
 group edge_g = { DepotFallback };
 /// Non-network domain loci forbidden from dialing outbound HTTP.
-group no_net_g = { catalog::BucketCatalog };
+group no_net_g = { catalog::BucketCatalog, tickets::TicketSigner };
 
 main locus DepotGateway {
     claims {
@@ -119,22 +120,31 @@ main locus DepotGateway {
     }
 }
 
-// Runtime configuration seam for the live E2E smoke test: the Local root and
-// the Mount share are selectable from the environment (the handbook never shows
-// how to feed env config into a `main locus`'s params — see HANDBOOK_GAPS.md).
-// Unset/empty keeps the certified defaults (Mount stays UNMOUNTED, i.e. backend
-// `mount` answers BackendDown, which is exactly the mount-liveness law).
+// Runtime configuration seam for the live E2E smoke test: the catalog snapshot
+// file and the storage node this gateway mints tickets for are selectable from
+// the environment. Unset/empty keeps the certified defaults.
+//
+// The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
+// reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
 
 fn main() {
-    let mut local_root = std::env::var("DEPOT_LOCAL_ROOT");
-    if len(local_root) == 0 {
-        local_root = "/tmp/depot-local";
+    let mut catalog_file = std::env::var("DEPOT_CATALOG_FILE");
+    if len(catalog_file) == 0 {
+        catalog_file = "/tmp/depot-catalog.json";
     }
-    let mount_dir = std::env::var("DEPOT_MOUNT_DIR");
+    let mut node_id = std::env::var("DEPOT_NODE_ID");
+    if len(node_id) == 0 {
+        node_id = "node-1";
+    }
+    let mut node_url = std::env::var("DEPOT_NODE_URL");
+    if len(node_url) == 0 {
+        node_url = "http://127.0.0.1:8096";
+    }
     DepotGateway {
         router: router::StorageRouter {
-            local: backends::LocalBackend { root_dir: local_root },
-            mount: backends::MountBackend { mount_dir: mount_dir },
+            catalog: catalog::BucketCatalog { data_file: catalog_file },
+            node_id: node_id,
+            node_url: node_url,
         },
     };
 }

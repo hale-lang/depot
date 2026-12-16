@@ -6,7 +6,7 @@ no_base = true
 
 [environments.depot]
 constitution = "DepotBase"
-entrypoints = ["gateway", "replicator"]
+entrypoints = ["gateway", "node"]
 
 [environments.recipes]
 entrypoints = [

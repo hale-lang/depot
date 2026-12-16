@@ -1,12 +1,27 @@
-// router/tests/router_test.hl — end-to-end policy-router tests (no ports, no sockets):
-// Local + Mount routing, quota enforcement + overwrite delta math, idempotency
-// Conflict, MetaCache hit/invalidation, delete + 404, backend-down laws, and
-// exhaustive BackendKind dispatch (incl. Other(name) -> BackendDown).
+// router/tests/router_test.hl — control-plane StorageRouter tests (no ports, no
+// sockets, no storage drivers): bucket CRUD, upload-ticket minting, quota gate
+// BEFORE minting, idempotency Conflict, signed commit receipt verification +
+// expiry, MetaCache hit/invalidation, download-ticket minting, delete + 404,
+// exhaustive BackendKind dispatch (incl. Other(name) -> BackendDown), and the
+// control-plane-only DepotStats.
 
 import "../../router" as router;
 import "../../proto" as proto;
 import "../../catalog" as catalog;
-import "../../backends" as backends;
+import "../../tickets" as tickets;
+
+locus TempGuard {
+    params {
+        key_file: String = "";
+        cat_file: String = "";
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.key_file) or discard;
+        std::io::fs::unlink(self.cat_file) or discard;
+        std::io::fs::unlink(self.cat_file + ".tmp") or discard;
+    }
+}
 
 /// Error tag of a DepotError variant (fallible assertions capture with `or { }`).
 fn tag_of(e: proto::DepotError) -> String {
@@ -43,30 +58,91 @@ fn dummy_meta() -> proto::ObjectMeta {
         sha256: "",
         content_type: "",
         backend: proto::BackendKind::Local,
+        node_id: "node-1",
         created_at: now,
         updated_at: now,
     };
 }
 
+/// Dummy success value for an `or { }` block on a fallible UploadTicketResp call.
+fn dummy_ticket() -> proto::UploadTicketResp {
+    return proto::UploadTicketResp {
+        ticket_id: "",
+        method: "",
+        upload_url: "",
+        node_id: "",
+        backend: proto::BackendKind::Local,
+        expires_at: std::time::current(),
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible DownloadTicketResp call.
+fn dummy_download() -> proto::DownloadTicketResp {
+    return proto::DownloadTicketResp {
+        meta: dummy_meta(),
+        method: "",
+        download_url: "",
+        ticket_id: "",
+        node_id: "",
+        expires_at: std::time::current(),
+    };
+}
+
+/// Build a signed CommitNotice for `(bucket, key, size, payload)`.
+fn signed_notice(
+    signer: tickets::TicketSigner,
+    ticket_id: String,
+    bucket: String,
+    key: String,
+    payload: String,
+    content_type: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> proto::CommitNotice {
+    let sha = proto::sha256_hex(payload);
+    let size: proto::ByteCount = len(payload) * 1B;
+    let sig = signer.sign_commit(
+        ticket_id,
+        bucket,
+        key,
+        size,
+        sha,
+        content_type,
+        backend,
+        node_id,
+        exp_unix,
+    );
+    return proto::CommitNotice {
+        ticket_id: ticket_id,
+        bucket: bucket,
+        key: key,
+        size: size,
+        sha256: sha,
+        content_type: content_type,
+        backend: backend,
+        node_id: node_id,
+        exp_unix: exp_unix,
+        sig: sig,
+    };
+}
+
 fn main() {
     let pid = std::process::pid();
-    let root = f"/tmp/depot-router-test-{pid}";
-    let mount_dir = f"/tmp/depot-router-mount-{pid}";
-    let mount_dead = f"/tmp/depot-router-mount-dead-{pid}";
-    let sentinel = mount_dir + "/.depot-mounted";
+    let key_file = f"/tmp/depot-router-key-{pid}.txt";
     let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
+    std::io::fs::write_file(key_file, "depot-router-test-key-0123456789") or raise;
+    let _guard = TempGuard { key_file: key_file, cat_file: cat_file };
 
-    // "Mount" the share: directory + liveness sentinel.
-    std::io::fs::mkdir(mount_dir) or discard;
-    std::io::fs::write_file(sentinel, "mounted") or raise;
-    // A share that is NOT mounted (directory exists, sentinel missing).
-    std::io::fs::mkdir(mount_dead) or discard;
+    let signer = tickets::TicketSigner {
+        signer: std::secret::Signer { key_file: key_file },
+    };
 
     let r = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
-        local: backends::LocalBackend { root_dir: root },
-        mount: backends::MountBackend { mount_dir: mount_dir },
-        object: backends::ObjectBackend { },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
     };
 
     // ── Bucket control plane ──────────────────────────────────────────────────
@@ -79,166 +155,222 @@ fn main() {
     std::test::assert_eq_str(media.name, "media", "created bucket name");
     std::test::assert(media.used_bytes == 0KiB, "fresh bucket used_bytes");
 
-    // ── Local put/get round-trip + SHA-256 ────────────────────────────────────
-    let m1 = r.put_object(proto::PutObjectReq {
+    // ── Upload ticket minting ─────────────────────────────────────────────────
+    let hello_sha = proto::sha256_hex("hello");
+    let ticket = r.request_upload(proto::UploadTicketReq {
         bucket: "media",
         key: "a.txt",
+        size: 5B,
+        sha256: hello_sha,
         content_type: "text/plain",
-        body: "hello",
     }) or raise;
-    std::test::assert(m1.size == 5B, "put size");
-    std::test::assert_eq_str(m1.sha256, proto::sha256_hex("hello"), "put sha256");
-    std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
-    std::test::assert(proto::BackendKind::name(m1.backend) == "local", "routed to local");
+    std::test::assert_eq_str(ticket.method, "PUT", "upload ticket method is PUT");
+    std::test::assert_eq_str(ticket.node_id, "node-1", "upload ticket targets the node");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(ticket.backend),
+        "local",
+        "upload ticket carries the bucket backend",
+    );
+    std::test::assert(
+        ticket.upload_url.starts_with("http://127.0.0.1:8096/u/" + ticket.ticket_id + "?"),
+        "upload URL points directly at the storage node",
+    );
+    std::test::assert(
+        std::str::contains(ticket.upload_url, "&key=a.txt"),
+        "upload URL carries the object key",
+    );
+    std::test::assert(
+        std::str::contains(ticket.upload_url, "&sha256=" + hello_sha),
+        "upload URL carries the sha256",
+    );
+    std::test::assert_eq_int(Int(r.tickets_minted_count()), 1, "one ticket minted");
 
-    // MetaCache: a fresh router (cold cache) reads through to the catalog first
-    // (miss) and hits the cache on the second read.
-    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "no misses before cold read");
+    // Invalid sha256 is rejected before minting anything.
+    let mut bad_sha_tag = "ok";
+    let _bad_sha = r.request_upload(proto::UploadTicketReq {
+        bucket: "media",
+        key: "bad.txt",
+        size: 5B,
+        sha256: "not-a-sha256",
+    }) or {
+        bad_sha_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(bad_sha_tag, "invalid", "malformed sha256 rejected");
+    std::test::assert_eq_int(Int(r.tickets_minted_count()), 1, "rejected upload minted no ticket");
+
+    // ── Signed commit receipt -> catalog + MetaCache + event ──────────────────
+    let now_unix = std::time::unix(std::time::current());
+    let notice = signed_notice(
+        signer,
+        ticket.ticket_id,
+        "media",
+        "a.txt",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        now_unix + 300,
+    );
+    let m1 = r.commit_upload(notice) or raise;
+    std::test::assert(m1.size == 5B, "committed size");
+    std::test::assert_eq_str(m1.sha256, hello_sha, "committed sha256");
+    std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
+    std::test::assert_eq_str(m1.node_id, "node-1", "committed node_id");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(m1.backend),
+        "local",
+        "committed backend",
+    );
+    std::test::assert_eq_int(Int(r.commits_recorded_count()), 1, "one commit recorded");
+
+    // Tampered commit receipt signature is rejected.
+    let mut bad_notice = notice;
+    bad_notice.sha256 = proto::sha256_hex("hellp");
+    let mut bad_sig_tag = "ok";
+    let _bad_commit = r.commit_upload(bad_notice) or {
+        bad_sig_tag = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(bad_sig_tag, "invalid", "tampered commit receipt rejected");
+    std::test::assert_eq_int(Int(r.commits_recorded_count()), 1, "rejected commit not recorded");
+
+    // Expired commit receipt (valid signature, past exp_unix) is rejected.
+    let expired_notice = signed_notice(
+        signer,
+        "up-expired",
+        "media",
+        "exp.txt",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        now_unix - 10,
+    );
+    let mut expired_tag = "ok";
+    let _expired_commit = r.commit_upload(expired_notice) or {
+        expired_tag = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(expired_tag, "invalid", "expired commit receipt rejected");
+
+    // ── Download ticket minting + MetaCache hit/miss ──────────────────────────
+    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "no misses before any read");
+    let dl1 = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(dl1.method, "GET", "download ticket method is GET");
+    std::test::assert_eq_str(dl1.node_id, "node-1", "download ticket targets the holding node");
+    std::test::assert(
+        dl1.download_url.starts_with("http://127.0.0.1:8096/d/" + dl1.ticket_id + "?"),
+        "download URL points directly at the storage node",
+    );
+    std::test::assert_eq_str(dl1.meta.sha256, hello_sha, "download ticket carries meta");
+    // The commit populated MetaCache, so this read was a hit.
+    std::test::assert_eq_int(Int(r.cache_hit_count()), 1, "read after commit hits MetaCache");
+    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "hit adds no miss");
+
+    // A fresh cold router reads through the catalog (miss) then hits.
     let cold = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
-        local: backends::LocalBackend { root_dir: root },
-        mount: backends::MountBackend { mount_dir: mount_dir },
-        object: backends::ObjectBackend { },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
     };
-    let got0 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
-    std::test::assert_eq_str(got0.body, "hello", "cold read body");
+    let c1 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(c1.meta.sha256, hello_sha, "cold read reaches catalog");
     std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "first read misses MetaCache");
     std::test::assert_eq_int(Int(cold.cache_hit_count()), 0, "first read not a hit");
-    let got2 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
-    std::test::assert_eq_str(got2.body, "hello", "second read body");
+    let c2 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(c2.meta.sha256, hello_sha, "second read body");
     std::test::assert_eq_int(Int(cold.cache_hit_count()), 1, "second read hits MetaCache");
     std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "second read adds no miss");
 
     // ── Idempotency key: duplicate → Conflict ─────────────────────────────────
-    let idem = r.put_object(proto::PutObjectReq {
+    let idem = r.request_upload(proto::UploadTicketReq {
         bucket: "media",
         key: "b.txt",
+        size: 5B,
+        sha256: proto::sha256_hex("world"),
         content_type: "text/plain",
-        body: "world",
         idempotency_key: "idem-1",
     }) or raise;
-    std::test::assert(idem.size == 5B, "idempotent put size");
+    std::test::assert_eq_str(idem.method, "PUT", "idempotent upload ticket minted");
     std::test::assert_eq_int(Int(r.idem_len()), 1, "one idempotency entry");
     let mut dup_kind = "ok";
-    let _dup = r.put_object(proto::PutObjectReq {
+    let _dup = r.request_upload(proto::UploadTicketReq {
         bucket: "media",
         key: "c.txt",
+        size: 5B,
+        sha256: proto::sha256_hex("again"),
         content_type: "text/plain",
-        body: "again",
         idempotency_key: "idem-1",
     }) or {
         dup_kind = tag_of(err);
-        dummy_meta()
+        dummy_ticket()
     };
     std::test::assert_eq_str(dup_kind, "conflict", "duplicate idempotency key is a Conflict");
     std::test::assert_eq_int(Int(r.idem_len()), 1, "rejected duplicate does not grow the cache");
 
-    // ── Quota gate + overwrite delta math ─────────────────────────────────────
+    // ── Quota gate BEFORE minting + overwrite delta math ─────────────────────
     r.create_bucket(proto::CreateBucket {
         name: "tiny",
         storage_class: proto::StorageClass::Warm,
         backend: proto::BackendKind::Local,
         max_bytes: 10B,
     }) or raise;
-    let tx = r.put_object(proto::PutObjectReq {
-        bucket: "tiny", key: "x", content_type: "text/plain", body: "123456",
+    let t1 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 6B, sha256: proto::sha256_hex("123456"),
+        content_type: "text/plain",
     }) or raise;
-    std::test::assert(tx.size == 6B, "tiny first put size");
+    std::test::assert_eq_str(t1.method, "PUT", "tiny first ticket minted");
+    let tx = r.commit_upload(signed_notice(
+        signer, t1.ticket_id, "tiny", "x", "123456", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(tx.size == 6B, "tiny first commit size");
+    // A second 6B object would cross the 10B cap: refused BEFORE a ticket is minted.
+    let minted_before = Int(r.tickets_minted_count());
     let mut over_kind = "ok";
-    let _over = r.put_object(proto::PutObjectReq {
-        bucket: "tiny", key: "y", content_type: "text/plain", body: "abcdef",
+    let _over = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "y", size: 6B, sha256: proto::sha256_hex("abcdef"),
+        content_type: "text/plain",
     }) or {
         over_kind = tag_of(err);
-        dummy_meta()
+        dummy_ticket()
     };
-    std::test::assert_eq_str(over_kind, "quota_exceeded", "bucket quota enforced before write");
+    std::test::assert_eq_str(over_kind, "quota_exceeded", "bucket quota enforced before minting");
+    std::test::assert_eq_int(
+        Int(r.tickets_minted_count()),
+        minted_before,
+        "rejected upload minted no ticket",
+    );
     // Overwrite with a SMALLER body nets a negative delta and is allowed.
-    let shrink = r.put_object(proto::PutObjectReq {
-        bucket: "tiny", key: "x", content_type: "text/plain", body: "1234",
+    let t2 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 4B, sha256: proto::sha256_hex("1234"),
+        content_type: "text/plain",
     }) or raise;
-    std::test::assert(shrink.size == 4B, "overwrite size");
+    let shrink = r.commit_upload(signed_notice(
+        signer, t2.ticket_id, "tiny", "x", "1234", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(shrink.size == 4B, "overwrite commit size");
     let tiny = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
     std::test::assert(tiny.used_bytes == 4B, "overwrite nets delta (-2B)");
     std::test::assert_eq_int(Int(tiny.object_count), 1, "overwrite does not add an object");
     // Overwrite at a larger size stays within the cap (4B -> 9B).
-    let grow = r.put_object(proto::PutObjectReq {
-        bucket: "tiny", key: "x", content_type: "text/plain", body: "123456789",
+    let t3 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 9B, sha256: proto::sha256_hex("123456789"),
+        content_type: "text/plain",
     }) or raise;
-    std::test::assert(grow.size == 9B, "grown overwrite size");
+    let grow = r.commit_upload(signed_notice(
+        signer, t3.ticket_id, "tiny", "x", "123456789", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(grow.size == 9B, "grown overwrite commit size");
     let tiny2 = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
     std::test::assert(tiny2.used_bytes == 9B, "grow nets delta (+5B)");
 
-    // ── Mount routing: mounted share ──────────────────────────────────────────
-    r.create_bucket(proto::CreateBucket {
-        name: "share",
-        storage_class: proto::StorageClass::Cold,
-        backend: proto::BackendKind::Mount,
-        max_bytes: 4KiB,
-    }) or raise;
-    let nm = r.put_object(proto::PutObjectReq {
-        bucket: "share", key: "docs/report.txt", content_type: "text/plain", body: "mount payload",
-    }) or raise;
-    std::test::assert_eq_str(nm.sha256, proto::sha256_hex("mount payload"), "mount sha256");
-    std::test::assert(proto::BackendKind::name(nm.backend) == "mount", "routed to mount");
-    let ng = r.get_object(proto::ObjectKeyReq { bucket: "share", key: "docs/report.txt" }) or raise;
-    std::test::assert_eq_str(ng.body, "mount payload", "mount read body");
-    std::test::assert(
-        std::io::fs::file_exists(mount_dir + "/share/docs/report.txt"),
-        "mount file on share",
-    );
-
-    // ── Mount routing: UNMOUNTED share → BackendDown (never a local write) ────
-    let rd = router::StorageRouter {
-        catalog: catalog::BucketCatalog { },
-        local: backends::LocalBackend { root_dir: root + "-dead" },
-        mount: backends::MountBackend { mount_dir: mount_dead },
-        object: backends::ObjectBackend { },
-    };
-    rd.create_bucket(proto::CreateBucket {
-        name: "deadshare",
-        storage_class: proto::StorageClass::Cold,
-        backend: proto::BackendKind::Mount,
-        max_bytes: 4KiB,
-    }) or raise;
-    let mut down_kind = "ok";
-    let _down = rd.put_object(proto::PutObjectReq {
-        bucket: "deadshare", key: "k.txt", content_type: "text/plain", body: "x",
-    }) or {
-        down_kind = tag_of(err);
-        dummy_meta()
-    };
-    std::test::assert_eq_str(down_kind, "backend_down", "unmounted mount put → BackendDown");
-    std::test::assert(
-        !std::io::fs::file_exists(mount_dead + "/deadshare/k.txt"),
-        "unmounted mount wrote nothing",
-    );
-    std::test::assert(
-        !std::io::fs::file_exists(root + "-dead/deadshare/k.txt"),
-        "unmounted mount did not fall back to local disk",
-    );
-
-    // ── Object routing: unconfigured → BackendDown ────────────────────────────
-    rd.create_bucket(proto::CreateBucket {
-        name: "cloud",
-        storage_class: proto::StorageClass::Hot,
-        backend: proto::BackendKind::Object,
-        max_bytes: 4KiB,
-    }) or raise;
-    let mut obj_kind = "ok";
-    let _obj = rd.put_object(proto::PutObjectReq {
-        bucket: "cloud", key: "k.txt", content_type: "text/plain", body: "x",
-    }) or {
-        obj_kind = tag_of(err);
-        dummy_meta()
-    };
-    std::test::assert_eq_str(obj_kind, "backend_down", "unconfigured object put → BackendDown");
-
     // ── Unknown backend name (.Other) → BackendDown carrying the name ─────────
-    // The router's dispatch matches BackendKind exhaustively with NO wildcard
-    // arm: a name no driver serves arrives as Other(name) and must surface as
-    // BackendDown with the unknown backend name in the signal — never silently
-    // swallowed or routed to a fallback driver.
-    rd.create_bucket(proto::CreateBucket {
+    r.create_bucket(proto::CreateBucket {
         name: "future",
         storage_class: proto::StorageClass::Hot,
         backend: proto::BackendKind::Other("azureblob"),
@@ -246,27 +378,32 @@ fn main() {
     }) or raise;
     let mut unknown_kind = "ok";
     let mut unknown_msg = "";
-    let _unknown = rd.put_object(proto::PutObjectReq {
-        bucket: "future", key: "k.txt", content_type: "text/plain", body: "x",
+    let _unknown = r.request_upload(proto::UploadTicketReq {
+        bucket: "future", key: "k.txt", size: 1B, sha256: proto::sha256_hex("x"),
+        content_type: "text/plain",
     }) or {
         unknown_kind = tag_of(err);
         unknown_msg = msg_of(err);
-        dummy_meta()
+        dummy_ticket()
     };
-    std::test::assert_eq_str(unknown_kind, "backend_down", "Other(azureblob) put → BackendDown");
+    std::test::assert_eq_str(unknown_kind, "backend_down", "Other(azureblob) upload → BackendDown");
     std::test::assert(
         std::str::contains(unknown_msg, "azureblob"),
         "BackendDown signal surfaces the unknown backend name",
     );
 
-    // ── Stats compose real backend liveness ───────────────────────────────────
+    // ── Control-plane stats ───────────────────────────────────────────────────
     let st = r.stats(proto::Empty { });
     std::test::assert_eq_int(Int(st.buckets), 3, "stats bucket count");
-    std::test::assert(st.local_ok, "local backend healthy");
-    std::test::assert(st.mount_ok, "mounted share healthy");
-    std::test::assert(!st.object_configured, "object backend not configured");
-    let st_dead = rd.stats(proto::Empty { });
-    std::test::assert(!st_dead.mount_ok, "unmounted share reported down");
+    std::test::assert_eq_int(Int(st.objects), 2, "stats object count");
+    std::test::assert_eq_str(st.default_node_id, "node-1", "stats default_node_id");
+    std::test::assert_eq_str(
+        st.default_node_url,
+        "http://127.0.0.1:8096",
+        "stats default_node_url",
+    );
+    std::test::assert_eq_int(Int(st.commits_recorded), 4, "stats commits_recorded");
+    std::test::assert_eq_int(Int(st.tickets_minted), 6, "stats tickets_minted");
 
     // ── list_objects (BucketKey adapter) + list_buckets ───────────────────────
     let objs = r.list_objects(proto::BucketKey { name: "tiny" });
@@ -308,7 +445,7 @@ fn main() {
     let mut gone_kind = "ok";
     let _gone = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
         gone_kind = tag_of(err);
-        proto::ObjectResp { meta: dummy_meta(), body: "" }
+        dummy_download()
     };
     std::test::assert_eq_str(gone_kind, "not_found", "deleted object → 404");
     std::test::assert_eq_int(
@@ -336,12 +473,4 @@ fn main() {
         }
     };
     std::test::assert_eq_str(missing_kind, "not_found", "deleted bucket → 404");
-
-    // ── Cleanup (payload files; empty dirs are swept by QA, see SEAMS §7.18) ──
-    std::io::fs::unlink(sentinel) or discard;
-    std::io::fs::unlink(root + "/media/a.txt") or discard;
-    std::io::fs::unlink(root + "/media/b.txt") or discard;
-    std::io::fs::unlink(mount_dir + "/share/docs/report.txt") or discard;
-    std::io::fs::unlink(cat_file) or discard;
-    std::io::fs::unlink(cat_file + ".tmp") or discard;
 }

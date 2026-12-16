@@ -1,6 +1,6 @@
 // Layer 0 — PURE Σ-proto: types, units, distinct IDs, @wire_case enums, x?: T PATCH records,
-// topic ObjectChanged, and pure validation/SHA-256 helpers.
-// ZERO publishing loci — subscriber binaries (replicator/) import this seed without
+// presigned-ticket wire records, topic ObjectChanged, and pure validation/hashing/encoding helpers.
+// ZERO publishing loci — subscriber binaries (node/) import this seed without
 // pulling publisher declarations into their fleet topology!
 // Shared architectural constitutions live in `policy/law.hl`.
 
@@ -77,16 +77,9 @@ type ObjectMeta {
     sha256: String `json:"sha256"`;
     content_type: String `json:"content_type"`;
     backend: BackendKind `json:"backend"`;
+    node_id: String = "node-1" `json:"node_id"`;
     created_at: Time `json:"created_at"`;
     updated_at: Time `json:"updated_at"`;
-}
-
-type PutObjectReq {
-    bucket: String `json:"bucket"`;
-    key: String `json:"key"`;
-    content_type: String = "application/octet-stream" `json:"content_type"`;
-    body: String `json:"body"`;
-    idempotency_key?: String;
 }
 
 type ObjectKeyReq {
@@ -94,9 +87,62 @@ type ObjectKeyReq {
     key: String `json:"key"`;
 }
 
-type ObjectResp {
+// ── Presigned transfer & node wire records ────────────────────────────────────
+// The control plane mints one-time HMAC-signed URLs directly to the storage node;
+// the node redeems them exactly once and reports a signed commit receipt back.
+
+type UploadTicketReq {
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    size: ByteCount `json:"size"`;
+    sha256: String `json:"sha256"`;
+    content_type: String = "application/octet-stream" `json:"content_type"`;
+    idempotency_key?: String;
+}
+
+type UploadTicketResp {
+    ticket_id: String `json:"ticket_id"`;
+    method: String `json:"method"`;
+    upload_url: String `json:"upload_url"`;
+    node_id: String `json:"node_id"`;
+    backend: BackendKind `json:"backend"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+type CommitNotice {
+    ticket_id: String `json:"ticket_id"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    size: ByteCount `json:"size"`;
+    sha256: String `json:"sha256"`;
+    content_type: String `json:"content_type"`;
+    backend: BackendKind `json:"backend"`;
+    node_id: String `json:"node_id"`;
+    exp_unix: Int `json:"exp_unix"`;
+    sig: String `json:"sig"`;
+}
+
+type DownloadTicketResp {
     meta: ObjectMeta `json:"meta"`;
-    body: String `json:"body"`;
+    method: String `json:"method"`;
+    download_url: String `json:"download_url"`;
+    ticket_id: String `json:"ticket_id"`;
+    node_id: String `json:"node_id"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+type NodeStats {
+    node_id: String `json:"node_id"`;
+    local_ok: Bool `json:"local_ok"`;
+    mount_ok: Bool `json:"mount_ok"`;
+    object_configured: Bool `json:"object_configured"`;
+    total_events: ItemCount `json:"total_events"`;
+    put_events: ItemCount `json:"put_events"`;
+    delete_events: ItemCount `json:"delete_events"`;
+    queued_jobs: ItemCount `json:"queued_jobs"`;
+    used_tickets: ItemCount `json:"used_tickets"`;
+    uploads_completed: ItemCount `json:"uploads_completed"`;
+    downloads_completed: ItemCount `json:"downloads_completed"`;
 }
 
 type BucketList {
@@ -110,13 +156,16 @@ type ObjectList {
     objects: bounded[ObjectMeta; 256] `json:"objects"`;
 }
 
+/// Pure control-plane `gateway` stats: catalog totals plus the default storage
+/// node it mints tickets for and its ticket/commit counters.
 type DepotStats {
     buckets: ItemCount `json:"buckets"`;
     objects: ItemCount `json:"objects"`;
     total_bytes: ByteCount `json:"total_bytes"`;
-    local_ok: Bool `json:"local_ok"`;
-    mount_ok: Bool `json:"mount_ok"`;
-    object_configured: Bool `json:"object_configured"`;
+    default_node_id: String `json:"default_node_id"`;
+    default_node_url: String `json:"default_node_url"`;
+    tickets_minted: ItemCount `json:"tickets_minted"`;
+    commits_recorded: ItemCount `json:"commits_recorded"`;
 }
 
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
@@ -204,4 +253,99 @@ fn object_id(bucket: String, key: String) -> String {
 /// Lowercase hex SHA-256 of the UTF-8 bytes of `data`.
 fn sha256_hex(data: String) -> String {
     return std::hex::encode(std::crypto::sha256(std::bytes::from_string(data)));
+}
+
+/// Lowercase hex SHA-256 of raw bytes (binary-safe: NULs survive).
+fn sha256_bytes_hex(data: Bytes) -> String {
+    return std::hex::encode(std::crypto::sha256(data));
+}
+
+/// Exactly 64 lowercase hex digits (`[0-9a-f]`) — the canonical SHA-256 wire form.
+fn validate_sha256_hex(s: String) -> Bool {
+    if len(s) != 64 {
+        return false;
+    }
+    let bv = std::str::bytes_view(s);
+    for i in 0..bv.n {
+        let c = bv.byte_at(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// RFC 3986 query encoding: every byte but the unreserved set
+/// (`A-Z a-z 0-9 - . _ ~`) becomes `%XX` uppercase — including `/` -> `%2F`
+/// and space -> `%20`, so values round-trip exactly through
+/// `std::http::query_param` (which maps `+` to space; `+` is encoded here as `%2B`).
+fn url_encode_query(s: String) -> String {
+    let bv = std::str::bytes_view(s);
+    let mut out: String = "";
+    for i in 0..bv.n {
+        let c = bv.byte_at(i);
+        let plain = (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57)
+            || c == 45
+            || c == 46
+            || c == 95
+            || c == 126;
+        if plain {
+            out += std::str::from_bytes(std::bytes::from_int(c));
+        } else {
+            out += "%" + std::str::upper(std::hex::encode(std::bytes::from_int(c)));
+        }
+    }
+    return out;
+}
+
+// ── Shared canonical signing payloads (gateway mints, node verifies) ──────────
+// One newline-joined canonical form per ticket kind; both sides build the exact
+// same string from the same fields, so any tampered field breaks the HMAC.
+
+fn canonical_upload_payload(
+    ticket_id: String,
+    bucket: String,
+    key: String,
+    size: ByteCount,
+    sha256: String,
+    content_type: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\nupload\n" + ticket_id + "\n" + bucket + "\n" + key + "\n" + to_string(size / 1B)
+        + "\n" + sha256 + "\n" + content_type + "\n" + BackendKind::name(backend) + "\n" + node_id
+        + "\n" + to_string(exp_unix);
+}
+
+fn canonical_download_payload(
+    ticket_id: String,
+    bucket: String,
+    key: String,
+    sha256: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\ndownload\n" + ticket_id + "\n" + bucket + "\n" + key + "\n" + sha256 + "\n"
+        + BackendKind::name(backend) + "\n" + node_id + "\n" + to_string(exp_unix);
+}
+
+fn canonical_commit_payload(
+    ticket_id: String,
+    bucket: String,
+    key: String,
+    size: ByteCount,
+    sha256: String,
+    content_type: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\ncommit\n" + ticket_id + "\n" + bucket + "\n" + key + "\n" + to_string(size / 1B)
+        + "\n" + sha256 + "\n" + content_type + "\n" + BackendKind::name(backend) + "\n" + node_id
+        + "\n" + to_string(exp_unix);
 }

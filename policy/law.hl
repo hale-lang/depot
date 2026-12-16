@@ -1,17 +1,20 @@
 // Layer 0 (Policy Seed): Single source of truth for Depot's architectural law.
 //
 // Imports ONLY `../proto` (never publishing seeds like `router/`) so subscriber
-// binaries (`replicator/`) adopt the shared law without pulling publisher
-// declarations into their fleet topology.
+// binaries (`node/`) adopt the shared law without pulling publisher declarations
+// into their fleet topology.
 //
 // Every binary entrypoint in the repository is bound to `DepotBase` through
-// `hale.toml` (`[claims] base = "DepotBase"`) and checked in one command via
-// `hale check --matrix .` — architectural laws live here and are proven by the
-// compiler, never merely copied across Markdown files.
+// `hale.toml` and checked in one command via `hale check --matrix .` —
+// architectural laws live here and are proven by the compiler, never merely
+// copied across Markdown files.
 
 import "../proto" as proto;
 
-/// Outbound HTTP client calls (`std::http::*`).
+/// The HTTP surface (`std::http::*`): `request`/`get`/`post`/`Client` plus the
+/// inbound server plumbing an `api::serve` exposure reaches. Claims quantify a
+/// `domain_g` (never `program`) against this group, so the exposure itself is
+/// exempt while the control-plane domain loci are proven to dial nothing.
 group net_g = { std::http::* };
 
 /// Base architectural constitution enforced on every Depot binary via `hale.toml`.
@@ -22,26 +25,32 @@ constitution DepotBase extends std::law::Standard {
     domain_is_sealed: require sealed(all domain_g);
     /// Edge/HTTP fallback surfaces never touch secrets directly.
     edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));
-    /// Non-network domain loci (catalog, replicator) never dial outbound HTTP.
+    /// Non-network domain loci (catalog, router, node engine) never dial outbound HTTP.
     isolated_never_dials_http: forbid reaches(no_net_g, net_g);
 }
 
-/// Architectural constitution for the Depot HTTP gateway binary.
+/// Architectural constitution for the Depot control-plane `gateway/` binary.
 constitution DepotGatewayLaw extends DepotBase {
-    /// The static edge never reaches storage backends except through the policy router.
-    edge_never_bypasses_router_to_backends: forbid reaches(edge_g, backends_g) avoiding router_g;
     /// The static edge never reaches the metadata catalog except through the policy router.
     edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;
+    /// Control-plane domain loci (catalog, ticket signer, router) make ZERO outbound
+    /// HTTP calls: clients talk directly to storage nodes through the presigned
+    /// transfer URLs the gateway mints. (`program` is NOT quantified against
+    /// `std::http::*` because `http::Rest` itself lives in `std::http::*`.)
+    gateway_domain_never_dials_http: forbid reaches(domain_g, net_g);
     /// Exactly one locus in the gateway publishes `proto::ObjectChanged` (the router).
     one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;
 }
 
-/// Architectural constitution for the Depot replication worker binary.
-constitution DepotReplicatorLaw extends DepotBase {
-    /// The replicator subscribes to `proto::ObjectChanged` events from the bus.
-    replicator_listens: require subscribes(some domain_g, topic proto::ObjectChanged);
-    /// The replicator process never touches secrets (it holds no backend credentials).
-    replicator_never_touches_secrets: forbid reaches(program, effects(secret_use));
-    /// The replicator process never dials outbound HTTP directly.
-    replicator_never_dials_http: forbid reaches(program, net_g);
+/// Architectural constitution for the per-host storage `node/` binary (replaces
+/// the former `DepotReplicatorLaw`; the node absorbs replication duties).
+constitution DepotNodeLaw extends DepotBase {
+    /// The storage node subscribes to `proto::ObjectChanged` events from the bus.
+    node_listens: require subscribes(some domain_g, topic proto::ObjectChanged);
+    /// The local/mount drivers never touch secret material (only the node's
+    /// ticket verifier and the object-store driver do).
+    local_drivers_never_touch_secrets: forbid reaches(local_backends_g, effects(secret_use));
+    /// The storage node never publishes object events (the gateway router is the
+    /// single publisher fleet-wide).
+    node_never_publishes_events: count publishers(topic proto::ObjectChanged) == 0;
 }

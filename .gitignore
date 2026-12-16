@@ -1,7 +1,7 @@
 .wand/
 *.log
 gateway/gateway
-replicator/replicator
+node/node
 .hale/
 bench/pinned/
 bench/work/
