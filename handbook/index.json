@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.3.0",
+  "handbook_version": "3.4.0",
   "hale_version": "0.46.0",
   "root": "HANDBOOK.md",
   "hats": [
@@ -140,7 +140,15 @@
       "title": "Autonomous Organisms (dna) & Infrastructure (habitat)",
       "summary": "Tier-1 orientation for dna::Dna organisms, record/memory/nerves/head/spine/legs/skin anatomy, 0.44.0 head-issued delegate keys (hale dna key), and local/remote hale habitat.",
       "keywords": ["dna", "habitat", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "hale dna key", "delegate", "hale habitat", "TLS"],
-      "links": ["architecture-and-laws", "systems-and-secrets"]
+      "links": ["architecture-and-laws", "systems-and-secrets", "web-ui-and-habitat-face"]
+    },
+    {
+      "id": "web-ui-and-habitat-face",
+      "path": "topics/web-ui-and-habitat-face.md",
+      "title": "Web Admin UIs for Standalone & Habitat Apps (The Hale UI Kit)",
+      "summary": "Standalone and hale habitat admin UIs: [dna.ui.admin] + operator-token vault seam, single-origin SPA fallback with takeover_raw binary font serving, authenticated SSE via fetch, @hale/tokens + @hale/components React kit, and zero-build dna/face static CSS pattern.",
+      "keywords": ["[dna.ui.admin]", "admin UI", "operator-token", "SPA", "serve_static", "takeover_raw", "@hale/tokens", "@hale/components", "dna/face", "SSE", "habitat dashboard"],
+      "links": ["http-and-api", "rpc-mcp-and-streaming", "dna-and-habitat", "architecture-and-laws"]
     }
   ],
   "recipes": [

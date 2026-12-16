@@ -1,6 +1,6 @@
 # HTTP Servers & Declarative `api` Surfaces
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [systems-and-secrets.md](systems-and-secrets.md) · [loci-and-packages.md](loci-and-packages.md) · [pond-ecosystem.md](pond-ecosystem.md) · [recipes/crud/main.hl](../recipes/crud/main.hl) · [recipes/rest_api/main.hl](../recipes/rest_api/main.hl)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [systems-and-secrets.md](systems-and-secrets.md) · [loci-and-packages.md](loci-and-packages.md) · [pond-ecosystem.md](pond-ecosystem.md) · [web-ui-and-habitat-face.md](web-ui-and-habitat-face.md) · [recipes/crud/main.hl](../recipes/crud/main.hl) · [recipes/rest_api/main.hl](../recipes/rest_api/main.hl)
 
 Choose the right HTTP abstraction for your task:
 

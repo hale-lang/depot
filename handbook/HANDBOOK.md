@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.3 · Hale 0.46.0)
+# Hale Agent Handbook (v3.4 · Hale 0.46.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -52,6 +52,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 | Linear `while` `find_index()` + `clone_cards()` + delete rebuild | **`@form(hashmap)`** (`capacity { pool entries of T indexed_by id; }`: `set`/`get`/`remove`) | [topics/collections-and-state.md](topics/collections-and-state.md) |
 | Manual UTF-8 byte loop or `/` scanner (`byte_at == 47`) | **`s.cp_count()`**, **`p.cut_last("/")`**, **`s.trim().lower()`**, **`s[lo..hi]`**, **`b'/'`** | [topics/strings-and-json.md](topics/strings-and-json.md) |
 | Hand-rolling NATS, Postgres, SQLite, migrations, TUI, or unit tables | Vendor **`hale-lang/pond`** (`[deps] pond = ...` + `hale fetch` + `vendor/pond/realtime/nats`, `pq`, `sqlite`, `units`, …) | [topics/pond-ecosystem.md](topics/pond-ecosystem.md) |
+| Building a standalone or Habitat admin web UI from scratch | **Hale UI kit** (`@hale/tokens` + `@hale/components`, or zero-build `dna/face` CSS) served single-origin via `fallback:` + `[dna.ui.admin]` | [topics/web-ui-and-habitat-face.md](topics/web-ui-and-habitat-face.md) |
 | Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
 | `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
 | Shell `for`-loops probing stdlib names or `ls ~/.local` | **`Toolchain::doc`** (or `hale doc std::<ns>[::<fn>]` / `hale doc --stdlib <word>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
@@ -94,6 +95,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 - **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, hale verify]`
 - **[topics/testing-and-tools.md](topics/testing-and-tools.md)** `[*_test.hl, std::test::*, test sandbox limits, no rmdir, dissolve() cleanup, Ops::exec shell hygiene, Toolchain::*, hale doc std::... --json]`
 - **[topics/dna-and-habitat.md](topics/dna-and-habitat.md)** `[dna::Dna, organism anatomy, record/memory/nerves/head/spine/legs/skin, hale dna key delegate, hale habitat up/graft/status, TLS CA]`
+- **[topics/web-ui-and-habitat-face.md](topics/web-ui-and-habitat-face.md)** `[[dna.ui.admin], operator-token, single-origin SPA fallback, binary font takeover_raw, SSE via fetch, @hale/tokens, @hale/components, dna/face zero-build CSS]`
 - **Compiler-Verified Recipes (checked, tested, formatted & verified with 0 findings via [verify_handbook.sh](verify_handbook.sh)):**
   - **[recipes/tower/](recipes/tower/app/main.hl)** *(Recommended default for a service!)* — Multi-seed layered tower (`core/` + `app/` `main locus`, `http::Rest` + `fallback:`, 5 `claims`, `hale verify` 0 findings).
   - **[recipes/systems/](recipes/systems/app/main.hl)** *(Secrets, crypto, outbound HTTP & atomic fs!)* — `@sealed` `Credential.reveal_text()` + `hmac_sha256` + `std::hex::encode` + `std::http::request`, atomic `std::io::fs` + mount sentinel, configured `main locus` env injection, `hale verify` 0 findings!

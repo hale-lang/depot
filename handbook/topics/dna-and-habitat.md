@@ -1,6 +1,6 @@
 # Autonomous Organisms (`dna`) & Infrastructure (`habitat`) (`Hale 0.44.0`)
 
-Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [systems-and-secrets.md](systems-and-secrets.md)
+Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [systems-and-secrets.md](systems-and-secrets.md) · [web-ui-and-habitat-face.md](web-ui-and-habitat-face.md)
 
 Use this node as a **Tier-1 map** when working on a Hale **organism** (`dna/org/`, `hale dna`, `hale habitat`). If you are building a regular service or CLI, stay at `core/` + `app/` (`main locus`) or `fleet/` (`fleet locus`) — **plain Hale programs need no habitat or DNA!**
 
