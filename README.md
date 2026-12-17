@@ -1,6 +1,6 @@
 # `depot` — Object Storage for the Hale Ecosystem
 
-> **Depot v2.1 — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
+> **Depot v2.2 — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus an operator admin plane (bearer-gated `/admin/v1/*` with SSE events), Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
 
 `depot` serves two intentional purposes at once:
 
@@ -9,9 +9,10 @@
    plane and independent storage-node binaries (the same way a unified model gateway wraps heterogeneous LLM
    backends behind one clean contract).
 2. **A long-term training, evaluation, and stress-testing ground for Hale coding models, prompts, and agent
-   harnesses** — a real 11-seed, 2-binary Hale workspace with compiler-verified `claims`, `hale verify`
-   (`0 findings`), `hale fleet check`, and a 191-assertion live 2-node NATS E2E suite designed to benchmark
-   models, harvest language/handbook friction, and stress-test multi-agent workflows.
+   harnesses** — a real 12-seed, 2-binary Hale workspace (an 8-seed unit-test matrix: `proto`, `tickets`,
+   `catalog`, `backends`, `placement`, `router`, `nodestore`, `admin`) with compiler-verified `claims`,
+   `hale verify` (`0 findings`), `hale fleet check`, and a 232-assertion live 2-node NATS E2E suite designed
+   to benchmark models, harvest language/handbook friction, and stress-test multi-agent workflows.
 
 ---
 
@@ -52,6 +53,13 @@ unmounted share ever trick a service into filling the host's root disk.
   remembers each winning `node_id -> transfer_url`, so downloads always target the exact node holding the blob.
   With `DEPOT_NATS_URL` unset the auctioneer is disabled and the router keeps its static `node_id` / `node_url`
   fallback, which keeps broker-less unit tests green.
+- **One gateway origin, an operator plane, and a face for `hale habitat` (v2.2):** the `admin/` seed adds three
+  focused Layer-1 loci — `OperatorBearer` (exact `Authorization: Bearer <token>` gate), `StaticUi` (pure static
+  file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text exposition) — wired into the
+  gateway's single front (`GatewayFront`): `/healthz` (always open), `/metrics`, the bearer-gated
+  `/admin/v1/status`, `/admin/v1/nodes` and the SSE `/admin/v1/events` (`text/event-stream`, initial
+  `event: ready` snapshot), plus a single-origin static SPA UI when `DEPOT_UI_DIR` is set. `hale.toml` carries
+  the `[dna]` organism manifest so Depot runs both standalone and inside a Habitat.
 
 ---
 
@@ -86,9 +94,12 @@ Layer 1 (domain Σ)      tickets/      @sealed TicketSigner (HMAC-SHA256 via `st
                                       ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                       PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
                                       /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
+                        admin/        @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
+                                      resolver, traversal-safe), @sealed DepotMetrics (Prometheus exposition)
 
 Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:,
-                                      nats::NatsAdapter bindings, 127.0.0.1:8095, ZERO backends import)
+                                      one `GatewayFront` edge locus, nats::NatsAdapter bindings,
+                                      127.0.0.1:8095, ZERO backends import)
                         node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
                                       NodeHttp on 127.0.0.1:8096, pinned `NatsConn` + `NatsBidder`,
                                       nats::NatsAdapter bindings — boots in any order)
@@ -109,7 +120,8 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 | `placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
 | `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
 | `nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
-| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:`, `nats::NatsAdapter` bindings, pinned `NatsConn`, split `placement` pools | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text), `std::http::SseWriter` / `BodyWriter` | `hale check` · `hale test` |
+| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:`, one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn`, split `placement` pools | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, pinned `NatsConn` + `NatsBidder`, `nats::NatsAdapter` bindings | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `nats::NatsAdapter` bindings, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
@@ -124,6 +136,34 @@ from source with:
 hale doc ./policy
 hale check --matrix .
 ```
+
+### Habitat Organism Manifest (`[dna]` in `hale.toml`)
+
+`hale.toml` declares Depot as a Habitat-ready organism alongside its environments and fleets, so the service runs
+both standalone and plugged into `hale habitat`:
+
+```toml
+[dna]
+needs = ["nerves"]
+brings = ["broker"]
+
+[dna.ui.admin]
+label = "depot admin"
+service = "gateway"
+path = "/"
+login = "operator-token"
+
+[dna.secrets.operator-token]
+kind = "drawn"
+readers = ["gateway"]
+person = "read"
+```
+
+`[dna.ui.admin]` points Habitat at the gateway's single origin (`/`), and `[dna.secrets.operator-token]` names the
+`gateway` as the one reader of the vault slot `HALE_SECRET_OPERATOR_TOKEN` — which `gateway/main.hl` reads
+directly into the `std::secret::Credential` that `admin::OperatorBearer` holds. With neither a standalone
+`DEPOT_OPERATOR_TOKEN` nor a Habitat vault secret configured, the admin plane stays in standalone dev mode
+(`auth_required: false`); once either is set, `/admin/v1/*` is bearer-gated.
 
 ### Vendored NATS Transport (`[deps] pond`)
 
@@ -156,6 +196,7 @@ hale test ./backends
 hale test ./placement
 hale test ./router
 hale test ./nodestore
+hale test ./admin
 
 # 3. Strict architecture & law verification (MUST report 0 findings)
 hale verify ./gateway
@@ -185,12 +226,14 @@ docker run --rm -d -p 127.0.0.1:4222:4222 nats:2.11-alpine
 mkdir -p /tmp/depot-local /tmp/depot-mount
 touch /tmp/depot-mount/.depot-mounted
 
-# 3. Start the control-plane gateway (HTTP API + status index on 127.0.0.1:8095)
+# 3. Start the control-plane gateway (HTTP API, admin plane, /metrics and static UI on 127.0.0.1:8095)
 DEPOT_TICKET_SECRET="$SECRET" \
 DEPOT_CATALOG_FILE=/tmp/depot-catalog.json \
 DEPOT_NATS_URL=nats://127.0.0.1:4222 \
 DEPOT_NODE_ID=node-1 \
 DEPOT_NODE_URL=http://127.0.0.1:8096 \
+DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
+DEPOT_UI_DIR=/path/to/ui/dist \
 ./gateway/gateway &
 
 # 4. Start a storage node (it bids in the placement auction and holds reservations)
@@ -219,9 +262,12 @@ one-time transfer tickets and the node's commit receipts.
 | `DEPOT_NODE_PORT` / `DEPOT_NODE_ID` / `DEPOT_GATEWAY_URL` | node | Listen port (default `8096`), node identity (default `node-1`), commit-receipt target (default `http://127.0.0.1:8095`) |
 | `DEPOT_LOCAL_ROOT` / `DEPOT_MOUNT_DIR` | node | Local disk root and mounted-share root (defaults `/tmp/depot-local`, `/tmp/depot-mount`) |
 | `DEPOT_CATALOG_FILE` / `DEPOT_NODE_URL` | gateway | Catalog snapshot path and the static fallback node URL used when no broker is configured |
+| `DEPOT_OPERATOR_TOKEN` | gateway | Standalone operator bearer token for `/admin/v1/*`; unset/empty means standalone dev mode (`auth_required: false`, admin endpoints answer openly) |
+| `HALE_SECRET_OPERATOR_TOKEN` | gateway | Habitat vault slot holding the operator token; when set, `OperatorBearer` reads it through `std::secret::Credential` and `/admin/v1/*` is bearer-gated |
+| `DEPOT_UI_DIR` | gateway | Directory holding the built SPA (`index.html` + `assets/*`); unset/empty disables the static UI (every non-API path `404`s) |
 | `DEPOT_TICKET_SECRET` | gateway, node | The shared HMAC key, read directly by `std::secret::Signer` |
 
-### Run the Live End-to-End Smoke Suite (191 Assertions, 2 Nodes)
+### Run the Live End-to-End Smoke Suite (232 Assertions, 2 Nodes)
 
 ```sh
 sh smoke_e2e.sh
@@ -244,6 +290,18 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   download URL pointing directly at `:8097`; minting an upload ticket without uploading holds `reserved_bytes`
   / `active_reservations` on the winning node until the commit, then drops back to `0`; and stopping `node-2`
   fails over cleanly to `node-1` (`:8096`). `/api/stats` reports `auctions_run`.
+- **The v2.2 admin-plane contract:** the gateway is booted with `DEPOT_OPERATOR_TOKEN` and `DEPOT_UI_DIR`, and
+  the suite asserts `/admin/v1/status`, `/admin/v1/nodes` and `/admin/v1/events` answer `401` anonymously and
+  with a wrong token, then `200` with the operator bearer — `AdminStatusResp` (`auth_required: true`,
+  `ui_enabled: true`, accurate counters, `known_nodes`) and `AdminNodesResp` (both `node-1` and `node-2` with
+  `last_seen`); the SSE stream returns `Content-Type: text/event-stream` with an `event: ready` JSON `data:`
+  frame; unauthenticated `GET /metrics` returns Prometheus `text/plain` carrying `depot_buckets`,
+  `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`,
+  `depot_auctions_run` and `depot_known_nodes`; and the single-origin static SPA UI serves `GET /` and the SPA
+  route `/buckets/view` as `text/html` (`Cache-Control: no-cache`), `/assets/app.js` and `/assets/font.woff2`
+  with `Cache-Control: public, max-age=31536000, immutable` (the `.woff2` byte-exact, embedded NULs surviving),
+  `404` for a missing asset, and rejects `/../etc/passwd` path traversal with `400`. Total: **232 passed,
+  0 failed**.
 
 ### HTTP API Surface
 
@@ -251,8 +309,12 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 
 | Method & Path | Handler | Notes |
 |---|---|---|
-| `GET /healthz` | `DepotFallback` | `200` `{"ok":true,"service":"depot"}` |
-| `GET /` | `DepotFallback` | Compact HTML status & API index |
+| `GET /healthz` | `DepotFallback` | `200` `{"ok":true,"service":"depot"}` — always open |
+| `GET /metrics` | `DepotFallback` + `DepotMetrics` | `200` `text/plain; version=0.0.4; charset=utf-8` Prometheus exposition: `depot_buckets`, `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` (unauthenticated, for scrapers) |
+| `GET /admin/v1/status` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminStatusResp`: the counters plus `auth_required`, `ui_enabled`, `known_nodes` (`401` `{"error":"unauthorized"}` on a missing/wrong bearer when a token is configured) |
+| `GET /admin/v1/nodes` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
+| `GET /admin/v1/events` | `DepotFallback` + `OperatorBearer` | Bearer-gated SSE stream (`text/event-stream`, `Cache-Control: no-cache`), emitting an initial `event: ready` frame whose `data:` is the current `AdminStatusResp` JSON |
+| `GET /`, `/buckets/*`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static SPA UI when `DEPOT_UI_DIR` is set: `/` and non-API/non-admin/non-asset paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
 | `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded`, `auctions_run` |
 | `GET /api/buckets` | `StorageRouter` | List all configured buckets |
 | `POST /api/buckets` | `StorageRouter` | Create bucket (`201`; `backend`: `local \| mount \| object`, `storage_class`: `hot \| warm \| cold`) |
@@ -301,8 +363,10 @@ service for the Hale ecosystem:
    transitions (`Hot` -> `Warm` -> `Cold`), and runs periodic SHA-256 bit-rot verification.
 3. **Replica-aware placement & read-through caching:** let the auction weight a bucket's replica count so reads
    survive an offline mount share or cold-tier latency via local cache promotion.
-4. **Live Web Console on `fallback:`:** replace the minimal HTML index in `gateway/main.hl` with an interactive
-   browser console showing bucket utilization, live node health, object browser, and recent replication activity.
+4. **Interactive admin console over the v2.2 plane:** the gateway already serves a single-origin static SPA
+   (`DEPOT_UI_DIR`) against the bearer-gated `/admin/v1/*` API and the SSE `/admin/v1/events` stream; the next
+   step is a fuller browser console on that seam — bucket utilization, live node health, object browser and
+   recent replication activity — with streaming admin events beyond the initial `ready` snapshot.
 
 ---
 
@@ -312,7 +376,7 @@ Because Hale is out-of-distribution for frontier and local models alike, simple 
 early. `depot` was specifically engineered as a **multi-seed, multi-binary, compiler-verified evaluation ground**
 that stresses every hard dimension of autonomous software engineering at once:
 
-- **Architectural decomposition & seam discipline** across 11 seeds (`SPEC.md` -> `SEAMS.md` -> parallel workers
+- **Architectural decomposition & seam discipline** across 12 seeds (`SPEC.md` -> `SEAMS.md` -> parallel workers
   -> integration -> E2E QA).
 - **Compile-time law proving** (`hale verify` `0 findings`, `adopt`, `forbid reaches ... avoiding`,
   `effects(secret_use)`, `placement` sync/async I/O separation, `hale fleet check`).

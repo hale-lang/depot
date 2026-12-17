@@ -1,4 +1,4 @@
-# `depot` v2.1 — Control-Plane Gateway + Storage Nodes in Hale (`Local` + `Mount` + `Object`), NATS Placement Auctions
+# `depot` v2.2 — Control-Plane Gateway + Storage Nodes in Hale (`Local` + `Mount` + `Object`), NATS Placement Auctions, Admin Plane & Habitat Manifest
 
 **Goal:** Build **Depot**, an idiomatic multi-seed + multi-binary Hale object storage system that splits the
 **control plane** (`gateway/`) from per-host **storage capacity** (`node/`, absorbing the former `replicator/`)
@@ -27,6 +27,32 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
   always target the exact node holding the blob (`ObjectMeta.node_url`).
 - **2-node live E2E:** `smoke_e2e.sh` boots an ephemeral Docker NATS broker plus one gateway and **two** nodes
   (`node-1` unmounted / `1KiB`, `node-2` mounted / `1MiB`) and asserts **191 checks**.
+
+**v2.2 additions:**
+- **Operator admin plane + `admin/` seed (Layer 1):** three focused `@sealed` loci — `OperatorBearer` (exact
+  `Authorization: Bearer <token>` gate; standalone dev mode when no token is configured), `StaticUi` (pure static
+  file resolver with traversal rejection) and `DepotMetrics` (Prometheus text exposition).
+- **Single-origin gateway (`:8095`):** `/healthz` (always open), `/metrics` (Prometheus `text/plain; version=0.0.4`),
+  the bearer-gated `/admin/v1/status` (`AdminStatusResp`), `/admin/v1/nodes` (`AdminNodesResp`) and
+  `/admin/v1/events` (SSE `text/event-stream` via `std::http::SseWriter` + `BodyWriter`, initial `event: ready`
+  snapshot), and the static SPA UI served on the same origin.
+- **`GatewayFront` — one edge locus:** the gateway's whole edge surface (router, operator bearer, static UI,
+  metrics, `DepotFallback`) lives in a single child locus `GatewayFront`, exposed by one `api::serve` on
+  `127.0.0.1:8095` (`placement { front: cooperative(pool = edge) where async_io; conn: pinned; }`) — the router is
+  no longer a separate pooled locus, so all edge traffic crosses one locus boundary.
+- **Lazy `BucketCatalog` loading:** the snapshot is read on the **first** public catalog call (`ensure_loaded()`
+  latch), never in `birth()`, so a hosting locus (`api::serve` / `std::http::Server`) never performs blocking
+  `std::io::fs::read_file` at birth. Bad/absent snapshot files still start empty.
+- **`NodeDirectory` observability:** entries carry `last_seen: Time` (refreshed on every `remember_node`), and
+  `StorageRouter` exposes the pure queries `list_nodes() -> AdminNodesResp` and
+  `admin_status(auth_required, ui_enabled) -> AdminStatusResp` for the admin plane and `/metrics`.
+- **Habitat organism manifest (`hale.toml`):** `[dna]` (`needs = ["nerves"]`, `brings = ["broker"]`),
+  `[dna.ui.admin]` (`label`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`) and
+  `[dna.secrets.operator-token]` (`kind = "drawn"`, `readers = ["gateway"]`, `person = "read"`) — the gateway reads
+  the vault slot `HALE_SECRET_OPERATOR_TOKEN` directly into the `std::secret::Credential` that `OperatorBearer`
+  holds.
+- **8-seed test matrix + 232 live E2E checks:** `proto`, `tickets`, `catalog`, `backends`, `placement`, `router`,
+  `nodestore`, `admin`; `smoke_e2e.sh` now asserts **232 passed, 0 failed**.
 
 > **Single Source of Truth for Architectural Laws:** Do NOT copy architectural claims into prose or inline binary
 > blocks — every law is declared once in [`policy/law.hl`](./policy/law.hl) (`hale doc ./policy`) and enforced
@@ -67,8 +93,11 @@ Layer 1 (domain Σ):      tickets/      @sealed TicketSigner (HMAC-SHA256 via st
                                        ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                        PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
                                        /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
+                         admin/        @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
+                                       resolver, traversal-safe), @sealed DepotMetrics (Prometheus exposition)
 Layer 2 (binaries ⊥):    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
-                                       fallback:, nats::NatsAdapter bindings, pinned NatsConn, 127.0.0.1:8095)
+                                       fallback:, ONE `GatewayFront` edge locus, nats::NatsAdapter bindings,
+                                       pinned NatsConn, 127.0.0.1:8095)
                          node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
                                        NodeHttp on 127.0.0.1:8096, pinned NatsConn + NatsBidder,
                                        nats::NatsAdapter bindings — boots in ANY order)
@@ -197,6 +226,12 @@ declarations into their fleet topology!
 - **`hale.toml`**: `[deps] pond = { git = "https://github.com/hale-lang/pond", rev = "..." }` (vendored into
   `vendor/pond/` by `hale fetch`); `[environments.depot] constitution = "DepotBase"`,
   `entrypoints = ["gateway", "node"]` (the former `"replicator"` entrypoint is gone); `[fleets] local = "fleet"`.
+  **v2.2 Habitat organism manifest:** `[dna] needs = ["nerves"]`, `brings = ["broker"]`; `[dna.ui.admin]`
+  `label = "depot admin"`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`;
+  `[dna.secrets.operator-token]` `kind = "drawn"`, `readers = ["gateway"]`, `person = "read"` — the manifest's
+  reader must actually read the slot, and `gateway/main.hl` does
+  (`std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") }` inside `OperatorBearer`).
+  `hale check --matrix .` reports `8/8` (entrypoint, environment) pairs with the `[dna.*]` sections in place.
 
 ### 3. `tickets/` (Layer 1 — Shared One-Time HMAC Ticket Signing)
 Imports `../proto`. The ONE shared signing module imported by BOTH the control plane (which mints) and the node
@@ -231,7 +266,9 @@ Imports `../proto`. Must NEVER touch `std::http::*` or `std::secret::*`.
   - `closure quota_conserved`: `self.total_used ~~ self.bytes_added - self.bytes_removed within 0KiB;` on
     `epoch tick;` — every mutation path moves both sides in lock-step; the router's `on_failure` restarts the
     catalog on a violation instead of silent quota drift.
-  - Atomic JSON persistence (`mkdir_all` + `.tmp` + `rename`) loaded in `birth()`.
+  - Atomic JSON persistence (`mkdir_all` + `.tmp` + `rename`). **v2.2: lazy load** — the snapshot is read on the
+    FIRST public call (`ensure_loaded()` latch), never in `birth()`, so a hosting locus never performs blocking
+    `std::io::fs::read_file` at birth; a bad or absent file still starts empty.
   - Methods: `create_bucket`, `patch_bucket` (rejects shrinking `max_bytes` below `used_bytes` with `Conflict`),
     `get_bucket`, `list_buckets`, `delete_bucket` (rejects non-empty bucket with `Conflict`),
     `check_quota(bucket, key, new_size)` (accounts for overwriting an existing key), `record_put(meta)`,
@@ -307,8 +344,11 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
 - `@form(lru_cache, cap = 256)` `MetaCache` (`proto::ObjectMeta indexed_by id`) and `IdemCache`
   (`SeenPut { idempotency_key, object_id } indexed_by idempotency_key`).
 - **`NodeDirectory`** — a bounded `@form(hashmap)` (`pool entries of NodeEntry indexed_by node_id;`, entry
-  `{ node_id, transfer_url }`) recording every node the control plane has seen win an auction, plus the static
-  fallback node seeded in `birth()`. It is the ONLY place a `node_id` is turned back into a transfer URL.
+  `{ node_id, transfer_url, last_seen: Time }` — `last_seen` refreshed on every `remember_node`) recording every
+  node the control plane has seen win an auction, plus the static fallback node seeded in `birth()`. It is the
+  ONLY place a `node_id` is turned back into a transfer URL. v2.2 adds the pure admin queries on
+  `StorageRouter`: `list_nodes() -> proto::AdminNodesResp` (copying each entry through a helper to avoid a
+  hot-path copy) and `admin_status(auth_required, ui_enabled) -> proto::AdminStatusResp`.
 - `@sealed locus StorageRouter`:
   - Owns `catalog: catalog::BucketCatalog`, `signer: tickets::TicketSigner`, `meta_cache`, `idem`,
     `auctioneer: placement::Auctioneer = placement::Auctioneer { }` (its empty-`nats_url` default disables
@@ -392,28 +432,71 @@ Imports ONLY `../proto`, `../backends`, `../tickets`. Split from `node/main.hl` 
   `GET /d/:ticket_id` (200 bytes + ETag, 410 replay, 404 missing, 503 unmounted share), and unconfigured
   signer fail-closed (`503`).
 
+### 7b. `admin/` (Layer 1 — Operator Admin Surface, Static UI Resolver & Metrics)
+Imports `../proto` only — no catalog, no drivers, no `main locus`. Three focused, unit-testable `@sealed` loci:
+
+- **`OperatorBearer`** (`token: String = ""`, `vault_cred: std::secret::Credential = std::secret::Credential { }`):
+  - `auth_required() -> Bool` — true when either the inline `DEPOT_OPERATOR_TOKEN` or the Habitat vault slot
+    `HALE_SECRET_OPERATOR_TOKEN` is configured.
+  - `authorized(auth_header: String) -> Bool` — dev-open when `!auth_required()`; otherwise requires an exact
+    `Authorization: Bearer <token>` match (inline compare, or `vault_cred.matches(...)` so the vault-held token is
+    never revealed), failing closed on a missing, malformed or wrong header. `gateway/main.hl` answers `401`
+    `{"error":"unauthorized"}` on failure.
+  - `principal(token)` / a denial detail seam for the admin surface. Kept OUT of `edge_g`, so the
+    `edge_never_touches_secrets` law stays certified.
+- **`StaticUi`** (`ui_dir: String = ""`): `enabled()` (`len(self.ui_dir) > 0`), pure `safe_rel_path(req_path)`
+  (rejects `..`, backslashes, NUL bytes and leading/double slashes; maps `/` -> `index.html`), `mime_for(path)`
+  (`.html`/`.js`/`.css`/`.json`/`.svg`/`.png`/`.woff2`/`.ico`, fallback `application/octet-stream`), and
+  `resolve_file(req_path) -> StaticAsset { ok, status, content_type, cache_control, body: Bytes }`:
+  `/assets/*` -> `Cache-Control: public, max-age=31536000, immutable`, HTML -> `no-cache`, non-API/non-admin/
+  non-asset SPA paths (`/buckets/*`) fall back to `index.html`, **`400`** on path traversal, **`404`** when
+  `ui_dir` is unset or the asset is missing. Bodies are `Bytes`, so NUL-bearing assets survive.
+- **`DepotMetrics`**: `render(st: proto::AdminStatusResp) -> String` builds the Prometheus text exposition
+  (`std::metrics::Registry { namespace: "depot" }`) with `depot_buckets`, `depot_objects`, `depot_total_bytes`,
+  `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` — served as
+  `text/plain; version=0.0.4; charset=utf-8`.
+- Tests in `admin/tests/admin_test.hl`: bearer dev-open vs `401` (missing / wrong) when a token is set, `StaticUi`
+  (`index.html`, `/assets/app.js` immutable header, binary `.woff2` with embedded NULs, SPA fallback
+  `/buckets/123` -> `index.html`, `/../etc/passwd` -> `400`, missing asset -> `404`), and the Prometheus render.
+
 ### 8. `gateway/` (Layer 2 — Binary #1: `main locus DepotGateway`, the control plane)
-Imports `../proto`, `../policy`, `../catalog`, `../tickets`, `../router` — **ZERO `../backends` import**.
-Wires `DEPOT_CATALOG_FILE` (default `/tmp/depot-catalog.json`), `DEPOT_NODE_ID` (default `node-1`),
-`DEPOT_NODE_URL` (default `http://127.0.0.1:8096`).
+Imports `../proto`, `../policy`, `../catalog`, `../tickets`, `../router`, `../placement`, `../admin` — **ZERO
+`../backends` import**. Wires `DEPOT_CATALOG_FILE` (default `/tmp/depot-catalog.json`), `DEPOT_NODE_ID` (default
+`node-1`), `DEPOT_NODE_URL` (default `http://127.0.0.1:8096`), `DEPOT_NATS_URL`, `DEPOT_OPERATOR_TOKEN` (default
+`""` = standalone dev mode) and `DEPOT_UI_DIR` (default `""` = static UI disabled); the operator token's Habitat
+vault slot is read directly (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into `OperatorBearer.vault_cred`.
 
 - `DepotFallback` (`@unbounded fn handle(req) -> std::http::Response`): `GET /healthz` ->
-  `200 application/json {"ok":true,"service":"depot"}`; `GET /` -> compact HTML index documenting the split API
-  surface (bucket CRUD, `POST /api/uploads`, `POST /api/commits`, `GET /api/objects/{bucket}/{key}` download
-  tickets, `DELETE /api/objects/{bucket}/{key}`); `404` otherwise.
+  `200 application/json {"ok":true,"service":"depot"}` (always open); `GET /metrics` -> Prometheus text from
+  `DepotMetrics.render(self.status_snapshot())`; the bearer-gated admin plane `GET /admin/v1/status` ->
+  `AdminStatusResp`, `GET /admin/v1/nodes` -> `AdminNodesResp` (via `StorageRouter::list_nodes()`), and
+  `GET /admin/v1/events` -> `text/event-stream` (`Cache-Control: no-cache`) written through
+  `std::http::BodyWriter` + `std::http::SseWriter`, emitting an initial `event: ready` frame whose `data:` is the
+  current `AdminStatusResp` JSON, then `sse.end()`; and, for any `GET` path that is not `/api/*` or `/admin/*`,
+  the static SPA UI resolved by `StaticUi` — binary-safe (`send_fd` + `close_fd` with `takeover_raw: true`) so
+  `.woff2`/`.png` assets keep their NUL bytes. `404` otherwise.
+- `GatewayFront` — the gateway's whole edge surface in ONE child locus (`router`, `op_auth: OperatorBearer`,
+  `ui: StaticUi`, `metrics: DepotMetrics`, `fallback: DepotFallback`, `bearer: NoBearer`, `web: api::Exposure`),
+  exposed by a single `api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json,
+  principals: self.bearer, anonymous: "public", fallback: self.fallback }, as: "web", receivers: { StorageRouter:
+  self.router }, bound: 64, on_full: refuse)`.
 - Local role-group bindings (`net_g` imported from `policy/law.hl`):
-  `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter }`,
-  `catalog_g = { catalog::BucketCatalog }`, `router_g = { router::StorageRouter }`,
-  `edge_g = { DepotFallback }`, `no_net_g = { catalog::BucketCatalog, tickets::TicketSigner }`.
+  `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter, placement::Auctioneer,
+  admin::OperatorBearer, admin::StaticUi, admin::DepotMetrics }`, `catalog_g = { catalog::BucketCatalog }`,
+  `router_g = { router::StorageRouter }`, `edge_g = { admin::StaticUi }` (the static UI edge locus only —
+  `OperatorBearer` stays a domain locus so `edge_never_touches_secrets` holds),
+  `no_net_g = { catalog::BucketCatalog, tickets::TicketSigner }`.
 - `main locus DepotGateway`:
-  - **`claims { adopt DepotGatewayLaw; }`** — ZERO inline claims; all laws come from `policy/law.hl`.
-  - Serves `router::DepotApi` over `http::Rest` (`bind: "127.0.0.1:8095"`, `codec: json`,
-    `anonymous: "public"`, `fallback: self.front`, `receivers: { StorageRouter: self.router }`, `bound: 64`,
-    `on_full: refuse`).
-  - `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }` (the ONE publisher; attaches after the
-    node creates the socket).
-  - `placement`: `router: cooperative(pool = work);` (plain pool — NO `where async_io`, it touches blocking
-    `std::io::fs` for catalog persistence), `web` and `front`: `cooperative(pool = edge) where async_io;`.
+  - **`claims { adopt DepotGatewayLaw; }`** — ZERO inline claims from `policy/law.hl`, plus the two
+    gateway-local count claims `bid_requested_is_node_local` / `bid_offered_is_node_local`
+    (`count subscribers(...) == 0` for the node-local auction handoff topics).
+  - `params { front: GatewayFront = GatewayFront { }; conn: nats::NatsConn { ... }; }` — the edge is one
+    `GatewayFront` child locus; the pinned `NatsConn` carries the bound topics.
+  - `bindings { proto::ObjectChanged: nats::NatsAdapter { }; proto::PlacementAward: nats::NatsAdapter { }; }` —
+    over NATS (no unix socket, no boot order).
+  - `placement { front: cooperative(pool = edge) where async_io; conn: pinned; }` — ONE edge locus for the whole
+    HTTP surface; the catalog loads lazily on its first public call (`ensure_loaded()`), so no blocking
+    `std::io::fs::read_file` happens at birth.
 - Must pass `hale check --matrix .`, `hale verify ./gateway` (**0 findings**), `hale build ./gateway`.
 
 ### 9. `node/` (Layer 2 — Binary #2: `main locus StorageNode`, replaces `replicator/`)
@@ -452,32 +535,40 @@ Imports `../gateway`, `../node`, `../proto`.
 
 ---
 
-## Run Order (node first!)
+## Run Order (any boot order — NATS, no unix socket)
 
-The storage node is the `proto::ObjectChanged` subscriber and creates `/tmp/depot-events.sock`; the gateway is
-the one publisher and attaches second (a declared binding the broker cannot honor fails birth). Always remove a
-stale socket first, then start the node, wait for the socket, then start the gateway:
+Both binaries bind `proto::ObjectChanged` / `proto::PlacementAward` over NATS (`nats::NatsAdapter`), so there is
+no unix socket and no required boot order: start a broker, then the gateway and any number of nodes in whatever
+order suits you. The gateway additionally takes `DEPOT_OPERATOR_TOKEN` (or the Habitat vault slot
+`HALE_SECRET_OPERATOR_TOKEN`) for the admin plane and `DEPOT_UI_DIR` for the static SPA UI.
 
 ```sh
-rm -f /tmp/depot-events.sock
 mkdir -p /tmp/depot-local /tmp/depot-mount
 touch /tmp/depot-mount/.depot-mounted
 
-DEPOT_TICKET_SECRET=... DEPOT_LOCAL_ROOT=/tmp/depot-local DEPOT_MOUNT_DIR=/tmp/depot-mount \
-  DEPOT_GATEWAY_URL=http://127.0.0.1:8095 DEPOT_NODE_ID=node-1 ./node/node &
-until [ -S /tmp/depot-events.sock ]; do sleep 0.1; done
+DEPOT_TICKET_SECRET=... DEPOT_NATS_URL=nats://127.0.0.1:4222 \
+  DEPOT_CATALOG_FILE=/tmp/depot-catalog.json DEPOT_NODE_URL=http://127.0.0.1:8096 \
+  DEPOT_NODE_ID=node-1 DEPOT_OPERATOR_TOKEN=... DEPOT_UI_DIR=/path/to/ui/dist \
+  ./gateway/gateway &
 
-DEPOT_TICKET_SECRET=... DEPOT_CATALOG_FILE=/tmp/depot-catalog.json \
-  DEPOT_NODE_URL=http://127.0.0.1:8096 DEPOT_NODE_ID=node-1 ./gateway/gateway &
+DEPOT_TICKET_SECRET=... DEPOT_NATS_URL=nats://127.0.0.1:4222 \
+  DEPOT_LOCAL_ROOT=/tmp/depot-local DEPOT_MOUNT_DIR=/tmp/depot-mount \
+  DEPOT_GATEWAY_URL=http://127.0.0.1:8095 DEPOT_NODE_ID=node-1 ./node/node &
 ```
 
-`sh smoke_e2e.sh` runs the live end-to-end suite (145 assertions) against both real binaries: health & stats on
-`:8095` and `:8096`, bucket CRUD, `POST /api/uploads` -> direct raw `PUT` to the node's `upload_url` -> catalog
-lists the object, upload replay `410`, tampered sig/params `403`, wrong size/sha256 `400`, pre-upload quota
-`422`, duplicate `idempotency_key` `409`, `GET /api/objects/{bucket}/{key}` -> direct `GET` on `download_url`
--> exact bytes + `ETag`, download replay `410`, Mount round-trip then removing `.depot-mounted` -> `503
-BackendDown` without corrupting the catalog, `DELETE` `204` -> async blob removal on `$LOCAL_ROOT` with
-`/node/stats` `delete_events >= 1`, and gateway restart reloading the catalog with fresh working download URLs.
+`sh smoke_e2e.sh` runs the live end-to-end suite (**232 assertions, 232 passed / 0 failed**) against the real
+binaries and an ephemeral NATS broker: health & stats on `:8095`, `:8096` and `:8097`; bucket CRUD;
+`POST /api/uploads` -> direct raw `PUT` to the winning node's `upload_url` -> catalog lists the object; upload
+replay `410`, tampered sig/params `403`, wrong size/sha256 `400`, pre-upload quota `422`, duplicate
+`idempotency_key` `409`; `GET /api/objects/{bucket}/{key}` -> direct `GET` on `download_url` -> exact bytes +
+`ETag`; download replay `410`; Mount round-trip then removing `.depot-mounted` -> `503 BackendDown` without
+corrupting the catalog; `DELETE` `204` -> async blob removal on `$LOCAL_ROOT` with `/node/stats`
+`delete_events >= 1`; gateway restart reloading the catalog with fresh working download URLs; the v2.1 auction
+contract (mount routing, headroom routing, hold release, failover to `node-1`); and the v2.2 admin-plane
+contract (bearer-gated `/admin/v1/status`, `/admin/v1/nodes`, SSE `/admin/v1/events` with `event: ready`,
+unauthenticated Prometheus `/metrics`, and the single-origin static SPA UI: `/` and SPA fallback as
+`text/html` `no-cache`, `/assets/*` immutable and byte-exact including embedded NULs, `404` on a missing asset,
+`400`/`404` on path traversal).
 
 ---
 
@@ -485,7 +576,7 @@ BackendDown` without corrupting the catalog, `DELETE` `204` -> async blob remova
 
 1. `hale check --matrix .`
 2. `hale check --units ./proto`
-3. Run `hale test` per seed: `hale test ./proto && hale test ./tickets && hale test ./catalog && hale test ./backends && hale test ./router && hale test ./nodestore`
+3. Run `hale test` per seed (8-seed matrix): `hale test ./proto && hale test ./tickets && hale test ./catalog && hale test ./backends && hale test ./placement && hale test ./router && hale test ./nodestore && hale test ./admin`
 4. `hale verify ./gateway` and `hale verify ./node` (`0 findings` on both)
 5. `hale fleet check ./fleet`
 6. `hale fmt --check` on all `.hl` files
