@@ -33,7 +33,12 @@
 //                             answer `200` committed `proto::ObjectMeta` JSON
 //       GET /d/:ticket_id  -> HMAC (`403`), expiry (`410`), single-use (`410`),
 //                             read raw bytes (`404`/`503`), verify SHA-256 (`500`),
-//                             mark spent, answer `200` with `ETag: "<sha256>"`
+//                             `If-None-Match` (`304`, ticket preserved),
+//                             `Range` (`206` + `Content-Range`, `416` + `bytes */total`
+//                             ticket preserved), mark spent, answer `200`/`206` with
+//                             `ETag: "<sha256>"` and `Accept-Ranges: bytes`
+//       HEAD /d/:ticket_id -> the same headers with `Content-Length: <total>` and an
+//                             empty body; the ticket is NOT consumed
 //
 // Imports ONLY `../proto`, `../backends`, `../tickets` (Layer 0/1).
 
@@ -647,6 +652,17 @@ fn depot_error_response(e: proto::DepotError) -> std::http::Response {
     return json_error(status, msg);
 }
 
+/// The HTTP/1.1 reason phrase for the statuses the transfer surface writes.
+fn status_text(status: Int) -> String {
+    return match status {
+        200 -> "OK",
+        206 -> "Partial Content",
+        304 -> "Not Modified",
+        416 -> "Range Not Satisfiable",
+        _ -> "OK",
+    };
+}
+
 /// Map a ticket verdict to its HTTP status + message (`0` = accepted).
 fn verdict_status(v: tickets::TicketVerdict) -> (Int, String) {
     return match v {
@@ -681,9 +697,10 @@ locus NodeHttp {
         if std::http::is_route(ctx, "PUT", "/u/:ticket_id") {
             return self.handle_upload(req, ctx);
         }
-        if std::http::is_route(ctx, "GET", "/d/:ticket_id") {
-            return self.handle_download(req, ctx);
-        }
+        if std::http::is_route(ctx, "GET", "/d/:ticket_id")
+            || std::http::is_route(ctx, "HEAD", "/d/:ticket_id") {
+                return self.handle_download(req, ctx);
+            }
         return json_error(404, "not found");
     }
 
@@ -786,7 +803,11 @@ locus NodeHttp {
         return json_response(200, proto::ObjectMeta::api_encode(meta));
     }
 
-    /// `GET /d/:ticket_id` — redeem a one-time download ticket.
+    /// `GET|HEAD /d/:ticket_id` — redeem a one-time download ticket, with
+    /// `Range` (`206` / `416`), `HEAD` (headers only) and `If-None-Match`
+    /// (`304`) conditional support. Only a body-bearing `200` / `206` `GET`
+    /// consumes the ticket and counts a download; `HEAD`, `304` and `416` leave
+    /// the ticket live for the follow-up transfer.
     fn handle_download(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
         let ticket_id = std::http::path_param(ctx.params, "ticket_id");
         let bucket = std::http::query_param(ctx.params, "bucket");
@@ -820,33 +841,81 @@ locus NodeHttp {
         if proto::sha256_bytes_hex(body) != sha256 {
             return json_error(500, "stored blob sha256 mismatch");
         }
+        let content_type = "application/octet-stream";
+        let total = len(body);
+        let is_head = req.method == "HEAD";
+
+        let empty = std::bytes::from_string("");
+
+        // ── HEAD: headers only, the ticket stays live ─────────────────────────
+        if is_head {
+            return self.raw_transfer(req, 200, content_type, total, sha256, "", empty);
+        }
+
+        // ── If-None-Match: the caller already holds this representation ────────
+        if proto::etag_matches(std::http::header(req, "If-None-Match"), sha256) {
+            return self.raw_transfer(req, 304, content_type, 0, sha256, "", empty);
+        }
+
+        // ── Range: 206 consumes the ticket, 416 keeps it live ─────────────────
+        let parsed = proto::parse_byte_range(std::http::header(req, "Range"), total);
+        let (status, lo, hi, crange, consume) = match parsed {
+            .Unsatisfiable -> (416, 0, 0, proto::content_range_unsatisfiable(total), false),
+            .Ok(r) -> (
+                206,
+                r.start,
+                r.end + 1,
+                proto::content_range_header(r.start, r.end, total),
+                true,
+            ),
+            _ -> (200, 0, total, "", true),
+        };
+        if !consume {
+            return self.raw_transfer(req, status, content_type, 0, sha256, crange, empty);
+        }
         if !self.engine.consume_ticket(ticket_id) {
             return json_error(410, "ticket already spent");
         }
         self.engine.note_download();
-        return self.blob_response(req, "application/octet-stream", sha256, body);
+        let part = std::bytes::slice(body, lo, hi);
+        return self.raw_transfer(req, status, content_type, len(part), sha256, crange, part);
     }
 
-    /// `200` with the raw blob bytes and `ETag: "<sha256>"`. On a live connection
-    /// the response frame is written straight to the socket (`takeover_raw`) so a
-    /// NUL byte in the payload survives; an in-process `handle` call (no socket)
-    /// answers with the String view for text payloads.
-    fn blob_response(
+    /// Write one transfer answer. On a live connection (`req.conn_fd >= 0`) the
+    /// exact HTTP/1.1 status line, `Content-Type`, `Content-Length`, `ETag`,
+    /// `Accept-Ranges: bytes`, the optional `Content-Range` and `Connection: close`
+    /// go straight to the socket followed by the raw body bytes (`takeover_raw`),
+    /// so a NUL byte in the payload survives; an in-process `handle` call (no
+    /// socket) answers with the status, the CRLF-joined headers and the String
+    /// view of the body.
+    fn raw_transfer(
         req: std::http::Request,
+        status: Int,
         content_type: String,
+        content_length: Int,
         sha: String,
+        content_range: String,
         body: Bytes
     ) -> std::http::Response {
+        let range_hdr = if len(content_range) > 0 {
+            "Content-Range: " + content_range + "\r\n"
+        } else {
+            ""
+        };
+        let headers = "Content-Length: " + to_string(content_length) + "\r\nETag: \"" + sha
+            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr;
         if req.conn_fd < 0 {
             return std::http::Response {
-                status: 200,
+                status: status,
                 content_type: content_type,
-                headers: "ETag: \"" + sha + "\"",
+                headers: headers,
                 body: std::str::from_bytes(body),
             };
         }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\nContent-Length: "
-            + to_string(len(body)) + "\r\nETag: \"" + sha + "\"\r\nConnection: close\r\n\r\n";
+        let head = "HTTP/1.1 " + to_string(status) + " " + status_text(status)
+            + "\r\nContent-Type: " + content_type + "\r\nContent-Length: "
+            + to_string(content_length) + "\r\nETag: \"" + sha
+            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr + "Connection: close\r\n\r\n";
         let frame = std::bytes::concat(std::bytes::from_string(head), body);
         std::io::tcp::send_fd(req.conn_fd, frame) or discard;
         let _ = std::io::tcp::close_fd(req.conn_fd);

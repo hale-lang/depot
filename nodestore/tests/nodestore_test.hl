@@ -4,7 +4,9 @@
 // "put"/"deleted" events (AuditRing + ReplicationQueue + blob purge), and the
 // NodeHttp routes: /healthz, /node/stats, PUT /u/:ticket_id (HMAC 403, expiry
 // 410, single-use 410, size/sha256 400, 200 committed meta) and
-// GET /d/:ticket_id (200 bytes + ETag, replay 410, missing 404).
+// GET|HEAD /d/:ticket_id (200 bytes + ETag + Accept-Ranges, replay 410,
+// missing 404, HEAD 200 empty body with the full Content-Length, If-None-Match
+// 304, Range 206 + Content-Range, out-of-bounds Range 416 + `bytes */total`).
 // Prints NOTHING to stdout on pass.
 
 import ".." as nodestore;
@@ -125,6 +127,38 @@ fn put_req(path: String, payload: Bytes) -> std::http::Request {
 
 fn get_req(path: String) -> std::http::Request {
     return std::http::Request { method: "GET", path: path };
+}
+
+/// A GET/HEAD request for `path` carrying `headers` (CRLF-joined, as the server
+/// hands them to a handler).
+fn req_with(path: String, method: String, headers: String) -> std::http::Request {
+    return std::http::Request { method: method, path: path, headers: headers };
+}
+
+/// The signed `GET /d/<tid>` path for an object already stored on the node.
+fn dl_path_for(
+    signer: tickets::TicketSigner,
+    tid: String,
+    bucket: String,
+    key: String,
+    sha: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp: Int
+) -> String {
+    let sig = signer.sign_download(tid, bucket, key, sha, backend, node_id, exp);
+    let url = signer.download_url(
+        "http://127.0.0.1:8096",
+        tid,
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+        sig,
+    );
+    return url_path(url);
 }
 
 /// The error variant tag of a `write_blob` call (or `"ok:<sha-len>"`).
@@ -965,6 +999,204 @@ fn main() {
     let unconfigured = nodestore::NodeHttp { };
     let closed = unconfigured.handle(put_req(up_path, payload));
     std::test::assert_eq_int(closed.status, 503, "unconfigured signer fails closed -> 503");
+
+    // ── HEAD /d/:ticket_id — headers only, the ticket stays live ─────────────
+    let head_path = dl_path_for(
+        signer,
+        "dl-node-test-head",
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let head_resp = http.handle(req_with(head_path, "HEAD", ""));
+    std::test::assert_eq_int(head_resp.status, 200, "HEAD /d/:ticket_id -> 200");
+    std::test::assert_eq_str(head_resp.body, "", "HEAD answers with an empty body");
+    std::test::assert(
+        std::str::contains(head_resp.headers, "Content-Length: 4"),
+        "HEAD carries the full Content-Length",
+    );
+    std::test::assert(
+        std::str::contains(head_resp.headers, "ETag: \"" + sha + "\""),
+        "HEAD carries the sha256 ETag",
+    );
+    std::test::assert(
+        std::str::contains(head_resp.headers, "Accept-Ranges: bytes"),
+        "HEAD advertises Accept-Ranges: bytes",
+    );
+    // The ticket was NOT consumed: the follow-up GET still answers 200.
+    let after_head = http.handle(get_req(head_path));
+    std::test::assert_eq_int(after_head.status, 200, "GET after HEAD -> 200 (ticket preserved)");
+
+    // ── If-None-Match — 304 keeps the ticket live ────────────────────────────
+    let inm_path = dl_path_for(
+        signer,
+        "dl-node-test-inm",
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let inm_resp = http.handle(req_with(inm_path, "GET", "If-None-Match: \"" + sha + "\"\r\n"));
+    std::test::assert_eq_int(inm_resp.status, 304, "If-None-Match match -> 304");
+    std::test::assert_eq_str(inm_resp.body, "", "304 answers with an empty body");
+    std::test::assert(
+        std::str::contains(inm_resp.headers, "ETag: \"" + sha + "\""),
+        "304 carries the sha256 ETag",
+    );
+    let after_inm = http.handle(get_req(inm_path));
+    std::test::assert_eq_int(
+        after_inm.status,
+        200,
+        "GET after 304 -> 200 (ticket preserved)",
+    );
+    std::test::assert_eq_str(
+        after_inm.body,
+        std::str::from_bytes(payload),
+        "the preserved ticket returns the full payload",
+    );
+
+    // A non-matching If-None-Match falls through to the body.
+    let nm_path = dl_path_for(
+        signer,
+        "dl-node-test-nm",
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let nm_resp = http.handle(req_with(nm_path, "GET", "If-None-Match: \"deadbeef\"\r\n"));
+    std::test::assert_eq_int(nm_resp.status, 200, "non-matching If-None-Match -> 200");
+
+    // ── Range — 206 consumes the ticket and slices exactly ───────────────────
+    // (The in-process answer carries a NUL-terminated String view, so the exact
+    // byte assertions run against the 11-byte text object; the live path writes
+    // raw bytes through `takeover_raw`.)
+    let rng_path = dl_path_for(
+        signer,
+        "dl-node-test-range",
+        bucket,
+        "docs/hello.txt",
+        text_sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let rng_resp = http.handle(req_with(rng_path, "GET", "Range: bytes=0-4\r\n"));
+    std::test::assert_eq_int(rng_resp.status, 206, "Range: bytes=0-4 -> 206");
+    std::test::assert_eq_str(rng_resp.body, "hello", "206 answers the exact 5-byte slice");
+    std::test::assert(
+        std::str::contains(rng_resp.headers, "Content-Range: bytes 0-4/11"),
+        "206 carries Content-Range: bytes 0-4/11",
+    );
+    std::test::assert(
+        std::str::contains(rng_resp.headers, "Content-Length: 5"),
+        "206 carries Content-Length: 5",
+    );
+    std::test::assert(
+        std::str::contains(rng_resp.headers, "Accept-Ranges: bytes"),
+        "206 advertises Accept-Ranges: bytes",
+    );
+    std::test::assert(
+        std::str::contains(rng_resp.headers, "ETag: \"" + text_sha + "\""),
+        "206 carries the sha256 ETag",
+    );
+    // 206 consumed the ticket.
+    let rng_replay = http.handle(get_req(rng_path));
+    std::test::assert_eq_int(rng_replay.status, 410, "GET after 206 -> 410 (ticket spent)");
+
+    // ── Range — a suffix range selects the tail ──────────────────────────────
+    let suf_path = dl_path_for(
+        signer,
+        "dl-node-test-suffix",
+        bucket,
+        "docs/hello.txt",
+        text_sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let suf_resp = http.handle(req_with(suf_path, "GET", "Range: bytes=-5\r\n"));
+    std::test::assert_eq_int(suf_resp.status, 206, "suffix Range: bytes=-5 -> 206");
+    std::test::assert_eq_str(suf_resp.body, "depot", "suffix 206 answers the last 5 bytes");
+    std::test::assert(
+        std::str::contains(suf_resp.headers, "Content-Range: bytes 6-10/11"),
+        "suffix 206 carries Content-Range: bytes 6-10/11",
+    );
+
+    // ── Range — a NUL-bearing binary slice (the live path writes raw bytes) ──
+    let bin_path = dl_path_for(
+        signer,
+        "dl-node-test-binslice",
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let bin_resp = http.handle(req_with(bin_path, "GET", "Range: bytes=0-3\r\n"));
+    std::test::assert_eq_int(bin_resp.status, 206, "binary Range: bytes=0-3 -> 206");
+    std::test::assert(
+        std::str::contains(bin_resp.headers, "Content-Range: bytes 0-3/4"),
+        "binary 206 carries Content-Range: bytes 0-3/4",
+    );
+    std::test::assert(
+        std::str::contains(bin_resp.headers, "Content-Length: 4"),
+        "binary 206 carries the slice Content-Length: 4",
+    );
+
+    // ── Range — 416 keeps the ticket live ────────────────────────────────────
+    let uns_path = dl_path_for(
+        signer,
+        "dl-node-test-unsat",
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let uns_resp = http.handle(req_with(uns_path, "GET", "Range: bytes=99-200\r\n"));
+    std::test::assert_eq_int(uns_resp.status, 416, "out-of-bounds Range -> 416");
+    std::test::assert_eq_str(uns_resp.body, "", "416 answers with an empty body");
+    std::test::assert(
+        std::str::contains(uns_resp.headers, "Content-Range: bytes */4"),
+        "416 carries Content-Range: bytes */4",
+    );
+    let after_uns = http.handle(get_req(uns_path));
+    std::test::assert_eq_int(
+        after_uns.status,
+        200,
+        "GET after 416 -> 200 (ticket preserved)",
+    );
+
+    // ── Range — a malformed header is ignored (200, ticket spent) ────────────
+    let bad_path = dl_path_for(
+        signer,
+        "dl-node-test-badrange",
+        bucket,
+        "docs/hello.txt",
+        text_sha,
+        backend,
+        node_id,
+        exp,
+    );
+    let bad_resp = http.handle(req_with(bad_path, "GET", "Range: bytes=abc\r\n"));
+    std::test::assert_eq_int(bad_resp.status, 200, "malformed Range -> 200 full body");
+    std::test::assert_eq_str(bad_resp.body, text, "malformed Range returns the full payload");
+    std::test::assert(
+        std::str::contains(bad_resp.headers, "Accept-Ranges: bytes"),
+        "the 200 fallback advertises Accept-Ranges: bytes",
+    );
+    let bad_replay = http.handle(get_req(bad_path));
+    std::test::assert_eq_int(bad_replay.status, 410, "GET after malformed Range -> 410");
 
     // ── Placement reservations: holds, headroom, losers, winners, expiry ─────
     reservation_checks(fx.root, node_id);
