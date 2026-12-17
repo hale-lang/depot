@@ -1,0 +1,4 @@
+[[dep]]
+name = "pond"
+git = "https://github.com/hale-lang/pond"
+sha = "475cbc63bc3fcc54c3eb8ade8c7b27c606739f74"

@@ -1,10 +1,14 @@
 import ".." as proto;
 
+/// The error set the checks propagate: JSON decode/encode failures, a bounded
+/// list that overflowed, and the domain error the winner scorer raises.
+type CheckErr = JsonError | CapacityError | proto::DepotError;
+
 fn main() {
     run_checks() or raise;
 }
 
-fn run_checks() fallible(JsonError) {
+fn run_checks() fallible(CheckErr) {
     // ── Bucket name validation: lowercase ASCII [a-z0-9-], 2..48 chars ────────
     std::test::assert(proto::validate_bucket_name("logs"), "plain name");
     std::test::assert(proto::validate_bucket_name("a-b-0"), "dashes and digits");
@@ -201,4 +205,199 @@ fn run_checks() fallible(JsonError) {
         _ -> false,
     };
     std::test::assert(is_nf, "NotFound variant payload");
+
+    // ── Placement auction winner scorer ────────────────────────────────────────
+    run_auction_scorer_checks() or raise;
+
+    // ── Auction wire records: defaults and round-trip ──────────────────────────
+    let req = proto::PlacementBidReq::api_decode(
+        r#"{"auction_id":"a-1","bucket":"logs","key":"a","backend":"local","size":1024,"storage_class":"hot","reply_to":"_INBOX.x"}"#,
+    ) or raise;
+    std::test::assert_eq_str(req.auction_id, "a-1", "bid req auction_id");
+    std::test::assert(req.size == 1KiB, "bid req size 1KiB");
+    std::test::assert_eq_int(req.bid_ttl_ms, 2000, "bid req default bid_ttl_ms");
+    std::test::assert_eq_str(
+        proto::StorageClass::name(req.storage_class),
+        "hot",
+        "bid req storage_class",
+    );
+
+    let bid_json = proto::PlacementBid::api_encode(
+        bid_of("node-2", "http://n2:8097", 8KiB, 1KiB, 3),
+    );
+    let round = proto::PlacementBid::api_decode(bid_json) or raise;
+    std::test::assert_eq_str(round.node_id, "node-2", "bid round-trips node_id");
+    std::test::assert(round.free_bytes == 8KiB, "bid round-trips free_bytes");
+    std::test::assert(round.reserved_bytes == 1KiB, "bid round-trips reserved_bytes");
+    std::test::assert_eq_int(round.active_transfers, 3, "bid round-trips active_transfers");
+
+    let award = proto::PlacementAwarded::api_decode(
+        r#"{"auction_id":"a-1","winner_node_id":"node-2","ticket_id":"t-1","bucket":"logs","key":"a","size":1024}"#,
+    ) or raise;
+    std::test::assert_eq_str(award.winner_node_id, "node-2", "award winner");
+    std::test::assert_eq_int(award.ticket_ttl_secs, 300, "award default ticket_ttl_secs");
+
+    let reply = proto::BidReply {
+        reply_to: "_INBOX.x",
+        bid: bid_of("node-1", "http://n1:8096", 4KiB, 0KiB, 1),
+    };
+    let reply_round = proto::BidReply::api_decode(proto::BidReply::api_encode(reply)) or raise;
+    std::test::assert_eq_str(reply_round.reply_to, "_INBOX.x", "BidReply round-trips reply_to");
+    std::test::assert_eq_str(reply_round.bid.node_id, "node-1", "BidReply round-trips nested bid");
+
+    // ── Observability fields carry strong-unit defaults ────────────────────────
+    let stats_json = proto::DepotStats::api_encode(proto::DepotStats {
+        buckets: 1,
+        objects: 2,
+        total_bytes: 3KiB,
+        default_node_id: "node-1",
+        default_node_url: "http://127.0.0.1:8096",
+        tickets_minted: 4,
+        commits_recorded: 5,
+    });
+    let stats_round = proto::DepotStats::api_decode(stats_json) or raise;
+    std::test::assert_eq_int(stats_round.auctions_run, 0, "DepotStats default auctions_run");
+    let meta = proto::ObjectMeta::api_decode(
+        r#"{"id":"logs/a","bucket":"logs","key":"a","size":1024,"sha256":"00","content_type":"text/plain","backend":"local","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+    ) or raise;
+    std::test::assert_eq_str(meta.node_url, "http://127.0.0.1:8096", "ObjectMeta default node_url");
+    std::test::assert_eq_str(meta.node_id, "node-1", "ObjectMeta default node_id");
+}
+
+/// A bid for the scorer tests: `free` bytes free, `reserved` bytes already held
+/// by this node's tentative holds, and `active` transfers in flight.
+fn bid_of(
+    node_id: String,
+    transfer_url: String,
+    free: proto::ByteCount,
+    reserved: proto::ByteCount,
+    active: proto::ItemCount
+) -> proto::PlacementBid {
+    return proto::PlacementBid {
+        auction_id: "a-1",
+        node_id: node_id,
+        transfer_url: transfer_url,
+        backend: proto::BackendKind::Local,
+        free_bytes: free,
+        reserved_bytes: reserved,
+        active_transfers: active,
+    };
+}
+
+fn run_auction_scorer_checks() fallible(CheckErr) {
+    // Highest available headroom wins (`free_bytes - reserved_bytes`).
+    let mut bids: bounded[proto::PlacementBid; 32] = [];
+    bids.push(bid_of("node-1", "http://n1:8096", 1KiB, 0KiB, 0)) or raise;
+    bids.push(bid_of("node-2", "http://n2:8097", 4KiB, 0KiB, 2)) or raise;
+    let winner = proto::choose_winning_bid(bids, 1KiB) or raise;
+    std::test::assert_eq_str(winner.node_id, "node-2", "most headroom wins");
+
+    // Reserved bytes are subtracted before comparing headroom: node-1 shows a
+    // bigger `free_bytes` but has reserved most of it.
+    let mut bids2: bounded[proto::PlacementBid; 32] = [];
+    bids2.push(bid_of("node-1", "http://n1:8096", 8KiB, 7KiB, 0)) or raise;
+    bids2.push(bid_of("node-2", "http://n2:8097", 4KiB, 0KiB, 5)) or raise;
+    let winner2 = proto::choose_winning_bid(bids2, 1KiB) or raise;
+    std::test::assert_eq_str(winner2.node_id, "node-2", "headroom is free_bytes - reserved_bytes");
+
+    // Eligibility filter: an empty transfer_url is not a usable node.
+    let mut bids3: bounded[proto::PlacementBid; 32] = [];
+    bids3.push(bid_of("node-1", "", 16KiB, 0KiB, 0)) or raise;
+    bids3.push(bid_of("node-2", "http://n2:8097", 2KiB, 0KiB, 1)) or raise;
+    let winner3 = proto::choose_winning_bid(bids3, 1KiB) or raise;
+    std::test::assert_eq_str(winner3.node_id, "node-2", "empty transfer_url is ineligible");
+
+    // Eligibility filter: too little headroom is ineligible.
+    let mut bids4: bounded[proto::PlacementBid; 32] = [];
+    bids4.push(bid_of("node-1", "http://n1:8096", 512B, 0KiB, 0)) or raise;
+    bids4.push(bid_of("node-2", "http://n2:8097", 4KiB, 0KiB, 9)) or raise;
+    let winner4 = proto::choose_winning_bid(bids4, 1KiB) or raise;
+    std::test::assert_eq_str(winner4.node_id, "node-2", "insufficient headroom is ineligible");
+
+    // Exactly-enough headroom is eligible (`>= required_size`).
+    let mut bids5: bounded[proto::PlacementBid; 32] = [];
+    bids5.push(bid_of("node-1", "http://n1:8096", 2KiB, 1KiB, 0)) or raise;
+    let winner5 = proto::choose_winning_bid(bids5, 1KiB) or raise;
+    std::test::assert_eq_str(
+        winner5.node_id,
+        "node-1",
+        "headroom equal to required size qualifies",
+    );
+
+    // Tie-break 1: equal headroom -> fewest active_transfers wins.
+    let mut bids6: bounded[proto::PlacementBid; 32] = [];
+    bids6.push(bid_of("node-1", "http://n1:8096", 4KiB, 0KiB, 7)) or raise;
+    bids6.push(bid_of("node-2", "http://n2:8097", 4KiB, 0KiB, 3)) or raise;
+    let winner6 = proto::choose_winning_bid(bids6, 1KiB) or raise;
+    std::test::assert_eq_str(winner6.node_id, "node-2", "fewest active transfers breaks a tie");
+
+    // Tie-break 2: equal headroom and equal active_transfers -> smallest node_id
+    // wins, regardless of the order the bids arrived in.
+    let mut bids7: bounded[proto::PlacementBid; 32] = [];
+    bids7.push(bid_of("node-c", "http://nc:8104", 4KiB, 0KiB, 1)) or raise;
+    bids7.push(bid_of("node-a", "http://na:8097", 4KiB, 0KiB, 1)) or raise;
+    bids7.push(bid_of("node-b", "http://nb:8105", 4KiB, 0KiB, 1)) or raise;
+    let winner7 = proto::choose_winning_bid(bids7, 1KiB) or raise;
+    std::test::assert_eq_str(winner7.node_id, "node-a", "smallest node_id breaks a full tie");
+
+    // The winner is the whole bid record, not just its node id.
+    std::test::assert_eq_str(
+        winner7.transfer_url,
+        "http://na:8097",
+        "winner carries its transfer_url",
+    );
+    std::test::assert(winner7.free_bytes == 4KiB, "winner carries its free_bytes");
+
+    // "Lexicographic" is byte order, not numeric order: "node-10" sorts before
+    // "node-2", so a full tie between them goes to "node-10".
+    let mut bids8: bounded[proto::PlacementBid; 32] = [];
+    bids8.push(bid_of("node-2", "http://n2:8097", 4KiB, 0KiB, 1)) or raise;
+    bids8.push(bid_of("node-10", "http://n10:8105", 4KiB, 0KiB, 1)) or raise;
+    let winner8 = proto::choose_winning_bid(bids8, 1KiB) or raise;
+    std::test::assert_eq_str(
+        winner8.node_id,
+        "node-10",
+        "tie-break is byte-lexicographic on node_id",
+    );
+
+    // A prefix sorts before the longer string ("node-1" before "node-10").
+    let mut bids9: bounded[proto::PlacementBid; 32] = [];
+    bids9.push(bid_of("node-10", "http://n10:8105", 4KiB, 0KiB, 1)) or raise;
+    bids9.push(bid_of("node-1", "http://n1:8096", 4KiB, 0KiB, 1)) or raise;
+    let winner9 = proto::choose_winning_bid(bids9, 1KiB) or raise;
+    std::test::assert_eq_str(winner9.node_id, "node-1", "a prefix sorts before the longer node_id");
+
+    // Zero eligible bids -> BackendDown("no eligible storage node bid").
+    let mut empty: bounded[proto::PlacementBid; 32] = [];
+    let mut empty_tag = "ok";
+    let _ = proto::choose_winning_bid(empty, 1KiB) or {
+        empty_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        empty_tag,
+        "no eligible storage node bid",
+        "zero bids fail BackendDown",
+    );
+
+    // Bids that exist but none qualify -> the same BackendDown failure.
+    let mut none: bounded[proto::PlacementBid; 32] = [];
+    none.push(bid_of("node-1", "http://n1:8096", 512B, 0KiB, 0)) or raise;
+    none.push(bid_of("node-2", "", 8KiB, 0KiB, 0)) or raise;
+    let mut none_tag = "ok";
+    let _ = proto::choose_winning_bid(none, 1KiB) or {
+        none_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        none_tag,
+        "no eligible storage node bid",
+        "ineligible bids fail BackendDown",
+    );
 }

@@ -1,5 +1,6 @@
 // Layer 0 — PURE Σ-proto: types, units, distinct IDs, @wire_case enums, x?: T PATCH records,
-// presigned-ticket wire records, topic ObjectChanged, and pure validation/hashing/encoding helpers.
+// presigned-ticket wire records, placement-auction wire records, topics (ObjectChanged,
+// PlacementAward, BidRequested, BidOffered), and pure validation/hashing/encoding/scoring helpers.
 // ZERO publishing loci — subscriber binaries (node/) import this seed without
 // pulling publisher declarations into their fleet topology!
 // Shared architectural constitutions live in `policy/law.hl`.
@@ -78,6 +79,7 @@ type ObjectMeta {
     content_type: String `json:"content_type"`;
     backend: BackendKind `json:"backend"`;
     node_id: String = "node-1" `json:"node_id"`;
+    node_url: String = "http://127.0.0.1:8096" `json:"node_url"`;
     created_at: Time `json:"created_at"`;
     updated_at: Time `json:"updated_at"`;
 }
@@ -131,6 +133,57 @@ type DownloadTicketResp {
     expires_at: Time `json:"expires_at"`;
 }
 
+// ── Placement auction wire records ────────────────────────────────────────────
+// The gateway scatters a `PlacementBidReq` to every live storage node over NATS
+// (`depot.placement.bid`); each eligible node answers with a `PlacementBid` on the
+// requester's reply inbox, and the winning node learns its award through the
+// `PlacementAward` topic (`depot.placement.awarded`) so it can upgrade its
+// tentative reservation into an awarded one and every loser can release its hold.
+
+/// Scatter-gather bid request: the object the gateway wants to place plus the
+/// reply inbox the node's bid must come back on.
+type PlacementBidReq {
+    auction_id: String `json:"auction_id"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    backend: BackendKind `json:"backend"`;
+    size: ByteCount `json:"size"`;
+    storage_class: StorageClass `json:"storage_class"`;
+    reply_to: String `json:"reply_to"`;
+    bid_ttl_ms: Int = 2000 `json:"bid_ttl_ms"`;
+}
+
+/// One storage node's answer to a `PlacementBidReq`: its transfer base URL and the
+/// headroom it currently has after its own tentative reservations.
+type PlacementBid {
+    auction_id: String `json:"auction_id"`;
+    node_id: String `json:"node_id"`;
+    transfer_url: String `json:"transfer_url"`;
+    backend: BackendKind `json:"backend"`;
+    free_bytes: ByteCount `json:"free_bytes"`;
+    reserved_bytes: ByteCount `json:"reserved_bytes"`;
+    active_transfers: ItemCount `json:"active_transfers"`;
+}
+
+/// The award announced on `depot.placement.awarded`: the winning node upgrades its
+/// tentative hold to an awarded one, every other node drops its hold at once.
+type PlacementAwarded {
+    auction_id: String `json:"auction_id"`;
+    winner_node_id: String `json:"winner_node_id"`;
+    ticket_id: String `json:"ticket_id"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    size: ByteCount `json:"size"`;
+    ticket_ttl_secs: Int = 300 `json:"ticket_ttl_secs"`;
+}
+
+/// Node-local lateral bus handoff: a bidder locus answers a bid request and the
+/// node engine publishes the resulting bid on its own bus topic.
+type BidReply {
+    reply_to: String `json:"reply_to"`;
+    bid: PlacementBid `json:"bid"`;
+}
+
 type NodeStats {
     node_id: String `json:"node_id"`;
     local_ok: Bool `json:"local_ok"`;
@@ -143,6 +196,12 @@ type NodeStats {
     used_tickets: ItemCount `json:"used_tickets"`;
     uploads_completed: ItemCount `json:"uploads_completed"`;
     downloads_completed: ItemCount `json:"downloads_completed"`;
+    capacity_bytes: ByteCount = 0KiB `json:"capacity_bytes"`;
+    used_bytes: ByteCount = 0KiB `json:"used_bytes"`;
+    reserved_bytes: ByteCount = 0KiB `json:"reserved_bytes"`;
+    active_reservations: ItemCount = 0 `json:"active_reservations"`;
+    bids_sent: ItemCount = 0 `json:"bids_sent"`;
+    auctions_won: ItemCount = 0 `json:"auctions_won"`;
 }
 
 type BucketList {
@@ -166,6 +225,7 @@ type DepotStats {
     default_node_url: String `json:"default_node_url"`;
     tickets_minted: ItemCount `json:"tickets_minted"`;
     commits_recorded: ItemCount `json:"commits_recorded"`;
+    auctions_run: ItemCount = 0 `json:"auctions_run"`;
 }
 
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
@@ -195,6 +255,100 @@ type ObjectEvent {
 topic ObjectChanged {
     payload: ObjectEvent;
     subject: "depot.object.changed";
+}
+
+/// The placement award travels over NATS so every node — winner and losers alike —
+/// learns the outcome of the auction without a point-to-point reply.
+topic PlacementAward {
+    payload: PlacementAwarded;
+    subject: "depot.placement.awarded";
+}
+
+/// Node-local lateral handoff (zero cross-pool calls): the pinned NATS bidder
+/// hands an inbound bid request to the node engine over the local bus.
+topic BidRequested {
+    payload: PlacementBidReq;
+    subject: "depot.internal.bid.req";
+}
+
+/// Node-local lateral handoff: the node engine answers a bid request with the
+/// bid it is willing to offer, and the pinned bidder replies to the inbox.
+topic BidOffered {
+    payload: BidReply;
+    subject: "depot.internal.bid.reply";
+}
+
+// ── Pure winner scoring for the placement auction ─────────────────────────────
+
+/// Byte-wise lexicographic order of two Strings (`a` sorts before `b`).
+fn str_less(a: String, b: String) -> Bool {
+    let av = std::str::bytes_view(a);
+    let bv = std::str::bytes_view(b);
+    let n = if av.n < bv.n { av.n } else { bv.n };
+    for i in 0..n {
+        let ac = av.byte_at(i);
+        let bc = bv.byte_at(i);
+        if ac != bc {
+            return ac < bc;
+        }
+    }
+    return av.n < bv.n;
+}
+
+/// True when `cand` beats `best` in the auction ranking: more available headroom,
+/// then fewer in-flight transfers, then the lexicographically smaller node id.
+fn bid_better(cand: PlacementBid, best: PlacementBid) -> Bool {
+    let cand_headroom = cand.free_bytes - cand.reserved_bytes;
+    let best_headroom = best.free_bytes - best.reserved_bytes;
+    if cand_headroom != best_headroom {
+        return cand_headroom > best_headroom;
+    }
+    if cand.active_transfers != best.active_transfers {
+        return cand.active_transfers < best.active_transfers;
+    }
+    return str_less(cand.node_id, best.node_id);
+}
+
+/// Deterministic scatter-gather winner selection (pure: no state, no lifecycle,
+/// no I/O — the gateway calls it with the bids collected inside the bid window).
+///
+/// A bid is eligible when it carries a non-empty `transfer_url` and enough
+/// headroom for `required_size` (`free_bytes - reserved_bytes >= required_size`).
+/// Among eligible bids the winner is the one with the most headroom; ties break
+/// on the fewest `active_transfers`, then on the lexicographically smallest
+/// `node_id`, so every caller that saw the same bids picks the same node. With
+/// no eligible bid the auction fails `BackendDown("no eligible storage node bid")`.
+fn choose_winning_bid(
+    bids: bounded[PlacementBid; 32],
+    required_size: ByteCount
+) -> PlacementBid fallible(DepotError) {
+    let mut found = false;
+    let mut best = PlacementBid {
+        auction_id: "",
+        node_id: "",
+        transfer_url: "",
+        backend: BackendKind::Local,
+        free_bytes: 0KiB,
+        reserved_bytes: 0KiB,
+        active_transfers: 0,
+    };
+    for b in bids {
+        if len(b.transfer_url) == 0 {
+            continue;
+        }
+        let headroom = b.free_bytes - b.reserved_bytes;
+        if headroom < required_size {
+            continue;
+        }
+        if !found || bid_better(b, best) {
+            best = b;
+            found = true;
+        }
+    }
+    if !found {
+        fail DepotError::BackendDown("no eligible storage node bid");
+    }
+    return best;
 }
 
 // ── Pure validation & hashing helpers (no state, no lifecycle) ─────────────────

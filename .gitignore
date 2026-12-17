@@ -1,4 +1,5 @@
 .wand/
+vendor/
 *.log
 gateway/gateway
 node/node

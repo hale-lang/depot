@@ -1,6 +1,9 @@
 [project]
 name = "depot"
 
+[deps]
+pond = { git = "https://github.com/hale-lang/pond", rev = "475cbc63bc3fcc54c3eb8ade8c7b27c606739f74" }
+
 [claims]
 no_base = true
 
