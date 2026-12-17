@@ -89,6 +89,11 @@ locus BucketCatalog {
         buckets: BucketTable = BucketTable { };
         objects: ObjectTable = ObjectTable { };
         journal: CatalogJournal = CatalogJournal { };
+        // Lazy-load latch: the snapshot is read on the FIRST public call, never in
+        // `birth()`. `spec/api.md § Serving` requires a locus that hosts an
+        // `api::serve` exposure to construct non-blockingly, so the blocking
+        // `std::io::fs::read_file` in `load()` must not run at birth.
+        loaded: Bool = false;
     }
 
     // Conservation invariant: `total_used` must equal `bytes_added - bytes_removed`,
@@ -101,9 +106,16 @@ locus BucketCatalog {
         epoch tick;
     }
 
-    birth() {
-        if len(self.data_file) > 0 {
-            self.load();
+    /// Lazy-load the snapshot exactly once: the first public method call on a
+    /// freshly born catalog pulls `data_file` off disk. `birth()` stays
+    /// non-blocking (`spec/api.md § Serving`) — the blocking `std::io::fs`
+    /// read happens here, on the first request, not at construction.
+    fn ensure_loaded() {
+        if !self.loaded {
+            self.loaded = true;
+            if len(self.data_file) > 0 {
+                self.load();
+            }
         }
     }
 
@@ -169,6 +181,7 @@ locus BucketCatalog {
     // ── Bucket control plane ──────────────────────────────────────────────────
 
     fn create_bucket(req: proto::CreateBucket) -> proto::BucketConfig fallible(proto::DepotError) {
+        self.ensure_loaded();
         if !proto::validate_bucket_name(req.name) {
             fail proto::DepotError::Invalid("bucket name must be 2..48 chars of [a-z0-9-]");
         }
@@ -196,6 +209,7 @@ locus BucketCatalog {
     }
 
     fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError) {
+        self.ensure_loaded();
         let mut cur = self.buckets.get(req.name) or fail proto::DepotError::NotFound(
             "bucket not found",
         );
@@ -222,11 +236,13 @@ locus BucketCatalog {
     }
 
     fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError) {
+        self.ensure_loaded();
         return self.buckets.get(req.name) or fail proto::DepotError::NotFound("bucket not found");
     }
 
     @bounded_by(buckets)
     fn list_buckets(req: proto::Empty) -> proto::BucketList {
+        self.ensure_loaded();
         let mut out = proto::BucketList { total: proto::ItemCount(self.buckets.len()) or clamp };
         for b in self.buckets.entries {
             out.buckets.push(b) or discard;
@@ -235,6 +251,7 @@ locus BucketCatalog {
     }
 
     fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError) {
+        self.ensure_loaded();
         let cur = self.buckets.get(req.name) or fail proto::DepotError::NotFound(
             "bucket not found",
         );
@@ -257,6 +274,7 @@ locus BucketCatalog {
         key: String,
         new_size: proto::ByteCount
     ) -> proto::ByteCount fallible(proto::DepotError) {
+        self.ensure_loaded();
         if !proto::validate_bucket_name(bucket) {
             fail proto::DepotError::Invalid("invalid bucket name");
         }
@@ -291,6 +309,7 @@ locus BucketCatalog {
     // ── Object plane ──────────────────────────────────────────────────────────
 
     fn record_put(meta: proto::ObjectMeta) -> () fallible(proto::DepotError) {
+        self.ensure_loaded();
         if !proto::validate_object_key(meta.key) {
             fail proto::DepotError::Invalid("invalid object key");
         }
@@ -329,12 +348,14 @@ locus BucketCatalog {
     }
 
     fn get_object(req: proto::ObjectKeyReq) -> proto::ObjectMeta fallible(proto::DepotError) {
+        self.ensure_loaded();
         let id = proto::object_id(req.bucket, req.key);
         return self.objects.get(id) or fail proto::DepotError::NotFound("object not found");
     }
 
     @bounded_by(objects)
     fn list_objects(req: proto::ObjectKeyReq) -> proto::ObjectList {
+        self.ensure_loaded();
         let mut out = proto::ObjectList { bucket: req.bucket, total: 0 };
         for m in self.objects.entries {
             if m.bucket == req.bucket {
@@ -346,6 +367,7 @@ locus BucketCatalog {
     }
 
     fn record_delete(bucket: String, key: String) -> () fallible(proto::DepotError) {
+        self.ensure_loaded();
         let id = proto::object_id(bucket, key);
         let meta = self.objects.get(id) or fail proto::DepotError::NotFound("object not found");
         let mut b = self.buckets.get(bucket) or fail proto::DepotError::NotFound(
@@ -368,6 +390,7 @@ locus BucketCatalog {
     // ── Read-only views (0-arg api shapes) ────────────────────────────────────
 
     fn stats(req: proto::Empty) -> CatalogCounts {
+        self.ensure_loaded();
         // This locus owns no storage node or backend: it reports metadata counts
         // only; the router composes the control-plane `proto::DepotStats`.
         return CatalogCounts {
@@ -378,18 +401,22 @@ locus BucketCatalog {
     }
 
     fn journal_len() -> proto::ItemCount {
+        self.ensure_loaded();
         return proto::ItemCount(self.journal.len()) or clamp;
     }
 
     fn journal_at(i: Int) -> JournalEntry fallible(proto::DepotError) {
+        self.ensure_loaded();
         return self.journal.get(i) or fail proto::DepotError::NotFound("journal entry not found");
     }
 
     fn total_used_bytes() -> proto::ByteCount {
+        self.ensure_loaded();
         return self.total_used;
     }
 
     fn object_count() -> proto::ItemCount {
+        self.ensure_loaded();
         return proto::ItemCount(self.objects.len()) or clamp;
     }
 }
