@@ -156,6 +156,7 @@ cleanup() {
   [ -n "${TMP_BODY:-}" ] && rm -f "$TMP_BODY"
   [ -n "${TMP_HDR:-}" ] && rm -f "$TMP_HDR"
   [ -n "${EXPECT_FILE:-}" ] && rm -f "$EXPECT_FILE"
+  [ -n "${BIN_FILE:-}" ] && rm -f "$BIN_FILE"
   [ -n "${UI_DIR:-}" ] && rm -rf "$UI_DIR"
 }
 trap cleanup EXIT INT TERM
@@ -1007,6 +1008,155 @@ if [ "$TRAV" = "400" ] || [ "$TRAV" = "404" ]; then
   ok "path traversal /../etc/passwd rejected (status $TRAV)"
 else
   bad "path traversal /../etc/passwd expected 400/404, got [$TRAV]"
+fi
+
+# ── 11c. Transfer completeness (HEAD, 304, 416, Range/206 binary NUL) + /admin/v1/activity
+# A 16-byte binary payload with 3 embedded NUL bytes: ABC NUL DEF NUL GHI NUL JKL!
+BIN_FILE=$(mktemp /tmp/depot-smoke-bin.XXXXXX)
+printf 'ABC\000DEF\000GHI\000JKL!' > "$BIN_FILE"
+BIN_SHA=$(shasum -a 256 "$BIN_FILE" | cut -d' ' -f1)
+
+http POST /api/uploads "{\"bucket\":\"fo\",\"key\":\"bin.dat\",\"size\":16,\"sha256\":\"$BIN_SHA\"}"
+expect_code "POST /api/uploads bin.dat (16B, 3 NULs) -> 201" 201
+BIN_UP=$(url_field "$BODY" upload_url)
+CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$BIN_FILE" "$BIN_UP" 2>/dev/null)
+expect_code "PUT binary NUL payload via upload_url -> 200" 200
+
+http GET /api/objects/fo/bin.dat
+expect_code "GET /api/objects/fo/bin.dat ticket -> 200" 200
+BIN_DL=$(url_field "$BODY" download_url)
+
+# 11c-1. HEAD: 200 with an empty body (0 bytes downloaded), and it does NOT spend the ticket.
+HEAD_OUT=$(curl -s -m 10 -I -D "$TMP_HDR" -o /dev/null -w '%{http_code}:%{size_download}' "$BIN_DL" 2>/dev/null)
+if [ "$HEAD_OUT" = "200:0" ]; then
+  ok "HEAD download_url -> 200 with an empty body (200:0)"
+else
+  bad "HEAD download_url expected [200:0], got [$HEAD_OUT]"
+fi
+if hdr_has 'accept-ranges: bytes'; then
+  ok "HEAD download_url advertises Accept-Ranges: bytes"
+else
+  bad "HEAD download_url missing Accept-Ranges: bytes"
+fi
+if hdr_has 'content-length: 16'; then
+  ok "HEAD download_url reports Content-Length: 16"
+else
+  bad "HEAD download_url missing Content-Length: 16"
+fi
+if hdr_has "etag: \"$BIN_SHA\""; then
+  ok "HEAD download_url reports ETag of the binary object"
+else
+  bad "HEAD download_url missing ETag $BIN_SHA"
+fi
+
+# 11c-2. If-None-Match -> 304 with no body (also does NOT spend the ticket).
+# Truncate TMP_BODY first: curl leaves an -o file untouched when the response
+# carries no body, so a stale body from an earlier check would otherwise linger.
+: > "$TMP_BODY"
+CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' \
+  -H "If-None-Match: \"$BIN_SHA\"" "$BIN_DL" 2>/dev/null)
+expect_code "GET download_url with If-None-Match -> 304" 304
+if hdr_has "etag: \"$BIN_SHA\""; then
+  ok "304 response repeats the ETag"
+else
+  bad "304 response missing ETag $BIN_SHA"
+fi
+if [ ! -s "$TMP_BODY" ]; then
+  ok "304 response body is empty (0 bytes)"
+else
+  bad "304 response body is not empty"
+fi
+
+# 11c-3. Out-of-bounds Range -> 416 with Content-Range: bytes */16 (still no ticket spent).
+CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' \
+  -H "Range: bytes=9999-" "$BIN_DL" 2>/dev/null)
+expect_code "GET download_url with Range: bytes=9999- -> 416" 416
+if hdr_has 'content-range: bytes \*/16'; then
+  ok "416 response reports Content-Range: bytes */16"
+else
+  bad "416 response missing Content-Range: bytes */16"
+fi
+
+# 11c-4. Valid Range: bytes=0-5 -> 206 with a NUL-safe slice (this SPENDS the ticket).
+CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' \
+  -H "Range: bytes=0-5" "$BIN_DL" 2>/dev/null)
+expect_code "GET download_url with Range: bytes=0-5 -> 206" 206
+if hdr_has 'content-range: bytes 0-5/16'; then
+  ok "206 response reports Content-Range: bytes 0-5/16"
+else
+  bad "206 response missing Content-Range: bytes 0-5/16"
+fi
+if hdr_has 'accept-ranges: bytes'; then
+  ok "206 response advertises Accept-Ranges: bytes"
+else
+  bad "206 response missing Accept-Ranges: bytes"
+fi
+if hdr_has "etag: \"$BIN_SHA\""; then
+  ok "206 response reports the ETag"
+else
+  bad "206 response missing ETag $BIN_SHA"
+fi
+printf 'ABC\000DE' > "$EXPECT_FILE"
+if cmp -s "$TMP_BODY" "$EXPECT_FILE"; then
+  ok "206 slice bytes=0-5 is byte-exact (embedded NUL survives)"
+else
+  bad "206 slice bytes=0-5 bytes differ from ABC\\0DE"
+fi
+
+# 11c-5. The ticket was spent by the 206: replaying it is 410 Gone.
+dl_get "$BIN_DL"
+expect_code "replay of a 206-spent ticket -> 410" 410
+
+# 11c-6. Suffix Range: bytes=-4 on a fresh ticket -> the last 4 bytes (JKL!).
+http GET /api/objects/fo/bin.dat
+expect_code "GET /api/objects/fo/bin.dat fresh ticket -> 200" 200
+BIN_DL2=$(url_field "$BODY" download_url)
+CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' \
+  -H "Range: bytes=-4" "$BIN_DL2" 2>/dev/null)
+expect_code "GET fresh download_url with Range: bytes=-4 -> 206" 206
+if hdr_has 'content-range: bytes 12-15/16'; then
+  ok "suffix 206 response reports Content-Range: bytes 12-15/16"
+else
+  bad "suffix 206 response missing Content-Range: bytes 12-15/16"
+fi
+printf 'JKL!' > "$EXPECT_FILE"
+if cmp -s "$TMP_BODY" "$EXPECT_FILE"; then
+  ok "suffix 206 slice bytes=-4 is byte-exact (JKL!)"
+else
+  bad "suffix 206 slice bytes=-4 bytes differ from JKL!"
+fi
+
+# 11c-7. Gateway activity ring is bearer-gated and records what this run did.
+http GET /admin/v1/activity
+expect_code "GET /admin/v1/activity without auth -> 401" 401
+admin_get -H "Authorization: Bearer wrong-token" "$BASE/admin/v1/activity"
+expect_code "GET /admin/v1/activity with wrong token -> 401" 401
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/activity"
+expect_code "GET /admin/v1/activity with operator token -> 200" 200
+if body_has '"entries":['; then
+  ok "activity ring reports an entries array"
+else
+  bad "activity ring missing \"entries\":["
+fi
+if body_has '"total":'; then
+  ok "activity ring reports a total counter"
+else
+  bad "activity ring missing \"total\":"
+fi
+if body_has '"kind":"bucket_created"'; then
+  ok "activity ring recorded bucket_created"
+else
+  bad "activity ring missing kind bucket_created"
+fi
+if body_has '"kind":"put"'; then
+  ok "activity ring recorded put"
+else
+  bad "activity ring missing kind put"
+fi
+if body_has '"bucket":"fo"'; then
+  ok "activity ring entries carry bucket fo"
+else
+  bad "activity ring entries missing bucket fo"
 fi
 
 # ── 12. Processes still healthy ─────────────────────────────────────────────
