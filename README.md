@@ -1,6 +1,6 @@
 # `depot` — Object Storage for the Hale Ecosystem
 
-> **Depot v2.2 — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus an operator admin plane (bearer-gated `/admin/v1/*` with SSE events), Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
+> **Depot (pre-1.0) — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus an operator admin plane (bearer-gated `/admin/v1/*` with SSE events), Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
 
 `depot` serves two intentional purposes at once:
 
@@ -44,7 +44,7 @@ unmounted share ever trick a service into filling the host's root disk.
   (`nats::NatsConn` + `nats::NatsAdapter` bindings). With no `unix` socket, **gateway and nodes boot in any
   order** and nodes join or leave at will. The node subscribes to purge blobs and queue replication work; the
   former `replicator/` seed is gone, its duties folded into `nodestore/`.
-- **Placement auctions, not static routing (v2.1):** `POST /api/uploads` scatters a `proto::PlacementBidReq`
+- **Placement auctions, not static routing:** `POST /api/uploads` scatters a `proto::PlacementBidReq`
   over NATS (`depot.placement.bid`) to every live node and gathers `proto::PlacementBid` replies on a fresh
   reply inbox for a short window; the pure scorer `proto::choose_winning_bid` picks the most available
   headroom (ties: fewest in-flight transfers, then lexicographic `node_id`). Each bidding node takes a
@@ -53,7 +53,7 @@ unmounted share ever trick a service into filling the host's root disk.
   remembers each winning `node_id -> transfer_url`, so downloads always target the exact node holding the blob.
   With `DEPOT_NATS_URL` unset the auctioneer is disabled and the router keeps its static `node_id` / `node_url`
   fallback, which keeps broker-less unit tests green.
-- **One gateway origin, an operator plane, and a face for `hale habitat` (v2.2):** the `admin/` seed adds three
+- **One gateway origin, an operator plane, and a face for `hale habitat`:** the `admin/` seed adds three
   focused Layer-1 loci — `OperatorBearer` (exact `Authorization: Bearer <token>` gate), `StaticUi` (pure static
   file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text exposition) — wired into the
   gateway's single front (`GatewayFront`): `/healthz` (always open), `/metrics`, the bearer-gated
@@ -120,8 +120,8 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 | `placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
 | `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
 | `nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
-| `admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text), `std::http::SseWriter` / `BodyWriter` | `hale check` · `hale test` |
-| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:`, one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn`, split `placement` pools | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
+| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:` (`std::http::SseWriter` / `BodyWriter`, `takeover_raw`), one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, pinned `NatsConn` + `NatsBidder`, `nats::NatsAdapter` bindings | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `nats::NatsAdapter` bindings, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
@@ -209,7 +209,7 @@ hale build ./node
 # 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> nd-0, nd-1 over NATS)
 hale fleet check ./fleet
 
-# 6. Verify the Hale Agent Handbook (v3.2) recipes, units, matrix & hat token budgets
+# 6. Verify the Hale Agent Handbook (v3.6) recipes, units, matrix & hat token budgets
 sh handbook/verify_handbook.sh
 ```
 
@@ -277,23 +277,23 @@ sh smoke_e2e.sh
 gateway on `:8095` and **two** live storage nodes — `node-1` on `:8096` (local ready, mount **unmounted**,
 capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capacity `1MiB`) — and exercises:
 
-- **The v2 contract:** health & stats on `:8095`, `:8096`, `:8097`, bucket CRUD, `POST /api/uploads` -> direct
+- **Core control/data plane:** health & stats on `:8095`, `:8096`, `:8097`, bucket CRUD, `POST /api/uploads` -> direct
   raw `PUT` to the winning node's `upload_url` -> catalog lists the object, upload replay (`410`), tampered
   sig/params (`403`), wrong size/sha256 (`400`), pre-upload quota rejection (`422`), duplicate
   `idempotency_key` (`409`), `GET /api/objects/{bucket}/{key}` -> direct `GET` on `download_url` -> exact bytes
   + `ETag`, download replay (`410`), Mount round-trip then removing `.depot-mounted` -> `503 BackendDown`
   without corrupting the catalog, `DELETE` (`204`) -> async blob removal on `$LOCAL_ROOT` with `/node/stats`
   `delete_events >= 1`, and a gateway restart reloading the catalog and minting fresh working download URLs.
-- **The v2.1 auction contract:** a `mount` bucket routes automatically to `node-2` (the only node with a live
+- **Placement auctions:** a `mount` bucket routes automatically to `node-2` (the only node with a live
   mount); a `local` bucket routes to `node-2` on headroom (`1MiB > 1KiB`) while `node-1` releases its tentative
   hold (`active_reservations == 0`, `reserved_bytes == 0`) and `node-2` records `auctions_won >= 1`, with the
   download URL pointing directly at `:8097`; minting an upload ticket without uploading holds `reserved_bytes`
   / `active_reservations` on the winning node until the commit, then drops back to `0`; and stopping `node-2`
   fails over cleanly to `node-1` (`:8096`). `/api/stats` reports `auctions_run`.
-- **The v2.2 admin-plane contract:** the gateway is booted with `DEPOT_OPERATOR_TOKEN` and `DEPOT_UI_DIR`, and
+- **Admin plane, metrics & static UI:** the gateway is booted with `DEPOT_OPERATOR_TOKEN` and `DEPOT_UI_DIR`, and
   the suite asserts `/admin/v1/status`, `/admin/v1/nodes` and `/admin/v1/events` answer `401` anonymously and
   with a wrong token, then `200` with the operator bearer — `AdminStatusResp` (`auth_required: true`,
-  `ui_enabled: true`, accurate counters, `known_nodes`) and `AdminNodesResp` (both `node-1` and `node-2` with
+  `ui_enabled: true`, accurate counters, `known_nodes`) and `AdminNodesResp` (listing `node-1` with
   `last_seen`); the SSE stream returns `Content-Type: text/event-stream` with an `event: ready` JSON `data:`
   frame; unauthenticated `GET /metrics` returns Prometheus `text/plain` carrying `depot_buckets`,
   `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`,
@@ -350,23 +350,22 @@ All three also keep `head_size(bucket, key) -> ByteCount`, `remove(bucket, key)`
 
 ---
 
-## 4. Roadmap: Toward Production Hale Object Storage
+## 4. Roadmap to `1.0`
 
-`depot` currently ships a complete, verified vertical slice of the control plane, storage node, drivers, laws, a
-NATS placement-auction transport and a replication event bus. Next milestones toward a daily-driver storage
-service for the Hale ecosystem:
+`depot` currently ships a pre-`1.0` vertical slice (control plane, multi-node storage over NATS with placement
+auctions, admin API + Prometheus `/metrics`, and Habitat `[dna]` seam). What remains for a daily-driver **`1.0`**
+(single gateway + NATS + N storage nodes; see [`DIRECTION.md`](./DIRECTION.md)):
 
-1. **Streaming & Range reads:** chunked/multipart uploads, `Range` reads, and optional S3-compatible auth so
-   existing S3 CLI/SDK clients can talk directly to a storage node.
-2. **Active tiering in `nodestore/`:** turn the `ReplicationQueue` (`@form(heap)`) into an active background
-   worker that mirrors `Hot` objects across tiers (`Local` -> `Mount` -> `Object`), executes lifecycle
-   transitions (`Hot` -> `Warm` -> `Cold`), and runs periodic SHA-256 bit-rot verification.
-3. **Replica-aware placement & read-through caching:** let the auction weight a bucket's replica count so reads
-   survive an offline mount share or cold-tier latency via local cache promotion.
-4. **Interactive admin console over the v2.2 plane:** the gateway already serves a single-origin static SPA
-   (`DEPOT_UI_DIR`) against the bearer-gated `/admin/v1/*` API and the SSE `/admin/v1/events` stream; the next
-   step is a fuller browser console on that seam — bucket utilization, live node health, object browser and
-   recent replication activity — with streaming admin events beyond the initial `ready` snapshot.
+1. **Live admin events & interactive Admin UI:** keep `GET /admin/v1/events` streaming live object/placement/node
+   events (beyond the initial `ready` snapshot), and build the browser console (`ui/`) on the Hale UI kit
+   (`@hale/tokens` + `@hale/components`) served straight from `DEPOT_UI_DIR`.
+2. **Large-file transfers & `Range` reads:** stream downloads/uploads without buffering whole multi-GB blobs in
+   RAM, and support `Range` / `206 Partial Content` + `HEAD` on node download tickets.
+3. **Operational & Habitat polish:** clean CLI flags/config, graceful shutdown, and per-host node deployment
+   (`[dna.host.node]` / Docker Compose) so a cluster spins up cleanly standalone or inside a Habitat.
+
+Post-`1.0` (explicitly out of scope for `1.0`): active multi-replica tiering/bit-rot scrubbing, multi-gateway HA
+catalog clustering (Postgres/JetStream), and multi-DC sync.
 
 ---
 

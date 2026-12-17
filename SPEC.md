@@ -1,4 +1,4 @@
-# `depot` v2.2 — Control-Plane Gateway + Storage Nodes in Hale (`Local` + `Mount` + `Object`), NATS Placement Auctions, Admin Plane & Habitat Manifest
+# `depot` (pre-1.0) — Control-Plane Gateway + Storage Nodes in Hale (`Local` + `Mount` + `Object`), NATS Placement Auctions, Admin Plane & Habitat Manifest
 
 **Goal:** Build **Depot**, an idiomatic multi-seed + multi-binary Hale object storage system that splits the
 **control plane** (`gateway/`) from per-host **storage capacity** (`node/`, absorbing the former `replicator/`)
@@ -12,7 +12,7 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
 - Shared constitution in `policy/law.hl` + `hale.toml` `--matrix`
 - `handbook/` untouched (`sh handbook/verify_handbook.sh` stays green)
 
-**v2.1 additions:**
+**NATS transport & placement auctions:**
 - **Vendored NATS transport:** `hale.toml` pins `pond` (`hale-lang/pond`, `realtime/nats`); `hale fetch` writes
   `hale.lock` and `vendor/pond/` (git-ignored). Gateway and nodes bind `proto::ObjectChanged` and
   `proto::PlacementAward` through `nats::NatsAdapter` with a `pinned` `nats::NatsConn` — **no `unix` socket, so
@@ -26,9 +26,9 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
 - **`NodeDirectory`** (`router/`): a bounded `@form(hashmap)` of winning `node_id -> transfer_url`, so downloads
   always target the exact node holding the blob (`ObjectMeta.node_url`).
 - **2-node live E2E:** `smoke_e2e.sh` boots an ephemeral Docker NATS broker plus one gateway and **two** nodes
-  (`node-1` unmounted / `1KiB`, `node-2` mounted / `1MiB`) and asserts **191 checks**.
+  (`node-1` unmounted / `1KiB`, `node-2` mounted / `1MiB`).
 
-**v2.2 additions:**
+**Admin plane, metrics & Habitat organism seam:**
 - **Operator admin plane + `admin/` seed (Layer 1):** three focused `@sealed` loci — `OperatorBearer` (exact
   `Authorization: Bearer <token>` gate; standalone dev mode when no token is configured), `StaticUi` (pure static
   file resolver with traversal rejection) and `DepotMetrics` (Prometheus text exposition).
@@ -57,7 +57,7 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
 > **Single Source of Truth for Architectural Laws:** Do NOT copy architectural claims into prose or inline binary
 > blocks — every law is declared once in [`policy/law.hl`](./policy/law.hl) (`hale doc ./policy`) and enforced
 > across every binary entrypoint via [`hale.toml`](./hale.toml) (`hale check --matrix .`).
-> **Handbook:** every engineer on this repo has the **Hale Agent Handbook (v3.2)** in `handbook/`
+> **Handbook:** every engineer on this repo has the **Hale Agent Handbook (v3.6)** in `handbook/`
 > (`handbook/HANDBOOK.md`, `handbook/topics/*.md`, `handbook/recipes/`). Read ONLY the relevant handbook nodes and
 > use **`Toolchain::doc`** for exact stdlib signatures. Always use **`Toolchain::check`**, **`Toolchain::verify`**,
 > **`Toolchain::test`**, **`Toolchain::build`**, and **`Toolchain::fmt`**.
@@ -111,8 +111,8 @@ Layer 3 (Multi-Σ):       fleet/        fleet locus DepotFleet (1× gateway + 2�
 for broker-less unit tests).
 
 **Removed:** `replicator/` — its event-audit and replication-queue duties now live in `nodestore/`'s
-`NodeEngine` inside the storage node, and `DepotReplicatorLaw` is replaced by `DepotNodeLaw`. Also removed in
-v2.1: the `unix("/tmp/depot-events.sock")` bus binding and the node-before-gateway boot order it forced.
+`NodeEngine` inside the storage node, and `DepotReplicatorLaw` is replaced by `DepotNodeLaw`. Also removed:
+the `unix("/tmp/depot-events.sock")` bus binding and the node-before-gateway boot order it forced.
 
 ---
 
@@ -149,7 +149,7 @@ declarations into their fleet topology!
   `exp_unix: Int`, `sig: String` (the node's HMAC receipt back to the gateway).
 - `DownloadTicketResp`: `meta: ObjectMeta`, `method` (`"GET"`), `download_url`, `ticket_id`, `node_id`,
   `expires_at: Time`.
-- **Placement auction wire records (v2.1):**
+- **Placement auction wire records:**
   - `PlacementBidReq`: `auction_id`, `bucket`, `key`, `backend: BackendKind`, `size: ByteCount`,
     `storage_class: StorageClass`, `reply_to`, `bid_ttl_ms: Int = 2000`.
   - `PlacementBid`: `auction_id`, `node_id`, `transfer_url`, `backend: BackendKind`, `free_bytes: ByteCount`,
@@ -158,7 +158,7 @@ declarations into their fleet topology!
     `ticket_ttl_secs: Int = 300`.
   - `BidReply`: `reply_to`, `bid: PlacementBid` (the node-local lateral handoff to `NatsBidder`).
 - `NodeStats`: `node_id`, `local_ok`, `mount_ok`, `object_configured`, `total_events`, `put_events`,
-  `delete_events`, `queued_jobs`, `used_tickets`, `uploads_completed`, `downloads_completed`, plus the v2.1
+  `delete_events`, `queued_jobs`, `used_tickets`, `uploads_completed`, `downloads_completed`, plus the
   capacity/reservation gauges `capacity_bytes: ByteCount = 0KiB`, `used_bytes: ByteCount = 0KiB`,
   `reserved_bytes: ByteCount = 0KiB`, `active_reservations: ItemCount = 0`, `bids_sent: ItemCount = 0`,
   `auctions_won: ItemCount = 0`.
@@ -211,7 +211,7 @@ declarations into their fleet topology!
   - `gateway_domain_never_dials_http: forbid reaches(domain_g, net_g) avoiding secret_vault_g;` —
     control-plane domain loci (catalog, ticket signer, router, auctioneer) make **ZERO outbound HTTP calls**;
     clients talk directly to storage nodes through the presigned transfer URLs the gateway mints.
-    **v2.1 transport note:** the auction and award announcements travel over NATS (`vendor/pond/realtime/nats`),
+    **NATS transport note:** the auction and award announcements travel over NATS (`vendor/pond/realtime/nats`),
     whose `NatsClient` dials plain TCP via `std::io::tcp::*` — NOT `std::http::*` — so `net_g` still quantifies
     the HTTP surface alone and this claim holds unchanged. (`program` is NOT quantified against `std::http::*`
     because `http::Rest` itself lives in `std::http::*`.)
@@ -226,7 +226,7 @@ declarations into their fleet topology!
 - **`hale.toml`**: `[deps] pond = { git = "https://github.com/hale-lang/pond", rev = "..." }` (vendored into
   `vendor/pond/` by `hale fetch`); `[environments.depot] constitution = "DepotBase"`,
   `entrypoints = ["gateway", "node"]` (the former `"replicator"` entrypoint is gone); `[fleets] local = "fleet"`.
-  **v2.2 Habitat organism manifest:** `[dna] needs = ["nerves"]`, `brings = ["broker"]`; `[dna.ui.admin]`
+  **Habitat organism manifest:** `[dna] needs = ["nerves"]`, `brings = ["broker"]`; `[dna.ui.admin]`
   `label = "depot admin"`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`;
   `[dna.secrets.operator-token]` `kind = "drawn"`, `readers = ["gateway"]`, `person = "read"` — the manifest's
   reader must actually read the slot, and `gateway/main.hl` does
@@ -266,7 +266,7 @@ Imports `../proto`. Must NEVER touch `std::http::*` or `std::secret::*`.
   - `closure quota_conserved`: `self.total_used ~~ self.bytes_added - self.bytes_removed within 0KiB;` on
     `epoch tick;` — every mutation path moves both sides in lock-step; the router's `on_failure` restarts the
     catalog on a violation instead of silent quota drift.
-  - Atomic JSON persistence (`mkdir_all` + `.tmp` + `rename`). **v2.2: lazy load** — the snapshot is read on the
+  - Atomic JSON persistence (`mkdir_all` + `.tmp` + `rename`). **Lazy load:** the snapshot is read on the
     FIRST public call (`ensure_loaded()` latch), never in `birth()`, so a hosting locus never performs blocking
     `std::io::fs::read_file` at birth; a bad or absent file still starts empty.
   - Methods: `create_bucket`, `patch_bucket` (rejects shrinking `max_bytes` below `used_bytes` with `Conflict`),
@@ -346,8 +346,7 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
 - **`NodeDirectory`** — a bounded `@form(hashmap)` (`pool entries of NodeEntry indexed_by node_id;`, entry
   `{ node_id, transfer_url, last_seen: Time }` — `last_seen` refreshed on every `remember_node`) recording every
   node the control plane has seen win an auction, plus the static fallback node seeded in `birth()`. It is the
-  ONLY place a `node_id` is turned back into a transfer URL. v2.2 adds the pure admin queries on
-  `StorageRouter`: `list_nodes() -> proto::AdminNodesResp` (copying each entry through a helper to avoid a
+  ONLY place a `node_id` is turned back into a transfer URL. `StorageRouter` also exposes the pure admin queries `list_nodes() -> proto::AdminNodesResp` (copying each entry through a helper to avoid a
   hot-path copy) and `admin_status(auth_required, ui_enabled) -> proto::AdminStatusResp`.
 - `@sealed locus StorageRouter`:
   - Owns `catalog: catalog::BucketCatalog`, `signer: tickets::TicketSigner`, `meta_cache`, `idem`,
@@ -563,12 +562,12 @@ replay `410`, tampered sig/params `403`, wrong size/sha256 `400`, pre-upload quo
 `idempotency_key` `409`; `GET /api/objects/{bucket}/{key}` -> direct `GET` on `download_url` -> exact bytes +
 `ETag`; download replay `410`; Mount round-trip then removing `.depot-mounted` -> `503 BackendDown` without
 corrupting the catalog; `DELETE` `204` -> async blob removal on `$LOCAL_ROOT` with `/node/stats`
-`delete_events >= 1`; gateway restart reloading the catalog with fresh working download URLs; the v2.1 auction
-contract (mount routing, headroom routing, hold release, failover to `node-1`); and the v2.2 admin-plane
+`delete_events >= 1`; gateway restart reloading the catalog with fresh working download URLs; the placement auction
+contract (mount routing, headroom routing, hold release, failover to `node-1`); and the admin-plane
 contract (bearer-gated `/admin/v1/status`, `/admin/v1/nodes`, SSE `/admin/v1/events` with `event: ready`,
 unauthenticated Prometheus `/metrics`, and the single-origin static SPA UI: `/` and SPA fallback as
 `text/html` `no-cache`, `/assets/*` immutable and byte-exact including embedded NULs, `404` on a missing asset,
-`400`/`404` on path traversal).
+`400` on path traversal).
 
 ---
 
@@ -582,4 +581,4 @@ unauthenticated Prometheus `/metrics`, and the single-origin static SPA UI: `/` 
 6. `hale fmt --check` on all `.hl` files
 7. `hale build ./gateway && hale build ./node && sh smoke_e2e.sh`
 8. `sh handbook/verify_handbook.sh`
-9. Clean logical commits on branch `arch/control-data-split`
+9. Clean logical commits on a feature branch before fast-forward merge to `main`
