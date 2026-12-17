@@ -1,25 +1,25 @@
 #!/bin/sh
-# smoke_e2e.sh — Depot v2 live HTTP E2E smoke test (control-plane gateway + storage node).
+# smoke_e2e.sh — Depot v2.1 live E2E smoke test (control-plane gateway + TWO
+# storage nodes over a real NATS broker).
 #
-# Starts the REAL binaries — the storage node (node/node) FIRST, then the
-# control-plane gateway (gateway/gateway) — against throwaway Local and Mount
-# roots, and asserts the split's end-to-end contract:
-#   • health & stats on :8095 (gateway) and :8096 (node), bucket CRUD
-#   • POST /api/uploads -> direct raw PUT to the node's upload_url -> catalog lists the object
-#   • upload replay (410), tampered sig/params (403), wrong size/sha256 (400),
-#     pre-upload quota rejection (422), duplicate idempotency_key (409)
-#   • GET /api/objects/{bucket}/{key} -> direct GET on download_url -> exact bytes + ETag,
-#     download replay (410)
-#   • Mount round-trip, then removing .depot-mounted -> 503 BackendDown without
-#     corrupting the catalog
-#   • DELETE /api/objects/{bucket}/{key} (204) -> async blob removal on $LOCAL_ROOT
-#     with /node/stats delete_events >= 1
-#   • gateway restart with DEPOT_CATALOG_FILE reloads the catalog and mints fresh
-#     working download URLs
+# Boots an ephemeral NATS server (or uses DEPOT_NATS_URL), then the REAL
+# binaries: the control-plane gateway (:8095) FIRST — no unix socket, no boot
+# order — then two storage nodes that bid in the scatter-gather placement
+# auction and hold short-lived reservations:
+#   • node-1 (:8096): local ready, mount UNMOUNTED, capacity 1KiB
+#   • node-2 (:8097): local ready, mount MOUNTED (.depot-mounted), capacity 1MiB
 #
-# START ORDER IS CRITICAL: the storage node is the proto::ObjectChanged SUBSCRIBER
-# and creates /tmp/depot-events.sock; the gateway is the ONE publisher and
-# attaches second (a declared binding the broker cannot honor fails birth).
+# Asserts the v2 contract (bucket CRUD, presigned PUT/GET, replay 410, tamper
+# 403, size/sha mismatch 400, quota 422, idempotency 409, mount unmounted 503
+# with catalog intact, DELETE async purge over NATS, gateway restart reload)
+# PLUS the v2.1 auction contract:
+#   • mount bucket routes to node-2 (the only node with a live mount)
+#   • local bucket routes to node-2 (1MiB headroom > 1KiB), node-1 releases
+#     its tentative hold (active_reservations=0, reserved_bytes=0), node-2
+#     records auctions_won >= 1, download URL points at :8097
+#   • minting a ticket holds reserved_bytes / active_reservations until the
+#     upload commits, then drops back to 0
+#   • stopping node-2 fails over cleanly to node-1 (:8096) for a small upload
 #
 # Usage: sh smoke_e2e.sh          (from the repo root; exits 0 = all green)
 
@@ -27,13 +27,36 @@ set -u
 
 BIND="127.0.0.1:8095"
 BASE="http://$BIND"
-NODE_BIND="127.0.0.1:8096"
-NODE_BASE="http://$NODE_BIND"
-SOCK="/tmp/depot-events.sock"
 GW_BIN="./gateway/gateway"
 NODE_BIN="./node/node"
-NODE_ID="node-e2e"
 SECRET="depot-smoke-ticket-secret-0123456789"
+
+# Two storage nodes bid in the placement auction:
+#   node-1 (:8096) local ready, mount UNMOUNTED, capacity 1KiB
+#   node-2 (:8097) local ready, mount MOUNTED,   capacity 1MiB
+NODE1_ID="node-1"
+NODE1_BIND="127.0.0.1:8096"
+NODE1_BASE="http://$NODE1_BIND"
+NODE2_ID="node-2"
+NODE2_BIND="127.0.0.1:8097"
+NODE2_BASE="http://$NODE2_BIND"
+
+# NODE_ID / NODE_BASE / NODE_BIND name the node that WINS every upload in this
+# run (node-2: 1MiB headroom beats node-1's 1KiB, and only node-2 is mounted).
+NODE_ID="$NODE2_ID"
+NODE_BIND="$NODE2_BIND"
+NODE_BASE="$NODE2_BASE"
+GW_NODE_ID="$NODE1_ID"
+GW_NODE_URL="$NODE1_BASE"
+
+NATS_CONTAINER="depot-e2e-nats-$$"
+NATS_PORT=14222
+if [ -z "${DEPOT_NATS_URL:-}" ]; then
+  DEPOT_NATS_URL="nats://127.0.0.1:$NATS_PORT"
+  START_NATS=1
+else
+  START_NATS=0
+fi
 
 PASS=0
 FAIL=0
@@ -62,12 +85,27 @@ http() {
   BODY=$(printf '%s' "$BODY" | sed '$d')
 }
 
-# node_http <method> <path> -> sets CODE and BODY (node :8096)
+# node_http <method> <path> -> sets CODE and BODY (the winning node, NODE_BASE)
 node_http() {
   BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$NODE_BASE$2" 2>/dev/null)
   CODE=$(printf '%s' "$BODY" | tail -n 1)
   BODY=$(printf '%s' "$BODY" | sed '$d')
 }
+
+# node1_http <method> <path> / node2_http <method> <path> -> CODE, BODY
+node1_http() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$NODE1_BASE$2" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+node2_http() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$NODE2_BASE$2" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+# json_num <json> <field> — the numeric value of a JSON number field
+json_num() { printf '%s' "$1" | sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p"; }
 
 # put_raw <url> <raw-body> -> sets CODE and BODY (direct upload to the node)
 put_raw() {
@@ -90,14 +128,20 @@ url_field() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
 
 cleanup() {
   [ -n "${GW_PID:-}" ] && kill "$GW_PID" 2>/dev/null
-  [ -n "${NODE_PID:-}" ] && kill "$NODE_PID" 2>/dev/null
+  [ -n "${NODE1_PID:-}" ] && kill "$NODE1_PID" 2>/dev/null
+  [ -n "${NODE2_PID:-}" ] && kill "$NODE2_PID" 2>/dev/null
   wait 2>/dev/null
-  rm -f "$SOCK"
-  [ -n "${LOCAL_ROOT:-}" ] && rm -rf "$LOCAL_ROOT"
-  [ -n "${MOUNT_DIR:-}" ] && rm -rf "$MOUNT_DIR"
+  if [ "${START_NATS:-0}" = "1" ]; then
+    docker rm -f "$NATS_CONTAINER" >/dev/null 2>&1
+  fi
+  [ -n "${LOCAL_ROOT1:-}" ] && rm -rf "$LOCAL_ROOT1"
+  [ -n "${LOCAL_ROOT2:-}" ] && rm -rf "$LOCAL_ROOT2"
+  [ -n "${MOUNT_DIR1:-}" ] && rm -rf "$MOUNT_DIR1"
+  [ -n "${MOUNT_DIR2:-}" ] && rm -rf "$MOUNT_DIR2"
   [ -n "${CAT_FILE:-}" ] && rm -f "$CAT_FILE"
   [ -n "${GW_LOG:-}" ] && rm -f "$GW_LOG"
-  [ -n "${NODE_LOG:-}" ] && rm -f "$NODE_LOG"
+  [ -n "${NODE1_LOG:-}" ] && rm -f "$NODE1_LOG"
+  [ -n "${NODE2_LOG:-}" ] && rm -f "$NODE2_LOG"
   [ -n "${TMP_BODY:-}" ] && rm -f "$TMP_BODY"
   [ -n "${TMP_HDR:-}" ] && rm -f "$TMP_HDR"
   [ -n "${EXPECT_FILE:-}" ] && rm -f "$EXPECT_FILE"
@@ -105,7 +149,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ── 0. Preflight ─────────────────────────────────────────────────────────────
-printf 'Depot v2 live E2E smoke test (control-plane gateway + storage node)\n'
+printf 'Depot v2.1 live E2E smoke test (gateway + 2 nodes, NATS placement auction)\n'
 
 for b in "$GW_BIN" "$NODE_BIN"; do
   if [ ! -x "$b" ]; then
@@ -113,68 +157,59 @@ for b in "$GW_BIN" "$NODE_BIN"; do
     exit 2
   fi
 done
-if curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null; then
-  printf 'FATAL: something is already listening on %s\n' "$BIND"
-  exit 2
-fi
-if curl -s -m 1 -o /dev/null "$NODE_BASE/healthz" 2>/dev/null; then
-  printf 'FATAL: something is already listening on %s\n' "$NODE_BIND"
-  exit 2
+for bp in "$BIND" "$NODE1_BIND" "$NODE2_BIND"; do
+  if curl -s -m 1 -o /dev/null "http://$bp/healthz" 2>/dev/null; then
+    printf 'FATAL: something is already listening on %s\n' "$bp"
+    exit 2
+  fi
+done
+
+# ── 0b. NATS broker (ephemeral Docker container unless DEPOT_NATS_URL given) ─
+if [ "$START_NATS" = "1" ]; then
+  docker rm -f "$NATS_CONTAINER" >/dev/null 2>&1
+  docker run --rm -d --name "$NATS_CONTAINER" \
+    -p "127.0.0.1:$NATS_PORT:4222" nats:2.11-alpine >/dev/null 2>&1
+  # curl exits 7 while nothing is listening; any other code means the TCP port
+  # accepted the connection (NATS is not HTTP, so a non-7 code is the signal).
+  i=0
+  NATS_UP=0
+  while [ $i -lt 100 ]; do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$NATS_PORT/" >/dev/null 2>&1
+    [ $? -ne 7 ] && { NATS_UP=1; break; }
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [ "$NATS_UP" = "1" ]; then
+    ok "NATS broker up at $DEPOT_NATS_URL (container $NATS_CONTAINER)"
+  else
+    bad "NATS broker did not come up on 127.0.0.1:$NATS_PORT"
+    exit 1
+  fi
+else
+  ok "using existing NATS broker at $DEPOT_NATS_URL"
 fi
 
-LOCAL_ROOT=$(mktemp -d /tmp/depot-smoke-local.XXXXXX)
-MOUNT_DIR=$(mktemp -d /tmp/depot-smoke-mount.XXXXXX)
-touch "$MOUNT_DIR/.depot-mounted"
+LOCAL_ROOT1=$(mktemp -d /tmp/depot-smoke-local1.XXXXXX)
+LOCAL_ROOT2=$(mktemp -d /tmp/depot-smoke-local2.XXXXXX)
+MOUNT_DIR1=$(mktemp -d /tmp/depot-smoke-mount1.XXXXXX)
+MOUNT_DIR2=$(mktemp -d /tmp/depot-smoke-mount2.XXXXXX)
+# node-2's mount is MOUNTED; node-1's mount is deliberately UNMOUNTED.
+touch "$MOUNT_DIR2/.depot-mounted"
 CAT_FILE=$(mktemp /tmp/depot-smoke-catalog.XXXXXX)
 rm -f "$CAT_FILE"
 GW_LOG=$(mktemp /tmp/depot-smoke-gw.XXXXXX)
-NODE_LOG=$(mktemp /tmp/depot-smoke-node.XXXXXX)
+NODE1_LOG=$(mktemp /tmp/depot-smoke-node1.XXXXXX)
+NODE2_LOG=$(mktemp /tmp/depot-smoke-node2.XXXXXX)
 TMP_BODY=$(mktemp /tmp/depot-smoke-body.XXXXXX)
 TMP_HDR=$(mktemp /tmp/depot-smoke-hdr.XXXXXX)
 EXPECT_FILE=$(mktemp /tmp/depot-smoke-expect.XXXXXX)
 
-# ── 1. Boot: storage node FIRST (it creates the socket), then gateway ───────
-rm -f "$SOCK"
-DEPOT_TICKET_SECRET="$SECRET" \
-  DEPOT_LOCAL_ROOT="$LOCAL_ROOT" \
-  DEPOT_MOUNT_DIR="$MOUNT_DIR" \
-  DEPOT_GATEWAY_URL="$BASE" \
-  DEPOT_NODE_ID="$NODE_ID" \
-  "$NODE_BIN" >"$NODE_LOG" 2>&1 &
-NODE_PID=$!
-
-i=0
-while [ $i -lt 100 ]; do
-  [ -S "$SOCK" ] && break
-  sleep 0.1
-  i=$((i + 1))
-done
-if [ -S "$SOCK" ]; then
-  ok "storage node created $SOCK"
-else
-  bad "storage node did not create $SOCK"
-  printf '\nnode log:\n'; cat "$NODE_LOG"
-  exit 1
-fi
-
-i=0
-while [ $i -lt 100 ]; do
-  curl -s -m 1 -o /dev/null "$NODE_BASE/healthz" 2>/dev/null && break
-  sleep 0.1
-  i=$((i + 1))
-done
-if curl -s -m 1 -o /dev/null "$NODE_BASE/healthz" 2>/dev/null; then
-  ok "storage node serving on $NODE_BIND (start order: node -> gateway)"
-else
-  bad "storage node never became healthy on $NODE_BIND"
-  printf '\nnode log:\n'; cat "$NODE_LOG"
-  exit 1
-fi
-
+# ── 1. Boot: GATEWAY FIRST (no unix socket, no boot-order coupling) ─────────
 DEPOT_TICKET_SECRET="$SECRET" \
   DEPOT_CATALOG_FILE="$CAT_FILE" \
-  DEPOT_NODE_URL="$NODE_BASE" \
-  DEPOT_NODE_ID="$NODE_ID" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_ID="$GW_NODE_ID" \
+  DEPOT_NODE_URL="$GW_NODE_URL" \
   "$GW_BIN" >"$GW_LOG" 2>&1 &
 GW_PID=$!
 
@@ -185,12 +220,55 @@ while [ $i -lt 100 ]; do
   i=$((i + 1))
 done
 if curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null; then
-  ok "control-plane gateway serving on $BIND"
+  ok "control-plane gateway serving on $BIND (booted BEFORE any node)"
 else
   bad "gateway never became healthy on $BIND"
   printf '\ngateway log:\n'; cat "$GW_LOG"
   exit 1
 fi
+
+# ── 1b. node-1 (:8096): local ready, mount UNMOUNTED, capacity 1KiB ─────────
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_ID="$NODE1_ID" \
+  DEPOT_NODE_PORT=8096 \
+  DEPOT_NODE_PUBLIC_URL="$NODE1_BASE" \
+  DEPOT_NODE_CAPACITY_BYTES=1024 \
+  DEPOT_GATEWAY_URL="$BASE" \
+  DEPOT_LOCAL_ROOT="$LOCAL_ROOT1" \
+  DEPOT_MOUNT_DIR="$MOUNT_DIR1" \
+  "$NODE_BIN" >"$NODE1_LOG" 2>&1 &
+NODE1_PID=$!
+
+# ── 1c. node-2 (:8097): local ready, mount MOUNTED, capacity 1MiB ───────────
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_ID="$NODE2_ID" \
+  DEPOT_NODE_PORT=8097 \
+  DEPOT_NODE_PUBLIC_URL="$NODE2_BASE" \
+  DEPOT_NODE_CAPACITY_BYTES=1048576 \
+  DEPOT_GATEWAY_URL="$BASE" \
+  DEPOT_LOCAL_ROOT="$LOCAL_ROOT2" \
+  DEPOT_MOUNT_DIR="$MOUNT_DIR2" \
+  "$NODE_BIN" >"$NODE2_LOG" 2>&1 &
+NODE2_PID=$!
+
+for nb in "$NODE1_BIND" "$NODE2_BIND"; do
+  i=0
+  while [ $i -lt 100 ]; do
+    curl -s -m 1 -o /dev/null "http://$nb/healthz" 2>/dev/null && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if curl -s -m 1 -o /dev/null "http://$nb/healthz" 2>/dev/null; then
+    ok "storage node serving on $nb"
+  else
+    bad "storage node never became healthy on $nb"
+    printf '\nnode1 log:\n'; cat "$NODE1_LOG"
+    printf '\nnode2 log:\n'; cat "$NODE2_LOG"
+    exit 1
+  fi
+done
 
 # ── 2. Health & stats on BOTH ports + static fallback ───────────────────────
 http GET /healthz
@@ -207,26 +285,39 @@ check "index documents download tickets" '/api/objects/{bucket}/{key}' "$BODY"
 http GET /nope
 expect_code "gateway GET /nope -> 404 (fallback)" 404
 
-node_http GET /healthz
-expect_code "node GET /healthz -> 200" 200
-check "node healthz ok" '"ok":true' "$BODY"
-check "node healthz service" '"service":"depot-node"' "$BODY"
-check "node healthz node_id" "\"node_id\":\"$NODE_ID\"" "$BODY"
+node1_http GET /healthz
+expect_code "node-1 GET /healthz -> 200" 200
+check "node-1 healthz node_id" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+node2_http GET /healthz
+expect_code "node-2 GET /healthz -> 200" 200
+check "node-2 healthz ok" '"ok":true' "$BODY"
+check "node-2 healthz service" '"service":"depot-node"' "$BODY"
+check "node-2 healthz node_id" "\"node_id\":\"$NODE2_ID\"" "$BODY"
 
-node_http GET /node/stats
-expect_code "node GET /node/stats -> 200" 200
-check "node stats local_ok" '"local_ok":true' "$BODY"
-check "node stats mount_ok (sentinel present)" '"mount_ok":true' "$BODY"
-check "node stats object unconfigured" '"object_configured":false' "$BODY"
-check "node stats node_id" "\"node_id\":\"$NODE_ID\"" "$BODY"
+node2_http GET /node/stats
+expect_code "node-2 GET /node/stats -> 200" 200
+check "node-2 stats local_ok" '"local_ok":true' "$BODY"
+check "node-2 stats mount_ok (sentinel present)" '"mount_ok":true' "$BODY"
+check "node-2 stats object unconfigured" '"object_configured":false' "$BODY"
+check "node-2 stats node_id" "\"node_id\":\"$NODE2_ID\"" "$BODY"
+check "node-2 stats capacity 1MiB" '"capacity_bytes":1048576' "$BODY"
+
+node1_http GET /node/stats
+expect_code "node-1 GET /node/stats -> 200" 200
+check "node-1 stats local_ok" '"local_ok":true' "$BODY"
+check "node-1 stats mount_ok false (UNMOUNTED)" '"mount_ok":false' "$BODY"
+check "node-1 stats capacity 1KiB" '"capacity_bytes":1024' "$BODY"
+check "node-1 stats starts with no reservations" '"active_reservations":0' "$BODY"
+check "node-1 stats reserved_bytes 0" '"reserved_bytes":0' "$BODY"
 
 http GET /api/stats
 expect_code "gateway GET /api/stats -> 200" 200
 check "stats starts empty" '"buckets":0' "$BODY"
-check "stats default_node_id" "\"default_node_id\":\"$NODE_ID\"" "$BODY"
-check "stats default_node_url" "\"default_node_url\":\"$NODE_BASE\"" "$BODY"
+check "stats default_node_id (fallback node)" "\"default_node_id\":\"$GW_NODE_ID\"" "$BODY"
+check "stats default_node_url (fallback node)" "\"default_node_url\":\"$GW_NODE_URL\"" "$BODY"
 check "stats tickets_minted starts 0" '"tickets_minted":0' "$BODY"
 check "stats commits_recorded starts 0" '"commits_recorded":0' "$BODY"
+check "stats auctions_run starts 0" '"auctions_run":0' "$BODY"
 
 # ── 3. Bucket CRUD ──────────────────────────────────────────────────────────
 http POST /api/buckets '{"name":"docs"}'
@@ -275,8 +366,44 @@ expect_code "POST /api/uploads -> 201" 201
 check "upload ticket method PUT" '"method":"PUT"' "$BODY"
 check "upload ticket node_id" "\"node_id\":\"$NODE_ID\"" "$BODY"
 check "upload ticket backend local" '"backend":"local"' "$BODY"
+check "local bucket routes to node-2 (1MiB headroom > 1KiB)" "\"node_id\":\"$NODE2_ID\"" "$BODY"
 UPLOAD_URL=$(url_field "$BODY" upload_url)
-check "upload_url targets the node" "$NODE_BASE/u/" "$UPLOAD_URL"
+check "upload_url targets node-2 (:8097)" "$NODE2_BASE/u/" "$UPLOAD_URL"
+
+# ── v2.1 (c): minting a ticket WITHOUT uploading holds a reservation ─────────
+# The award arrives over NATS just after the HTTP response, so poll for it.
+i=0
+while [ $i -lt 50 ]; do
+  node2_http GET /node/stats
+  [ "$(json_num "$BODY" auctions_won)" -ge 1 ] 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+RESERVED=$(json_num "$BODY" reserved_bytes)
+ACTIVE=$(json_num "$BODY" active_reservations)
+if [ "${RESERVED:-0}" -ge "$PLEN" ] && [ "${ACTIVE:-0}" -ge 1 ]; then
+  ok "un-uploaded ticket holds node-2 reservation (reserved_bytes=$RESERVED, active_reservations=$ACTIVE)"
+else
+  bad "un-uploaded ticket should hold node-2 reservation (reserved_bytes=${RESERVED:-none}, active_reservations=${ACTIVE:-none})"
+fi
+WON=$(json_num "$BODY" auctions_won)
+if [ "${WON:-0}" -ge 1 ]; then
+  ok "node-2 auctions_won >= 1 (got $WON)"
+else
+  bad "node-2 auctions_won expected >= 1 (got ${WON:-none})"
+fi
+
+# ── v2.1 (b): node-1 bid, lost, and released its tentative hold ─────────────
+node1_http GET /node/stats
+expect_code "node-1 GET /node/stats after auction -> 200" 200
+check "node-1 released its hold: reserved_bytes 0" '"reserved_bytes":0' "$BODY"
+check "node-1 released its hold: active_reservations 0" '"active_reservations":0' "$BODY"
+BIDS=$(json_num "$BODY" bids_sent)
+if [ "${BIDS:-0}" -ge 1 ]; then
+  ok "node-1 bid in the auction and lost (bids_sent=$BIDS, auctions_won=$(json_num "$BODY" auctions_won))"
+else
+  bad "node-1 bids_sent expected >= 1 (got ${BIDS:-none})"
+fi
 
 # Tampered signature -> 403.
 BAD_SIG_URL=$(printf '%s' "$UPLOAD_URL" | sed 's/.$/X/')
@@ -296,7 +423,7 @@ expect_code "upload body wrong size -> 400" 400
 put_raw "$UPLOAD_URL" "hello depot e2f"
 expect_code "upload body wrong sha256 -> 400" 400
 
-if [ -f "$LOCAL_ROOT/docs/greeting.txt" ]; then
+if [ -f "$LOCAL_ROOT2/docs/greeting.txt" ]; then
   bad "rejected uploads must not write a blob"
 else
   ok "rejected uploads wrote no blob and did not spend the ticket"
@@ -311,6 +438,14 @@ check "commit meta key" '"key":"greeting.txt"' "$BODY"
 check "commit meta sha256" "\"sha256\":\"$WANT_SHA\"" "$BODY"
 check "commit meta size" "\"size\":$PLEN" "$BODY"
 check "commit meta node_id" "\"node_id\":\"$NODE_ID\"" "$BODY"
+check "commit meta node_url points at node-2" "\"node_url\":\"$NODE2_BASE\"" "$BODY"
+
+# ── v2.1 (c): committing the upload drops the reservation back to 0 ──────────
+node2_http GET /node/stats
+expect_code "node-2 GET /node/stats after commit -> 200" 200
+check "node-2 reservation released after commit: reserved_bytes 0" '"reserved_bytes":0' "$BODY"
+check "node-2 reservation released after commit: active_reservations 0" '"active_reservations":0' "$BODY"
+check "node-2 used_bytes tracks the committed object" "\"used_bytes\":$PLEN" "$BODY"
 
 # Catalog immediately lists the object (the node POSTed its CommitNotice).
 http GET /api/buckets/docs/objects
@@ -327,9 +462,10 @@ expect_code "GET /api/stats after commit -> 200" 200
 check "stats objects 1" '"objects":1' "$BODY"
 check "stats tickets_minted 1" '"tickets_minted":1' "$BODY"
 check "stats commits_recorded 1" '"commits_recorded":1' "$BODY"
+check "stats auctions_run 1 (one scatter-gather auction)" '"auctions_run":1' "$BODY"
 
 # SHA-256 law on disk: the node stored the exact bytes.
-STORED="$LOCAL_ROOT/docs/greeting.txt"
+STORED="$LOCAL_ROOT2/docs/greeting.txt"
 if [ -f "$STORED" ]; then
   DISK_SHA=$(shasum -a 256 "$STORED" | cut -d' ' -f1)
   check "Local on-disk bytes hash to the recorded sha256" "$WANT_SHA" "$DISK_SHA"
@@ -374,8 +510,9 @@ http GET /api/objects/docs/greeting.txt
 expect_code "GET /api/objects/docs/greeting.txt -> 200" 200
 check "download ticket method GET" '"method":"GET"' "$BODY"
 check "download meta sha256" "\"sha256\":\"$WANT_SHA\"" "$BODY"
+check "download ticket node_id is node-2" "\"node_id\":\"$NODE2_ID\"" "$BODY"
 DL_URL=$(url_field "$BODY" download_url)
-check "download_url targets the node" "$NODE_BASE/d/" "$DL_URL"
+check "download_url targets node-2 (:8097)" "$NODE2_BASE/d/" "$DL_URL"
 
 dl_get "$DL_URL"
 expect_code "GET download_url (direct from the node) -> 200" 200
@@ -414,15 +551,17 @@ MOUNT_LEN=$(printf '%s' "$MOUNT_PAYLOAD" | wc -c | tr -d ' ')
 http POST /api/uploads "{\"bucket\":\"share\",\"key\":\"report.txt\",\"size\":$MOUNT_LEN,\"sha256\":\"$MOUNT_SHA\",\"content_type\":\"text/plain\"}"
 expect_code "POST /api/uploads (mount bucket) -> 201" 201
 check "upload ticket backend mount" '"backend":"mount"' "$BODY"
+check "mount bucket routes to node-2 (only mounted node)" "\"node_id\":\"$NODE2_ID\"" "$BODY"
 MOUNT_URL=$(url_field "$BODY" upload_url)
+check "mount upload_url targets node-2 (:8097)" "$NODE2_BASE/u/" "$MOUNT_URL"
 put_raw "$MOUNT_URL" "$MOUNT_PAYLOAD"
 expect_code "PUT mount upload_url -> 200" 200
 check "mount put sha256" "\"sha256\":\"$MOUNT_SHA\"" "$BODY"
 
-if [ -f "$MOUNT_DIR/share/report.txt" ]; then
-  ok "Mount payload landed on the mount"
+if [ -f "$MOUNT_DIR2/share/report.txt" ]; then
+  ok "Mount payload landed on node-2's mount"
 else
-  bad "Mount payload missing on the mount at $MOUNT_DIR/share/report.txt"
+  bad "Mount payload missing on node-2's mount at $MOUNT_DIR2/share/report.txt"
 fi
 
 http GET /api/objects/share/report.txt
@@ -442,8 +581,8 @@ else
   bad "mount download ETag missing"
 fi
 
-# Unmount: rename the sentinel away (the mount-liveness law keys on it).
-mv "$MOUNT_DIR/.depot-mounted" "$MOUNT_DIR/.depot-mounted.off"
+# Unmount: rename node-2's sentinel away (the mount-liveness law keys on it).
+mv "$MOUNT_DIR2/.depot-mounted" "$MOUNT_DIR2/.depot-mounted.off"
 
 # The control plane never touches storage: metadata and ticket minting still work.
 http GET /api/objects/share/report.txt
@@ -453,10 +592,10 @@ dl_get "$UNMOUNT_URL"
 expect_code "GET download_url on UNMOUNTED mount -> 503 BackendDown" 503
 check "unmounted mount error message" 'mount unavailable' "$(cat "$TMP_BODY")"
 
-node_http GET /node/stats
-expect_code "node GET /node/stats while unmounted -> 200" 200
-check "node stats mount_ok false while unmounted" '"mount_ok":false' "$BODY"
-check "node stats local_ok still true" '"local_ok":true' "$BODY"
+node2_http GET /node/stats
+expect_code "node-2 GET /node/stats while unmounted -> 200" 200
+check "node-2 stats mount_ok false while unmounted" '"mount_ok":false' "$BODY"
+check "node-2 stats local_ok still true" '"local_ok":true' "$BODY"
 
 # The catalog was NOT corrupted by the failed transfer.
 http GET /api/buckets/share/objects
@@ -468,7 +607,7 @@ check "bucket object_count intact while mount is down" '"object_count":1' "$BODY
 check "bucket used_bytes intact while mount is down" "\"used_bytes\":$MOUNT_LEN" "$BODY"
 
 # Remount -> the backend comes back (liveness is dynamic, not cached).
-mv "$MOUNT_DIR/.depot-mounted.off" "$MOUNT_DIR/.depot-mounted"
+mv "$MOUNT_DIR2/.depot-mounted.off" "$MOUNT_DIR2/.depot-mounted"
 http GET /api/objects/share/report.txt
 expect_code "GET /api/objects/share/report.txt after remount -> 200" 200
 RE_URL=$(url_field "$BODY" download_url)
@@ -488,8 +627,9 @@ done
 
 DEPOT_TICKET_SECRET="$SECRET" \
   DEPOT_CATALOG_FILE="$CAT_FILE" \
-  DEPOT_NODE_URL="$NODE_BASE" \
-  DEPOT_NODE_ID="$NODE_ID" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_URL="$GW_NODE_URL" \
+  DEPOT_NODE_ID="$GW_NODE_ID" \
   "$GW_BIN" >"$GW_LOG" 2>&1 &
 GW_PID=$!
 
@@ -534,7 +674,7 @@ else
   bad "restarted gateway download ETag missing"
 fi
 
-# ── 9. DELETE -> async blob removal on $LOCAL_ROOT + node delete_events ─────
+# ── 9. DELETE -> async blob removal on node-2's local root over NATS ────────
 http DELETE /api/objects/docs/greeting.txt
 expect_code "DELETE /api/objects/docs/greeting.txt -> 204" 204
 http GET /api/objects/docs/greeting.txt
@@ -542,39 +682,39 @@ expect_code "GET deleted object -> 404" 404
 http DELETE /api/objects/docs/greeting.txt
 expect_code "DELETE already-deleted object -> 404" 404
 
-# Async blob removal: the gateway publishes ObjectChanged "deleted" and the node
-# purges the blob from the matching backend on its bus subscription.
+# Async blob removal: the gateway publishes ObjectChanged "deleted" on NATS and
+# the winning node (node-2) purges the blob on its subscription.
 i=0
 while [ $i -lt 50 ]; do
-  [ -f "$LOCAL_ROOT/docs/greeting.txt" ] || break
+  [ -f "$LOCAL_ROOT2/docs/greeting.txt" ] || break
   sleep 0.1
   i=$((i + 1))
 done
-if [ -f "$LOCAL_ROOT/docs/greeting.txt" ]; then
-  bad "async blob removal did not purge \$LOCAL_ROOT/docs/greeting.txt"
+if [ -f "$LOCAL_ROOT2/docs/greeting.txt" ]; then
+  bad "async blob removal did not purge \$LOCAL_ROOT2/docs/greeting.txt"
 else
-  ok "async blob removal purged the local blob"
+  ok "async blob removal purged the local blob on node-2"
 fi
 
-node_http GET /node/stats
-expect_code "node GET /node/stats after delete -> 200" 200
+node2_http GET /node/stats
+expect_code "node-2 GET /node/stats after delete -> 200" 200
 UPLOADS_DONE=$(printf '%s' "$BODY" | sed -n 's/.*"uploads_completed":\([0-9]*\).*/\1/p')
 if [ "${UPLOADS_DONE:-0}" -ge 1 ]; then
-  ok "node stats uploads_completed >= 1 (got $UPLOADS_DONE)"
+  ok "node-2 stats uploads_completed >= 1 (got $UPLOADS_DONE)"
 else
-  bad "node stats uploads_completed expected >= 1 (got ${UPLOADS_DONE:-none})"
+  bad "node-2 stats uploads_completed expected >= 1 (got ${UPLOADS_DONE:-none})"
 fi
 DELETE_EVENTS=$(printf '%s' "$BODY" | sed -n 's/.*"delete_events":\([0-9]*\).*/\1/p')
 if [ "${DELETE_EVENTS:-0}" -ge 1 ]; then
-  ok "node stats delete_events >= 1 (got $DELETE_EVENTS)"
+  ok "node-2 stats delete_events >= 1 (got $DELETE_EVENTS)"
 else
-  bad "node stats delete_events expected >= 1 (got ${DELETE_EVENTS:-none})"
+  bad "node-2 stats delete_events expected >= 1 (got ${DELETE_EVENTS:-none})"
 fi
 PUT_EVENTS=$(printf '%s' "$BODY" | sed -n 's/.*"put_events":\([0-9]*\).*/\1/p')
 if [ "${PUT_EVENTS:-0}" -ge 3 ]; then
-  ok "node stats put_events >= 3 (got $PUT_EVENTS)"
+  ok "node-2 stats put_events >= 3 (got $PUT_EVENTS)"
 else
-  bad "node stats put_events expected >= 3 (got ${PUT_EVENTS:-none})"
+  bad "node-2 stats put_events expected >= 3 (got ${PUT_EVENTS:-none})"
 fi
 
 http GET /api/buckets/docs
@@ -597,27 +737,93 @@ expect_code "DELETE now-empty tiny bucket -> 204" 204
 http GET /api/buckets/tiny
 expect_code "GET deleted tiny bucket -> 404" 404
 
-# ── 11. Both processes still healthy ────────────────────────────────────────
+# ── 11. v2.1 (d) Failover: stop node-2, a small upload routes to node-1 ─────
+http POST /api/buckets '{"name":"fo"}'
+expect_code "POST failover bucket -> 201" 201
+
+kill "$NODE2_PID" 2>/dev/null
+wait "$NODE2_PID" 2>/dev/null
+NODE2_PID=""
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$NODE2_BASE/healthz" 2>/dev/null || break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$NODE2_BASE/healthz" 2>/dev/null; then
+  bad "node-2 still answering after stop"
+else
+  ok "node-2 stopped (its bids are gone from the auction)"
+fi
+
+# node-1 has 1KiB capacity, so the failover upload must be <= 1024 bytes.
+FO_PAYLOAD="failover"
+FO_SHA=$(sha_of "$FO_PAYLOAD")
+FO_LEN=$(printf '%s' "$FO_PAYLOAD" | wc -c | tr -d ' ')
+http POST /api/uploads "{\"bucket\":\"fo\",\"key\":\"fo.txt\",\"size\":$FO_LEN,\"sha256\":\"$FO_SHA\"}"
+expect_code "POST /api/uploads with node-2 down -> 201" 201
+check "failover routes to node-1 (:8096)" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+FO_URL=$(url_field "$BODY" upload_url)
+check "failover upload_url targets node-1" "$NODE1_BASE/u/" "$FO_URL"
+put_raw "$FO_URL" "$FO_PAYLOAD"
+expect_code "PUT failover upload_url on node-1 -> 200" 200
+check "failover commit node_id is node-1" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+check "failover commit node_url is node-1" "\"node_url\":\"$NODE1_BASE\"" "$BODY"
+
+if [ -f "$LOCAL_ROOT1/fo/fo.txt" ]; then
+  ok "failover blob landed on node-1's local root"
+else
+  bad "failover blob missing at $LOCAL_ROOT1/fo/fo.txt"
+fi
+
+http GET /api/objects/fo/fo.txt
+expect_code "GET failover download ticket -> 200" 200
+FO_DL=$(url_field "$BODY" download_url)
+check "failover download_url targets node-1" "$NODE1_BASE/d/" "$FO_DL"
+dl_get "$FO_DL"
+expect_code "GET failover download_url from node-1 -> 200" 200
+printf '%s' "$FO_PAYLOAD" > "$EXPECT_FILE"
+if cmp -s "$TMP_BODY" "$EXPECT_FILE"; then
+  ok "failover download returns the exact bytes"
+else
+  bad "failover download bytes differ"
+fi
+
+node1_http GET /node/stats
+expect_code "node-1 GET /node/stats after failover -> 200" 200
+WON1=$(json_num "$BODY" auctions_won)
+if [ "${WON1:-0}" -ge 1 ]; then
+  ok "node-1 won the failover auction (auctions_won=$WON1)"
+else
+  bad "node-1 auctions_won expected >= 1 after failover (got ${WON1:-none})"
+fi
+check "node-1 reservation released after failover commit" '"reserved_bytes":0' "$BODY"
+check "node-1 active_reservations 0 after failover commit" '"active_reservations":0' "$BODY"
+check "node-1 used_bytes tracks the failover object" "\"used_bytes\":$FO_LEN" "$BODY"
+
+# ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then
   ok "gateway process still running"
 else
   bad "gateway process died"
 fi
-if kill -0 "$NODE_PID" 2>/dev/null; then
-  ok "storage node process still running"
+if kill -0 "$NODE1_PID" 2>/dev/null; then
+  ok "storage node-1 process still running"
 else
-  bad "storage node process died"
+  bad "storage node-1 process died"
 fi
 
 http GET /api/stats
 expect_code "GET /api/stats after churn -> 200" 200
+check "stats auctions_run counts every ticket" "\"auctions_run\":" "$BODY"
 
 # ── 12. Summary ────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
   printf 'failed checks:%b\n' "$FAILED_NAMES"
   printf '\ngateway log:\n'; cat "$GW_LOG"
-  printf '\nnode log:\n'; cat "$NODE_LOG"
+  printf '\nnode-1 log:\n'; cat "$NODE1_LOG"
+  printf '\nnode-2 log:\n'; cat "$NODE2_LOG"
   exit 1
 fi
 printf 'SMOKE E2E: ALL GREEN\n'
