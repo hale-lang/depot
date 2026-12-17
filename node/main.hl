@@ -3,33 +3,111 @@
 //
 // Closes the node's app graph: adopts the shared `DepotNodeLaw`, proves the
 // compiler claims (sealing, node-subscribes-to-ObjectChanged, local/mount drivers
-// never touch secrets, the node never publishes object events), serves
-// `nodestore::NodeHttp` through `std::http::Server` on port 8096, and binds
-// `proto::ObjectChanged` to the unix bus socket the node CREATES (the node starts
-// first, the gateway attaches second).
+// never touch secrets, the node never publishes object events or placement
+// awards), serves `nodestore::NodeHttp` through `std::http::Server` on port 8096,
+// and carries `proto::ObjectChanged` and `proto::PlacementAward` over NATS
+// (`nats::NatsConn` placed `pinned` with `nats::NatsAdapter` bindings) — no unix
+// bus socket, so gateway and nodes boot in ANY order.
 //
 // The node holds the blobs: it owns the three storage drivers, redeems the
-// gateway's one-time presigned upload/download tickets exactly once, and reports
-// a signed `CommitNotice` receipt back to the gateway.
+// gateway's one-time presigned upload/download tickets exactly once, reports a
+// signed `CommitNotice` receipt back to the gateway, and takes part in the
+// gateway's placement auction through the pinned `NatsBidder`: inbound
+// `depot.placement.bid` requests arrive on the conn's `untyped` prefix, are
+// forwarded to `NodeEngine` over the local bus (`proto::BidRequested`), and the
+// engine's `proto::BidOffered` answer is written back to the requester's inbox as
+// a `proto::PlacementBid` JSON payload — strictly over the bus, with the socket
+// write on the conn's own thread.
 //
-// Placement law: the node keeps NO explicit `placement` block and NO manual
-// `run()` loop. `std::http::Server`'s own `run()` never returns, so a second
-// `run()` on the same cooperative pool would never start (and a `where async_io`
-// pool would forbid the blocking `std::io::fs` the storage drivers reach). On
-// the default cooperative pool the bus subscriber's handler still fires at the
-// Server's sleep/yield drains, so the HTTP-visible engine IS the subscriber.
+// Placement law: the node keeps NO explicit `placement` block for the HTTP
+// server and NO manual `run()` loop. `std::http::Server`'s own `run()` never
+// returns, so a second `run()` on the same cooperative pool would never start.
+// The `conn` and `bidder` are `pinned`: each runs its loop on its own thread, so
+// the NATS receive loop and the bid handoff never depend on the Server's drains.
 
 import "../proto" as proto;
 import "../policy" as policy;
 import "../backends" as backends;
 import "../tickets" as tickets;
 import "../nodestore" as nodestore;
+import "../vendor/pond/realtime/nats" as nats;
+
+// ── The pinned NATS bidder (node-local auction handoff) ───────────────────────
+
+/// The pinned NATS bidder: listens on the auction's scatter subject
+/// (`depot.placement.bid`) through the node's `NatsConn` (untyped, so the NATS
+/// reply subject survives), forwards each `proto::PlacementBidReq` to
+/// `NodeEngine` over the local bus (`proto::BidRequested`), and writes the
+/// engine's `proto::BidOffered` reply back to the requester's inbox as a
+/// `proto::PlacementBid` JSON payload. No cross-pool call: the engine is reached
+/// strictly through the bus, and the socket write happens on `NatsConn`'s thread.
+@sealed
+locus NatsBidder {
+    params {
+        /// How many bid requests were forwarded to the engine.
+        requested: proto::ItemCount = 0;
+        /// How many bids were written back to a requester's inbox.
+        replied: proto::ItemCount = 0;
+        /// Why the last malformed request could not be answered.
+        last_error: String = "";
+    }
+
+    bus {
+        subscribe nats::NatsInbound as on_inbound;
+        subscribe proto::BidOffered as on_bid;
+        publish proto::BidRequested;
+        publish nats::NatsOutbound;
+    }
+
+    /// An inbound NATS message under the conn's `untyped` prefix: a
+    /// `proto::PlacementBidReq` JSON body whose NATS reply subject is the
+    /// requester's inbox. The wire reply subject is authoritative (the payload's
+    /// own `reply_to` is only a hint), so the request is re-pointed at it and
+    /// handed to the engine over the local bus.
+    @unbounded
+    fn on_inbound(m: nats::Inbound) {
+        let req = proto::PlacementBidReq::api_decode(std::str::from_bytes(m.data)) or {
+            self.last_error = "placement bid request did not decode";
+            return;
+        };
+        let reply_to = if len(m.reply) > 0 { m.reply } else { req.reply_to };
+        if len(reply_to) == 0 {
+            self.last_error = "placement bid request has no reply subject";
+            return;
+        }
+        self.requested = proto::ItemCount(Int(self.requested) + 1) or clamp;
+        proto::BidRequested <- proto::PlacementBidReq {
+            auction_id: req.auction_id,
+            bucket: req.bucket,
+            key: req.key,
+            backend: req.backend,
+            size: req.size,
+            storage_class: req.storage_class,
+            reply_to: reply_to,
+            bid_ttl_ms: req.bid_ttl_ms,
+        };
+    }
+
+    /// The engine's answer to a bid request: write the `proto::PlacementBid` JSON
+    /// to the requester's inbox over the node's single NATS connection. The
+    /// publish goes onto `NatsOutbound`, which the pinned `NatsConn` drains on its
+    /// own thread, so the socket write never happens here.
+    @unbounded
+    fn on_bid(r: proto::BidReply) {
+        if len(r.reply_to) == 0 {
+            return;
+        }
+        let body = std::bytes::from_string(proto::PlacementBid::api_encode(r.bid));
+        nats::NatsOutbound <- nats::Outbound { subject: r.reply_to, data: body };
+        self.replied = proto::ItemCount(Int(self.replied) + 1) or clamp;
+    }
+}
 
 // ── Local role-group bindings for the shared `policy/law.hl` constitution ─────
 // (`net_g` is imported from `../policy`; all architectural laws live there.)
 
 /// All stateful domain loci inside the storage-node binary.
-group domain_g = { nodestore::NodeEngine, nodestore::NodeHttp };
+group domain_g = { nodestore::NodeEngine, nodestore::NodeHttp, NatsBidder };
 /// The local and mount storage drivers (they never touch secret material).
 group local_backends_g = { backends::LocalBackend, backends::MountBackend };
 /// Non-network domain loci forbidden from dialing outbound HTTP.
@@ -48,25 +126,50 @@ main locus StorageNode {
         // construction in `fn main`).
         port: Int = 8096;
         // The bus subscriber (NodeEngine) is a direct param of the main locus so
-        // the instance the `proto::ObjectChanged` subscription dispatches to is
-        // the SAME instance the HTTP handler reads and writes.
+        // the instance the `proto::ObjectChanged`, `proto::PlacementAward` and
+        // `proto::BidRequested` subscriptions dispatch to is the SAME instance the
+        // HTTP handler reads and writes.
         engine: nodestore::NodeEngine = nodestore::NodeEngine { };
+        // The pinned bidder (subscribes `NatsInbound` and `proto::BidOffered`,
+        // publishes `proto::BidRequested` and `NatsOutbound`).
+        bidder: NatsBidder = NatsBidder { };
+        // The pinned NATS connection: drains `NatsOutbound` onto the socket and
+        // dispatches inbound subjects back onto the local bus. `untyped` is the
+        // auction scatter subject so its NATS reply subject survives to the bidder.
+        conn: nats::NatsConn = nats::NatsConn {
+            url: "nats://127.0.0.1:4222",
+            name: "depot-node",
+            subjects: "depot.placement.bid,depot.object.changed,depot.placement.awarded",
+            untyped: "depot.placement.bid",
+        };
         http: nodestore::NodeHttp = nodestore::NodeHttp { engine: self.engine };
         web: std::http::Server = std::http::Server { port: self.port, handler: self.http };
     }
 
     bindings {
-        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+        proto::ObjectChanged: nats::NatsAdapter { };
+        proto::PlacementAward: nats::NatsAdapter { };
     }
 
+    placement {
+        conn: pinned;
+        bidder: pinned;
+    }
 }
 
 // Runtime configuration seam for the live E2E smoke test: the node's listen port,
-// identity, gateway base URL, and the two local storage roots are selectable from
-// the environment. Unset/empty keeps the certified defaults.
+// public transfer URL, capacity, identity, gateway base URL, NATS broker URL and
+// the two local storage roots are selectable from the environment. Unset/empty
+// keeps the certified defaults.
 //
 // The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
+//
+// Capacity accounting note: `NodeEngine.used_bytes` (reported by `/node/stats`)
+// is CUMULATIVE COMMITTED BYTES — an upload commit folds the ticket's reserved
+// bytes into it and no path subtracts them again, so a `"deleted"` purge frees
+// the blob on disk without lowering the gauge. It is a high-water mark, not live
+// disk usage: `available_bytes` never re-offers space a purge freed.
 
 fn main() {
     let port = std::env::var("DEPOT_NODE_PORT").parse_int() or 8096;
@@ -86,6 +189,38 @@ fn main() {
     if len(mount_dir) == 0 {
         mount_dir = "/tmp/depot-mount";
     }
+    let mut public_url = std::env::var("DEPOT_NODE_PUBLIC_URL");
+    if len(public_url) == 0 {
+        public_url = "http://127.0.0.1:" + to_string(port);
+    }
+    let mut nats_url = std::env::var("DEPOT_NATS_URL");
+    if len(nats_url) == 0 {
+        nats_url = "nats://127.0.0.1:4222";
+    }
+    // The advertised capacity in bytes (`1GiB` when unset). An unparseable or
+    // non-positive value is refused at boot rather than silently falling back
+    // to the default: a typo must never quietly advertise 1GiB of headroom.
+    let mut capacity_bytes: proto::ByteCount = 1GiB;
+    let capacity_env = std::env::var("DEPOT_NODE_CAPACITY_BYTES");
+    if len(capacity_env) > 0 {
+        let trimmed = capacity_env.trim();
+        let parsed = if std::str::can_parse_int(trimmed) {
+            trimmed.parse_int() or 0
+        } else {
+            0
+        };
+        if parsed <= 0 {
+            // Refuse to boot, and say why through the logger: a bad value must
+            // never silently advertise 1GiB of headroom.
+            std::log::StdoutSink { };
+            let log = std::log::Logger { name: "depot-node" };
+            let bad = "DEPOT_NODE_CAPACITY_BYTES must be a positive integer number of bytes, got: "
+                + capacity_env;
+            log.error(bad);
+            std::process::exit(2);
+        }
+        capacity_bytes = parsed * 1B;
+    }
     StorageNode {
         port: port,
         engine: nodestore::NodeEngine {
@@ -94,6 +229,20 @@ fn main() {
             gate: tickets::TicketGate { },
             node_id: node_id,
             gateway_url: gateway_url,
+            public_url: public_url,
+            capacity_bytes: capacity_bytes,
+        },
+        // The WHOLE literal, not just `url`: a partial child-locus literal takes
+        // the child locus's own defaults for every unmentioned field, so leaving
+        // out `name`, `subjects` and `untyped` would drop every NATS subscription
+        // the node's `NatsAdapter` bindings and the `NatsBidder` need (no
+        // ObjectChanged, no PlacementAward, no bid requests at all). Keep this
+        // identical to the `params` default above.
+        conn: nats::NatsConn {
+            url: nats_url,
+            name: "depot-node",
+            subjects: "depot.placement.bid,depot.object.changed,depot.placement.awarded",
+            untyped: "depot.placement.bid",
         },
     };
 }

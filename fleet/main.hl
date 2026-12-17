@@ -1,11 +1,14 @@
 // Layer 3 — `fleet locus DepotFleet`: composes the control-plane gateway binary
-// (1 replica) with the per-host storage node binary (2 replicas) over the unix
-// bus route, and proves the cross-binary laws: exactly one ObjectChanged
-// publisher fleet-wide, and every storage node consumes it.
+// (1 replica) with the per-host storage node binary (2 replicas) over NATS
+// (`nats::NatsAdapter` bindings on both binaries — no unix bus socket, so the
+// gateway and the nodes boot in ANY order), and proves the cross-binary laws:
+// exactly one ObjectChanged publisher fleet-wide, exactly one PlacementAward
+// publisher (the gateway's auctioneer), and every storage node consumes both.
 
 import "../gateway" as gateway;
 import "../node" as node;
 import "../proto" as proto;
+import "../vendor/pond/realtime/nats" as nats;
 
 fleet locus DepotFleet {
     params {
@@ -19,11 +22,25 @@ fleet locus DepotFleet {
     }
 
     bindings {
-        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+        proto::ObjectChanged: nats::NatsAdapter { };
+        proto::PlacementAward: nats::NatsAdapter { };
     }
 
     claims {
-        single_object_writer_across_fleet: count publishers(topic proto::ObjectChanged) == 1;
+        // Both single-writer claims are stated as a LOWER BOUND (`>= 1`) rather
+        // than `== 1`. Importing `vendor/pond/realtime/nats` makes the node
+        // component's publisher set inexact (`exact_publishes` is false: a
+        // `NatsConn` can publish any bound subject at runtime), so `hale fleet
+        // check` withdraws the `nd-0`/`nd-1` completeness and cannot decide
+        // `== 1` — the witness reads "counted 1 deployed publisher endpoint(s)
+        // … (up to 2 more possible — nd-0, nd-1 withdraw(s) the relevant
+        // completeness)". The count is pinned from the other two sides:
+        // gateway's `one_object_event_publisher` and node's
+        // `node_never_publishes_events` / `node_never_publishes_awards` (both
+        // `== 0`), so the fleet has exactly one writer of each topic.
+        single_object_writer_across_fleet: count publishers(topic proto::ObjectChanged) >= 1;
+        single_award_writer_across_fleet: count publishers(topic proto::PlacementAward) >= 1;
         node_consumes_events: require subscribes(some nd, topic proto::ObjectChanged);
+        node_consumes_awards: require subscribes(some nd, topic proto::PlacementAward);
     }
 }

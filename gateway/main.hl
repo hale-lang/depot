@@ -4,22 +4,27 @@
 // claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
 // ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
 // publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with
-// the static fallback on the same port, and binds `proto::ObjectChanged` to the
-// unix bus socket the storage node subscribes to.
+// the static fallback on the same port, and carries `proto::ObjectChanged` and
+// `proto::PlacementAward` over NATS (`nats::NatsConn` placed `pinned` with
+// `nats::NatsAdapter` bindings) — no unix bus socket, no boot-order coupling.
 //
 // The gateway owns NO storage drivers and NO blob bytes: it holds bucket/object
-// metadata and mints one-time HMAC-signed presigned transfer URLs pointing at the
+// metadata, scatter-gathers a placement auction over NATS (`placement::Auctioneer`)
+// and mints one-time HMAC-signed presigned transfer URLs pointing at the winning
 // per-host storage node (`node/`), which redeems them directly.
 //
 // Placement law: `router` touches blocking std::io::fs (catalog persistence), so
 // it rides the plain `cooperative(pool = work)` pool (NO `where async_io`); `web`
-// and `front` are network loci and ride `cooperative(pool = edge) where async_io`.
+// and `front` are network loci and ride `cooperative(pool = edge) where async_io`;
+// `conn` is the pinned NATS bus connection (its own thread).
 
 import "../proto" as proto;
 import "../policy" as policy;
 import "../catalog" as catalog;
 import "../tickets" as tickets;
+import "../placement" as placement;
 import "../router" as router;
+import "../vendor/pond/realtime/nats" as nats;
 
 // ── Static front: health + status/index page, 404 otherwise ───────────────────
 // Never touches the catalog directly — proven by `claims`!
@@ -72,6 +77,7 @@ group domain_g = {
     catalog::BucketCatalog,
     tickets::TicketSigner,
     router::StorageRouter,
+    placement::Auctioneer,
 };
 /// The metadata catalog locus.
 group catalog_g = { catalog::BucketCatalog };
@@ -86,12 +92,27 @@ main locus DepotGateway {
     claims {
         // Shared constitution from `policy/law.hl` (extends `DepotBase` -> `std::law::Standard`).
         adopt DepotGatewayLaw;
+        // Importing `vendor/pond/realtime/nats` turns on dynamic
+        // `std::bus::__local_dispatch`, so `hale verify` treats every topic in the
+        // closure as potentially published. The gateway never subscribes to the
+        // node-local auction handoff topics (`BidRequested` / `BidOffered`) — they
+        // live on the storage node's own bus — so this count claim (the
+        // `pond/realtime/nats/types.hl` idiom) states that explicitly.
+        bid_requested_is_node_local: count subscribers(topic proto::BidRequested) == 0;
+        bid_offered_is_node_local: count subscribers(topic proto::BidOffered) == 0;
     }
 
     params {
         router: router::StorageRouter = router::StorageRouter { };
         front: DepotFallback = DepotFallback { };
         bearer: std::api::NoBearer = std::api::NoBearer { };
+        // The pinned NATS connection that carries the bound topics to the server
+        // and dispatches inbound messages back onto the local bus.
+        conn: nats::NatsConn = nats::NatsConn {
+            url: "nats://127.0.0.1:4222",
+            name: "depot-gateway",
+            subjects: "depot.placement.awarded",
+        };
         web: api::Exposure = api::serve(
             router::DepotApi,
             http::Rest {
@@ -109,7 +130,8 @@ main locus DepotGateway {
     }
 
     bindings {
-        proto::ObjectChanged: unix("/tmp/depot-events.sock");
+        proto::ObjectChanged: nats::NatsAdapter { };
+        proto::PlacementAward: nats::NatsAdapter { };
     }
 
     placement {
@@ -117,12 +139,13 @@ main locus DepotGateway {
         router: cooperative(pool = work);
         web: cooperative(pool = edge) where async_io;
         front: cooperative(pool = edge) where async_io;
+        conn: pinned;
     }
 }
 
 // Runtime configuration seam for the live E2E smoke test: the catalog snapshot
-// file and the storage node this gateway mints tickets for are selectable from
-// the environment. Unset/empty keeps the certified defaults.
+// file, the NATS broker URL and the static fallback storage node are selectable
+// from the environment. Unset/empty keeps the certified defaults.
 //
 // The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
@@ -140,11 +163,26 @@ fn main() {
     if len(node_url) == 0 {
         node_url = "http://127.0.0.1:8096";
     }
+    let mut nats_url = std::env::var("DEPOT_NATS_URL");
+    if len(nats_url) == 0 {
+        nats_url = "nats://127.0.0.1:4222";
+    }
     DepotGateway {
         router: router::StorageRouter {
             catalog: catalog::BucketCatalog { data_file: catalog_file },
+            auctioneer: placement::Auctioneer { nats_url: nats_url },
             node_id: node_id,
             node_url: node_url,
+        },
+        // The WHOLE literal, not just `url`: a partial child-locus literal takes
+        // the child locus's own defaults for every unmentioned field, so leaving
+        // out `name` and `subjects` would drop every NATS subscription the
+        // gateway's `NatsAdapter` bindings need. Keep this identical to the
+        // `params` default above (and to `node/main.hl`).
+        conn: nats::NatsConn {
+            url: nats_url,
+            name: "depot-gateway",
+            subjects: "depot.placement.awarded",
         },
     };
 }
