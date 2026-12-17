@@ -9,6 +9,7 @@ import "../../router" as router;
 import "../../proto" as proto;
 import "../../catalog" as catalog;
 import "../../tickets" as tickets;
+import "../../placement" as placement;
 
 locus TempGuard {
     params {
@@ -473,4 +474,176 @@ fn main() {
         }
     };
     std::test::assert_eq_str(missing_kind, "not_found", "deleted bucket → 404");
+
+    // ── Placement fallback: static node_id / node_url while auctions are off ──
+    std::test::assert_eq_int(Int(r.auctions_run_count()), 0, "broker-less router ran no auction");
+    std::test::assert_eq_int(
+        Int(r.directory_len()),
+        1,
+        "directory is seeded with the static fallback node at birth",
+    );
+    std::test::assert_eq_str(
+        r.directory_url("node-1"),
+        "http://127.0.0.1:8096",
+        "directory resolves the static fallback node",
+    );
+    std::test::assert_eq_str(r.directory_url("node-9"), "", "unknown node has no directory entry");
+    std::test::assert_eq_str(
+        m1.node_url,
+        "http://127.0.0.1:8096",
+        "commit stamps node_url from the directory",
+    );
+
+    // ── NodeDirectory: a winning node's transfer_url drives commit + download ──
+    let dir = router::NodeDirectory { };
+    dir.set(router::NodeEntry { node_id: "node-2", transfer_url: "http://127.0.0.1:8097" });
+    let multi = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        directory: dir,
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    multi.create_bucket(proto::CreateBucket {
+        name: "multi",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    let nt = multi.request_upload(proto::UploadTicketReq {
+        bucket: "multi", key: "n.bin", size: 3B, sha256: proto::sha256_hex("abc"),
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(nt.node_id, "node-1", "broker-less upload targets the static node");
+    std::test::assert(
+        nt.upload_url.starts_with("http://127.0.0.1:8096/u/" + nt.ticket_id + "?"),
+        "broker-less upload URL targets the static node_url",
+    );
+    // A commit from the node the directory remembers resolves that node's URL.
+    let mn = multi.commit_upload(signed_notice(
+        signer, nt.ticket_id, "multi", "n.bin", "abc", "text/plain",
+        proto::BackendKind::Local, "node-2", now_unix + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        mn.node_url,
+        "http://127.0.0.1:8097",
+        "commit resolves node_url from the directory for a winning node",
+    );
+    let mdl = multi.get_object(proto::ObjectKeyReq { bucket: "multi", key: "n.bin" }) or raise;
+    std::test::assert(
+        mdl.download_url.starts_with("http://127.0.0.1:8097/d/" + mdl.ticket_id + "?"),
+        "download URL is minted against the node that holds the blob",
+    );
+    std::test::assert_eq_str(mdl.node_id, "node-2", "download ticket names the holding node");
+
+    // A commit from a node the directory has never seen falls back to node_url.
+    let nt2 = multi.request_upload(proto::UploadTicketReq {
+        bucket: "multi", key: "u.bin", size: 3B, sha256: proto::sha256_hex("xyz"),
+        content_type: "text/plain",
+    }) or raise;
+    let mu = multi.commit_upload(signed_notice(
+        signer, nt2.ticket_id, "multi", "u.bin", "xyz", "text/plain",
+        proto::BackendKind::Local, "node-unknown", now_unix + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        mu.node_url,
+        "http://127.0.0.1:8096",
+        "an unknown node falls back to the static node_url",
+    );
+    let mst = multi.stats(proto::Empty { });
+    std::test::assert_eq_int(Int(mst.auctions_run), 0, "stats.auctions_run is 0 without a broker");
+    std::test::assert_eq_int(
+        Int(multi.directory_len()),
+        2,
+        "directory holds the static fallback plus the winning node",
+    );
+
+    // ── Auction ordering: the quota gate runs BEFORE the auction ───────────────
+    // A bucket whose 1B cap is already spent by a committed object (set up through
+    // the broker-less router, then re-read by the auctioning router from the same
+    // catalog file).
+    multi.create_bucket(proto::CreateBucket {
+        name: "capped",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1B,
+    }) or raise;
+    let ct = multi.request_upload(proto::UploadTicketReq {
+        bucket: "capped", key: "one.bin", size: 1B, sha256: proto::sha256_hex("1"),
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(ct.node_id, "node-1", "broker-less upload targets the static node");
+    std::test::assert(
+        ct.upload_url.starts_with("http://127.0.0.1:8096/u/" + ct.ticket_id + "?"),
+        "broker-less upload URL targets the static node_url",
+    );
+    let _c = multi.commit_upload(signed_notice(
+        signer, ct.ticket_id, "capped", "one.bin", "1", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+
+    // A broker URL that refuses the connection instantly: the auction fails
+    // BackendDown. A spent-quota upload must fail QuotaExceeded instead, proving
+    // the gate runs first and a doomed upload never dials a broker.
+    let auctioning = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        auctioneer: placement::Auctioneer { nats_url: "nats://127.0.0.1:1" },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    std::test::assert(
+        auctioning.auctioneer_enabled(),
+        "the auctioning router has a broker configured",
+    );
+    let minted_pre = Int(auctioning.tickets_minted_count());
+    let mut quota_tag = "ok";
+    let _q = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "capped", key: "two.bin", size: 1B, sha256: proto::sha256_hex("2"),
+        content_type: "text/plain",
+    }) or {
+        quota_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(
+        quota_tag,
+        "quota_exceeded",
+        "a spent quota fails before the (unreachable) auction is dialled",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.tickets_minted_count()),
+        minted_pre,
+        "a quota-refused upload mints no ticket",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.auctions_run_count()),
+        0,
+        "a quota-refused upload runs no auction",
+    );
+    // With a routable bucket and headroom, the unreachable broker fails
+    // BackendDown: no ticket is minted and no auction is counted as run.
+    let mut broker_tag = "ok";
+    let _b = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "media", key: "b.bin", size: 1B, sha256: proto::sha256_hex("b"),
+        content_type: "text/plain",
+    }) or {
+        broker_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(broker_tag, "backend_down", "unreachable broker → BackendDown");
+    std::test::assert_eq_int(
+        Int(auctioning.tickets_minted_count()),
+        minted_pre,
+        "a failed auction mints no ticket",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.auctions_run_count()),
+        0,
+        "a failed auction is not counted as run",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.directory_len()),
+        1,
+        "a failed auction leaves only the static fallback in the directory",
+    );
 }

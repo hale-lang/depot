@@ -7,13 +7,20 @@
 //   • TicketSigner (shared `tickets/` module) mints upload / download URLs,
 //   • MetaCache (`@form(lru_cache)`) is read-through; IdemCache blocks duplicate keys,
 //   • quota is gated BEFORE minting a ticket AND re-checked on commit,
-//   • publishes proto::ObjectChanged laterally on every put/delete (the ONE publisher).
+//   • publishes proto::ObjectChanged laterally on every put/delete (the ONE publisher),
+//   • v2.1 placement: when the owned `placement::Auctioneer` has a broker configured
+//     it scatter-gathers a bid auction after the quota gate and targets the winning
+//     node's `transfer_url`; otherwise the static `node_id` / `node_url` is the
+//     fallback. `NodeDirectory` remembers every winning `(node_id, transfer_url)`
+//     so commits stamp `ObjectMeta.node_url` and downloads are always minted
+//     against the node that actually holds the blob.
 //
-// Imports ONLY Layer 0/1: proto, catalog, tickets — never `../backends`.
+// Imports ONLY Layer 0/1: proto, catalog, tickets, placement — never `../backends`.
 
 import "../proto" as proto;
 import "../catalog" as catalog;
 import "../tickets" as tickets;
+import "../placement" as placement;
 
 // ── Idempotency record: an LRU entry must be indexed by a String field ────────
 
@@ -38,6 +45,26 @@ locus IdemCache {
     }
 }
 
+// ── NodeDirectory: winning `node_id -> transfer_url`, keyed by node id ─────────
+
+/// One directory entry: the base URL a storage node advertised as its
+/// `transfer_url` when it won a placement auction.
+type NodeEntry {
+    node_id: String `json:"node_id"`;
+    transfer_url: String `json:"transfer_url"`;
+}
+
+/// Bounded directory of every storage node the control plane has seen win an
+/// auction (plus the static fallback node). `NodeDirectory` is the only place a
+/// winning node's `transfer_url` is remembered, so a later commit or download
+/// can reach the node that actually holds the blob.
+@form(hashmap)
+locus NodeDirectory {
+    capacity {
+        pool entries of NodeEntry indexed_by node_id;
+    }
+}
+
 // ── The router ────────────────────────────────────────────────────────────────
 
 @sealed
@@ -47,6 +74,13 @@ locus StorageRouter {
         signer: tickets::TicketSigner = tickets::TicketSigner { };
         meta_cache: MetaCache = MetaCache { };
         idem: IdemCache = IdemCache { };
+        /// Owned placement auctioneer. Its default (empty `nats_url`) disables
+        /// auctions and leaves the static `node_id` / `node_url` as the fallback,
+        /// so broker-less unit tests stay green.
+        auctioneer: placement::Auctioneer = placement::Auctioneer { };
+        /// Winning nodes seen by this router (`node_id -> transfer_url`).
+        directory: NodeDirectory = NodeDirectory { };
+        /// Static fallback node: used ONLY when auctions are disabled (no broker).
         node_id: String = "node-1";
         node_url: String = "http://127.0.0.1:8096";
         ticket_ttl: Duration = 300s;
@@ -55,11 +89,18 @@ locus StorageRouter {
         cache_misses: proto::ItemCount = 0;
         tickets_minted: proto::ItemCount = 0;
         commits_recorded: proto::ItemCount = 0;
+        auctions_run: proto::ItemCount = 0;
         seq: proto::ItemCount = 0;
     }
 
     bus {
         publish proto::ObjectChanged;
+    }
+
+    // The static fallback node is the directory's first entry, so a download for
+    // an object committed while auctions were disabled still resolves a node URL.
+    birth() {
+        self.remember_node(self.node_id, self.node_url);
     }
 
     // Supervised catalog: a broken `quota_conserved` closure bubbles up here and
@@ -143,9 +184,78 @@ locus StorageRouter {
 
     // ── Ticket minting ────────────────────────────────────────────────────────
 
+    /// The ticket lifetime in whole seconds, carried on the placement award so the
+    /// winning node's awarded reservation lives exactly as long as the ticket does.
+    fn ticket_ttl_secs() -> Int {
+        let s: Int = self.ticket_ttl / 1s;
+        return s;
+    }
+
     fn next_ticket_id(prefix: String) -> String {
         self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
         return f"{prefix}-{self.node_id}-{std::process::pid()}-{Int(self.seq)}";
+    }
+
+    // ── NodeDirectory: winning node_id -> transfer_url ─────────────────────────
+
+    /// Record a winning node's `transfer_url` in the bounded directory so a later
+    /// commit can stamp `ObjectMeta.node_url` and downloads are minted against
+    /// the node that actually holds the blob.
+    @bounded_by(directory)
+    fn remember_node(node_id: String, transfer_url: String) {
+        if len(node_id) == 0 || len(transfer_url) == 0 {
+            return;
+        }
+        self.directory.set(NodeEntry { node_id: node_id, transfer_url: transfer_url });
+    }
+
+    /// The base URL for a node: its remembered winning `transfer_url`, else the
+    /// static fallback `node_url` (the only node the control plane knows about
+    /// while auctions are disabled).
+    fn node_base(node_id: String) -> String {
+        if self.directory.has(node_id) {
+            let e = self.directory.get(node_id) or { return self.node_url; };
+            if len(e.transfer_url) > 0 {
+                return e.transfer_url;
+            }
+        }
+        return self.node_url;
+    }
+
+    /// The node that will hold the next upload: when a broker is configured the
+    /// placement auction picks the winner (most headroom, then fewest transfers,
+    /// then smallest node id) and the winner's `transfer_url` is remembered; with
+    /// no broker the static `node_id` / `node_url` pair is the fallback.
+    fn pick_node(
+        req: proto::UploadTicketReq,
+        cfg: proto::BucketConfig
+    ) -> proto::PlacementBid fallible(proto::DepotError) {
+        if !self.auctioneer.enabled() {
+            return proto::PlacementBid {
+                auction_id: "",
+                node_id: self.node_id,
+                transfer_url: self.node_url,
+                backend: cfg.backend,
+                free_bytes: 0KiB,
+                reserved_bytes: 0KiB,
+                active_transfers: 0,
+            };
+        }
+        self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
+        let auction_id = f"auc-{self.node_id}-{std::process::pid()}-{Int(self.seq)}";
+        let bid = self.auctioneer.run_auction(proto::PlacementBidReq {
+            auction_id: auction_id,
+            bucket: req.bucket,
+            key: req.key,
+            backend: cfg.backend,
+            size: req.size,
+            storage_class: cfg.storage_class,
+            reply_to: "",
+            bid_ttl_ms: 2000,
+        }) or raise;
+        self.auctions_run = proto::ItemCount(Int(self.auctions_run) + 1) or clamp;
+        self.remember_node(bid.node_id, bid.transfer_url);
+        return bid;
     }
 
     // ── Control plane ─────────────────────────────────────────────────────────
@@ -160,6 +270,7 @@ locus StorageRouter {
             default_node_url: self.node_url,
             tickets_minted: self.tickets_minted,
             commits_recorded: self.commits_recorded,
+            auctions_run: self.auctions_run,
         };
     }
 
@@ -222,8 +333,12 @@ locus StorageRouter {
         }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
         self.backend_routable(cfg.backend) or raise;
-        // Quota gate BEFORE minting: no URL is handed out for a doomed upload.
+        // Quota gate BEFORE auctioning or minting: no URL is handed out for a
+        // doomed upload, and no node wastes a reservation on one either.
         self.catalog.check_quota(req.bucket, req.key, req.size) or raise;
+        // Placement: scatter-gather the auction when a broker is configured; the
+        // static `node_id` / `node_url` is the fallback while auctions are off.
+        let winner = self.pick_node(req, cfg) or raise;
         let expires_at = std::time::current() + self.ticket_ttl;
         let exp_unix = std::time::unix(expires_at);
         let ticket_id = self.next_ticket_id("up");
@@ -235,11 +350,11 @@ locus StorageRouter {
             req.sha256,
             req.content_type,
             cfg.backend,
-            self.node_id,
+            winner.node_id,
             exp_unix,
         );
         let url = self.signer.upload_url(
-            self.node_url,
+            winner.transfer_url,
             ticket_id,
             req.bucket,
             req.key,
@@ -247,7 +362,7 @@ locus StorageRouter {
             req.sha256,
             req.content_type,
             cfg.backend,
-            self.node_id,
+            winner.node_id,
             exp_unix,
             sig,
         );
@@ -255,11 +370,24 @@ locus StorageRouter {
         if req.has_idempotency_key {
             self.idem.put(SeenPut { idempotency_key: req.idempotency_key, object_id: id });
         }
+        // Announce the award so the winner upgrades its tentative hold and every
+        // loser releases its hold at once (this locus is the ONE publisher).
+        if len(winner.auction_id) > 0 {
+            self.auctioneer.publish_award(proto::PlacementAwarded {
+                auction_id: winner.auction_id,
+                winner_node_id: winner.node_id,
+                ticket_id: ticket_id,
+                bucket: req.bucket,
+                key: req.key,
+                size: req.size,
+                ticket_ttl_secs: self.ticket_ttl_secs(),
+            });
+        }
         return proto::UploadTicketResp {
             ticket_id: ticket_id,
             method: "PUT",
             upload_url: url,
-            node_id: self.node_id,
+            node_id: winner.node_id,
             backend: cfg.backend,
             expires_at: expires_at,
         };
@@ -293,6 +421,9 @@ locus StorageRouter {
         let keyreq = proto::ObjectKeyReq { bucket: notice.bucket, key: notice.key };
         let created = self.prior_created_at(keyreq);
         let now = std::time::current();
+        // Resolve the holding node's base URL from the NodeDirectory (the node that
+        // won the auction), falling back to the static `node_url`.
+        let node_url = self.node_base(notice.node_id);
         let meta = proto::ObjectMeta {
             id: proto::object_id(notice.bucket, notice.key),
             bucket: notice.bucket,
@@ -302,6 +433,7 @@ locus StorageRouter {
             content_type: notice.content_type,
             backend: notice.backend,
             node_id: notice.node_id,
+            node_url: node_url,
             created_at: created,
             updated_at: now,
         };
@@ -334,6 +466,14 @@ locus StorageRouter {
         let expires_at = std::time::current() + self.ticket_ttl;
         let exp_unix = std::time::unix(expires_at);
         let ticket_id = self.next_ticket_id("dl");
+        // Mint the GET URL against the node that actually holds the blob: the
+        // recorded `meta.node_url`, else the directory's winning URL for that
+        // node, else the static fallback.
+        let base = if len(meta.node_url) > 0 {
+            meta.node_url
+        } else {
+            self.node_base(meta.node_id)
+        };
         let sig = self.signer.sign_download(
             ticket_id,
             meta.bucket,
@@ -344,7 +484,7 @@ locus StorageRouter {
             exp_unix,
         );
         let url = self.signer.download_url(
-            self.node_url,
+            base,
             ticket_id,
             meta.bucket,
             meta.key,
@@ -404,6 +544,28 @@ locus StorageRouter {
 
     fn commits_recorded_count() -> proto::ItemCount {
         return self.commits_recorded;
+    }
+
+    fn auctions_run_count() -> proto::ItemCount {
+        return self.auctions_run;
+    }
+
+    /// Whether placement auctions are live for this router (a broker is configured).
+    fn auctioneer_enabled() -> Bool {
+        return self.auctioneer.enabled();
+    }
+
+    fn directory_len() -> proto::ItemCount {
+        return proto::ItemCount(self.directory.len()) or clamp;
+    }
+
+    /// The base URL recorded for `node_id` (empty when the node is unknown).
+    fn directory_url(node_id: String) -> String {
+        if self.directory.has(node_id) {
+            let e = self.directory.get(node_id) or { return ""; };
+            return e.transfer_url;
+        }
+        return "";
     }
 }
 

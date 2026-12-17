@@ -6,10 +6,22 @@
 //     `ObjectBackend`), the shared `tickets::TicketGate` (`TicketSigner` + the
 //     single-use `UsedTickets` LRU), a bounded `AuditRing` of recent
 //     `proto::ObjectChanged` events, a `ReplicationQueue` heap (`ordered_by min
-//     target_delay`), and subscribes to `proto::ObjectChanged`:
+//     target_delay`), the bounded `ReservationTable` (`@form(hashmap)` keyed by
+//     `auction_id`) holding short-lived placement holds, and subscribes to
+//     `proto::ObjectChanged`:
 //       "put"     -> AuditRing + ReplicationQueue
 //       "deleted" -> AuditRing + purge the blob from the matching backend
 //                    (exhaustive `BackendKind` match; a missing blob is discarded)
+//     It also takes part in the placement auction strictly over the lateral bus:
+//       proto::BidRequested  -> `evaluate_bid`: prune expired holds, check the
+//                               backend is servable and `available_bytes()` covers
+//                               the size, take a `"tentative"` hold, publish
+//                               `proto::BidOffered` with the node's `PlacementBid`
+//       proto::PlacementAward -> `apply_award`: the winner upgrades its tentative
+//                               hold to `"awarded"` with the ticket id + ticket TTL;
+//                               every loser drops its hold at once
+//       upload commit         -> `release_ticket_reservation`: drop the awarded hold
+//                               and fold its bytes into `used_bytes`
 //   • `NodeHttp` is the `std::http::Handler` served on the node port:
 //       GET /healthz       -> `200 {"ok":true,"service":"depot-node","node_id":"..."}`
 //       GET /node/stats    -> `200` JSON `proto::NodeStats`
@@ -47,6 +59,30 @@ locus ReplicationQueue {
     }
 }
 
+// ── Placement reservation hold ────────────────────────────────────────────────
+
+/// One short-lived space hold taken during a placement auction, keyed by
+/// `auction_id` in the `ReservationTable`. `state` is `"tentative"` from the bid
+/// until the award lands, then `"awarded"` (carrying `ticket_id`) for the winner
+/// until the upload commits or the ticket TTL lapses.
+type ReservationEntry {
+    auction_id: String `json:"auction_id"`;
+    ticket_id: String `json:"ticket_id"`;
+    size: proto::ByteCount `json:"size"`;
+    state: String `json:"state"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+/// Bounded reservation table: `auction_id -> ReservationEntry`. Every entry is
+/// swept by `prune_expired` once `now` passes its `expires_at`, so a missed award
+/// message can never leak capacity.
+@form(hashmap)
+locus ReservationTable {
+    capacity {
+        pool entries of ReservationEntry indexed_by auction_id;
+    }
+}
+
 // ── The storage-node engine ───────────────────────────────────────────────────
 
 @sealed
@@ -66,10 +102,23 @@ locus NodeEngine {
         purged: proto::ItemCount = 0;
         uploads_completed: proto::ItemCount = 0;
         downloads_completed: proto::ItemCount = 0;
+        // ── Placement auction capacity accounting ─────────────────────────────
+        // `public_url` is the base URL bids advertise as their `transfer_url`
+        // (the gateway mints presigned PUT/GET URLs against it).
+        public_url: String = "http://127.0.0.1:8096";
+        capacity_bytes: proto::ByteCount = 1GiB;
+        used_bytes: proto::ByteCount = 0KiB;
+        reserved_bytes: proto::ByteCount = 0KiB;
+        reservations: ReservationTable = ReservationTable { };
+        bids_sent: proto::ItemCount = 0;
+        auctions_won: proto::ItemCount = 0;
     }
 
     bus {
         subscribe proto::ObjectChanged as on_object;
+        subscribe proto::BidRequested as on_bid_req;
+        subscribe proto::PlacementAward as on_award;
+        publish proto::BidOffered;
     }
 
     /// Bookkeeping for every `proto::ObjectChanged` event: `"put"` records the
@@ -88,6 +137,255 @@ locus NodeEngine {
                 self.purged = proto::ItemCount(Int(self.purged) + 1) or clamp;
             }
         }
+    }
+
+    // ── Placement reservations (bounded holds, pruned on expiry) ──────────────
+
+    /// `ms` after `now` as a `Time` deadline (negative waits clamp to zero).
+    fn deadline_after_ms(now: Time, ms: Int) -> Time {
+        let mut wait = ms;
+        if wait < 0 {
+            wait = 0;
+        }
+        return std::time::from_nanos(std::time::nanos(now) + wait * 1000000);
+    }
+
+    /// `secs` after `now` as a `Time` deadline (negative waits clamp to zero).
+    fn deadline_after_secs(now: Time, secs: Int) -> Time {
+        let mut wait = secs;
+        if wait < 0 {
+            wait = 0;
+        }
+        return std::time::from_nanos(std::time::nanos(now) + wait * 1000000000);
+    }
+
+    /// Whether a hold has outlived its deadline (`expires_at <= now`).
+    fn hold_expired(e: ReservationEntry, now_ns: Int) -> Bool {
+        return std::time::nanos(e.expires_at) <= now_ns;
+    }
+
+    /// Recompute `reserved_bytes` from the live table so the gauge can never
+    /// drift from the holds it accounts for.
+    fn recompute_reserved() {
+        let mut total: proto::ByteCount = 0KiB;
+        for e in self.reservations.entries {
+            total = total + e.size;
+        }
+        self.reserved_bytes = total;
+    }
+
+    /// Sweep every hold whose deadline has passed and recompute `reserved_bytes`
+    /// from what remains. A missed award message or a lapsed ticket TTL can never
+    /// leak capacity: the next bid, award, commit or stats read sweeps it.
+    ///
+    /// The sweep takes one stale id per pass (found by a read-only walk of the
+    /// table, then removed outside the walk), so it drains the table exactly —
+    /// no bounded scratch list can truncate a sweep and leak a hold.
+    @bounded_by(reservations)
+    fn prune_expired() -> proto::ItemCount {
+        let now_ns = std::time::nanos(std::time::current());
+        let mut dropped: proto::ItemCount = 0;
+        while true {
+            let mut stale_id: String = "";
+            for e in self.reservations.entries {
+                if self.hold_expired(e, now_ns) {
+                    stale_id = e.auction_id;
+                    break;
+                }
+            }
+            if len(stale_id) == 0 {
+                break;
+            }
+            self.reservations.remove(stale_id) or discard;
+            dropped = proto::ItemCount(Int(dropped) + 1) or clamp;
+        }
+        self.recompute_reserved();
+        return dropped;
+    }
+
+    /// Headroom this node can still promise: `capacity - used - reserved`,
+    /// clamped at zero.
+    fn available_bytes() -> proto::ByteCount {
+        let mut avail = self.capacity_bytes - self.used_bytes - self.reserved_bytes;
+        if avail < 0KiB {
+            avail = 0KiB;
+        }
+        return avail;
+    }
+
+    /// Whether this node can serve `kind` right now: a healthy local root, a
+    /// mounted share (`.depot-mounted` sentinel), or a configured object store;
+    /// an unknown `.Other(name)` backend is never bid on.
+    fn backend_biddable(kind: proto::BackendKind) -> Bool {
+        return match kind {
+            .Local -> self.local.healthy(),
+            .Mount -> self.mount.healthy(),
+            .Object -> self.object.healthy(),
+            .Other(_) -> false,
+        };
+    }
+
+    /// Number of live holds in the reservation table — the node's in-flight
+    /// placement load, reported as `PlacementBid.active_transfers`.
+    fn active_holds() -> proto::ItemCount {
+        return proto::ItemCount(self.reservations.len()) or clamp;
+    }
+
+    /// Size of one hold (0KiB when the id is unknown).
+    fn hold_size(id: String) -> proto::ByteCount {
+        if !self.reservations.has(id) {
+            return 0KiB;
+        }
+        let e = self.reservations.get(id) or { return 0KiB; };
+        return e.size;
+    }
+
+    /// The state of one hold: `"tentative"`, `"awarded"`, or `"none"` when no
+    /// hold carries that auction id. Reads the table as it stands (no sweep).
+    fn reservation_state(auction_id: String) -> String {
+        if !self.reservations.has(auction_id) {
+            return "none";
+        }
+        let e = self.reservations.get(auction_id) or { return "none"; };
+        return e.state;
+    }
+
+    /// The ticket id attached to one hold (`""` when the hold is still tentative
+    /// or absent).
+    fn reservation_ticket(auction_id: String) -> String {
+        if !self.reservations.has(auction_id) {
+            return "";
+        }
+        let e = self.reservations.get(auction_id) or { return ""; };
+        return e.ticket_id;
+    }
+
+    /// Answer a `PlacementBidReq`: prune lapsed holds, refuse an unservable
+    /// backend or a size beyond `available_bytes()`, otherwise take a
+    /// `"tentative"` hold for `bid_ttl_ms` and return the node's `PlacementBid`.
+    ///
+    /// The bid reports the headroom it is OFFERING: `free_bytes` is capacity
+    /// minus used, and `reserved_bytes` is the node's other live holds (not
+    /// this bid's own hold), so `free_bytes - reserved_bytes` is exactly the
+    /// space this node can still place — the same quantity the gateway's
+    /// `proto::choose_winning_bid` filters on (`>= required_size`). Counting
+    /// the bid's own hold there would disqualify a node that fits exactly.
+    /// `active_transfers` is the number of live holds on the node, this bid's
+    /// tentative hold included, so equal-headroom bids break toward the less
+    /// loaded node.
+    @bounded_by(reservations)
+    fn evaluate_bid(
+        req: proto::PlacementBidReq
+    ) -> proto::PlacementBid fallible(proto::DepotError) {
+        let _ = self.prune_expired();
+        if !self.backend_biddable(req.backend) {
+            fail proto::DepotError::BackendDown("requested backend is unavailable on this node");
+        }
+        if req.size > self.available_bytes() {
+            fail proto::DepotError::BackendDown("insufficient storage headroom on this node");
+        }
+        // The reserved bytes of the holds this node already carries; this bid's
+        // own tentative hold is taken below and is not part of the offer.
+        let other_reserved = self.reserved_bytes;
+        let now = std::time::current();
+        self.reservations.set(ReservationEntry {
+            auction_id: req.auction_id,
+            ticket_id: "",
+            size: req.size,
+            state: "tentative",
+            expires_at: self.deadline_after_ms(now, req.bid_ttl_ms),
+        });
+        self.recompute_reserved();
+        self.bids_sent = proto::ItemCount(Int(self.bids_sent) + 1) or clamp;
+        return proto::PlacementBid {
+            auction_id: req.auction_id,
+            node_id: self.node_id,
+            transfer_url: self.public_url,
+            backend: req.backend,
+            free_bytes: self.capacity_bytes - self.used_bytes,
+            reserved_bytes: other_reserved,
+            active_transfers: self.active_holds(),
+        };
+    }
+
+    /// Apply a `PlacementAwarded` broadcast: prune lapsed holds, then either
+    /// upgrade this node's hold to `"awarded"` (winner: attach `ticket_id`,
+    /// extend to `ticket_ttl_secs`, count the win) or drop it at once (loser).
+    @bounded_by(reservations)
+    fn apply_award(ev: proto::PlacementAwarded) {
+        let _ = self.prune_expired();
+        if ev.winner_node_id == self.node_id {
+            self.reservations.set(ReservationEntry {
+                auction_id: ev.auction_id,
+                ticket_id: ev.ticket_id,
+                size: ev.size,
+                state: "awarded",
+                expires_at: self.deadline_after_secs(std::time::current(), ev.ticket_ttl_secs),
+            });
+            self.auctions_won = proto::ItemCount(Int(self.auctions_won) + 1) or clamp;
+        } else if self.reservations.has(ev.auction_id) {
+            self.reservations.remove(ev.auction_id) or discard;
+        }
+        self.recompute_reserved();
+    }
+
+    /// Remove every hold carrying `ticket_id` and return the bytes they reserved.
+    /// One hold is found by a read-only walk and removed outside it, so the drain
+    /// is exact however many holds a ticket happens to own.
+    @bounded_by(reservations)
+    fn drop_ticket_holds(ticket_id: String) -> proto::ByteCount {
+        let mut bytes: proto::ByteCount = 0KiB;
+        if len(ticket_id) == 0 {
+            return bytes;
+        }
+        while true {
+            let mut match_id: String = "";
+            for e in self.reservations.entries {
+                if e.ticket_id == ticket_id {
+                    match_id = e.auction_id;
+                    break;
+                }
+            }
+            if len(match_id) == 0 {
+                break;
+            }
+            bytes = bytes + self.hold_size(match_id);
+            self.reservations.remove(match_id) or discard;
+        }
+        self.recompute_reserved();
+        return bytes;
+    }
+
+    /// Upload committed: drop the hold for `ticket_id` and fold its bytes into
+    /// `used_bytes`. Returns the bytes that moved from reserved to used.
+    @bounded_by(reservations)
+    fn release_ticket_reservation(ticket_id: String) -> proto::ByteCount {
+        let moved = self.drop_ticket_holds(ticket_id);
+        self.used_bytes = self.used_bytes + moved;
+        return moved;
+    }
+
+    /// Upload rolled back: drop the hold for `ticket_id` without charging
+    /// `used_bytes` (the blob was removed, so the space is free again).
+    @bounded_by(reservations)
+    fn rollback_ticket_reservation(ticket_id: String) -> proto::ByteCount {
+        return self.drop_ticket_holds(ticket_id);
+    }
+
+    /// Bus: a `PlacementBidReq` from the pinned NATS bidder — answer with the bid
+    /// this node is willing to offer on `proto::BidOffered`, or stay silent when
+    /// it cannot bid (unmounted share, too little headroom, unknown backend).
+    @bounded_by(reservations)
+    fn on_bid_req(req: proto::PlacementBidReq) {
+        let bid = self.evaluate_bid(req) or { return; };
+        proto::BidOffered <- proto::BidReply { reply_to: req.reply_to, bid: bid };
+    }
+
+    /// Bus: a `PlacementAwarded` broadcast — upgrade our hold when we won, drop
+    /// it at once when we lost.
+    @bounded_by(reservations)
+    fn on_award(ev: proto::PlacementAwarded) {
+        self.apply_award(ev);
     }
 
     // ── Exhaustive BackendKind dispatch ───────────────────────────────────────
@@ -268,6 +566,13 @@ locus NodeEngine {
         return self.gateway_url;
     }
 
+    /// The base URL this node advertises in its `PlacementBid.transfer_url` and
+    /// stamps on the `ObjectMeta` it commits (the gateway mints presigned
+    /// PUT/GET URLs against this exact node).
+    fn public_base() -> String {
+        return self.public_url;
+    }
+
     fn note_upload() {
         self.uploads_completed = proto::ItemCount(Int(self.uploads_completed) + 1) or clamp;
     }
@@ -284,7 +589,11 @@ locus NodeEngine {
         return proto::ItemCount(self.audit.len()) or clamp;
     }
 
+    /// The observability snapshot: sweeps lapsed holds first so the reported
+    /// `reserved_bytes` and `active_reservations` always reflect live capacity.
+    @bounded_by(reservations)
     fn stats() -> proto::NodeStats {
+        let _ = self.prune_expired();
         return proto::NodeStats {
             node_id: self.node_id,
             local_ok: self.local.healthy(),
@@ -297,6 +606,12 @@ locus NodeEngine {
             used_tickets: self.gate.spent_count(),
             uploads_completed: self.uploads_completed,
             downloads_completed: self.downloads_completed,
+            capacity_bytes: self.capacity_bytes,
+            used_bytes: self.used_bytes,
+            reserved_bytes: self.reserved_bytes,
+            active_reservations: self.active_holds(),
+            bids_sent: self.bids_sent,
+            auctions_won: self.auctions_won,
         };
     }
 }
@@ -431,6 +746,7 @@ locus NodeHttp {
             content_type: content_type,
             backend: backend,
             node_id: node_id,
+            node_url: self.engine.public_base(),
             created_at: now,
             updated_at: now,
         };
@@ -460,9 +776,12 @@ locus NodeHttp {
         if len(self.engine.gateway_base()) > 0 {
             if !self.post_commit(notice) {
                 let _ = self.engine.remove_blob(backend, bucket, key);
+                let _ = self.engine.rollback_ticket_reservation(ticket_id);
                 return json_error(502, "gateway rejected the commit receipt");
             }
         }
+        // The upload committed: the placement hold moves from reserved to used.
+        let _ = self.engine.release_ticket_reservation(ticket_id);
         self.engine.note_upload();
         return json_response(200, proto::ObjectMeta::api_encode(meta));
     }
