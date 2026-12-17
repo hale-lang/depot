@@ -1,8 +1,9 @@
 import ".." as proto;
 
 /// The error set the checks propagate: JSON decode/encode failures, a bounded
-/// list that overflowed, and the domain error the winner scorer raises.
-type CheckErr = JsonError | CapacityError | proto::DepotError;
+/// list that overflowed, an out-of-range bounded index, and the domain error the
+/// winner scorer raises.
+type CheckErr = JsonError | CapacityError | IndexError | proto::DepotError;
 
 fn main() {
     run_checks() or raise;
@@ -262,6 +263,67 @@ fn run_checks() fallible(CheckErr) {
     ) or raise;
     std::test::assert_eq_str(meta.node_url, "http://127.0.0.1:8096", "ObjectMeta default node_url");
     std::test::assert_eq_str(meta.node_id, "node-1", "ObjectMeta default node_id");
+
+    // ── Admin plane wire records (`/admin/v1/*`) ──────────────────────────────
+    // AdminStatusResp carries the v2.2 defaults (`service` / `version`) and
+    // strong-unit counters; api_encode fills every field, api_decode reads it back.
+    let status = proto::AdminStatusResp {
+        buckets: 2,
+        objects: 7,
+        total_bytes: 5KiB,
+        tickets_minted: 3,
+        commits_recorded: 4,
+        auctions_run: 1,
+        known_nodes: 2,
+        auth_required: true,
+        ui_enabled: true,
+    };
+    let status_json = proto::AdminStatusResp::api_encode(status);
+    let status_round = proto::AdminStatusResp::api_decode(status_json) or raise;
+    std::test::assert_eq_str(status_round.service, "depot", "AdminStatusResp default service");
+    std::test::assert_eq_str(status_round.version, "2.2.0", "AdminStatusResp default version");
+    std::test::assert_eq_int(status_round.buckets, 2, "AdminStatusResp round-trips buckets");
+    std::test::assert_eq_int(status_round.objects, 7, "AdminStatusResp round-trips objects");
+    std::test::assert(status_round.total_bytes == 5KiB, "AdminStatusResp round-trips total_bytes");
+    std::test::assert_eq_int(status_round.tickets_minted, 3, "AdminStatusResp tickets_minted");
+    std::test::assert_eq_int(status_round.commits_recorded, 4, "AdminStatusResp commits_recorded");
+    std::test::assert_eq_int(status_round.auctions_run, 1, "AdminStatusResp auctions_run");
+    std::test::assert_eq_int(status_round.known_nodes, 2, "AdminStatusResp known_nodes");
+    std::test::assert(status_round.auth_required, "AdminStatusResp auth_required");
+    std::test::assert(status_round.ui_enabled, "AdminStatusResp ui_enabled");
+
+    // AdminNodesResp is the bounded node directory snapshot: the node list and
+    // its total survive a JSON round-trip, and `last_seen` decodes to a Time.
+    let seen = std::time::current();
+    let mut nodes: bounded[proto::AdminNodeInfo; 64] = [];
+    nodes.push(proto::AdminNodeInfo {
+        node_id: "node-1",
+        transfer_url: "http://127.0.0.1:8096",
+        last_seen: seen,
+    }) or raise;
+    nodes.push(proto::AdminNodeInfo {
+        node_id: "node-2",
+        transfer_url: "http://127.0.0.1:8097",
+        last_seen: seen,
+    }) or raise;
+    let nodes_resp = proto::AdminNodesResp { nodes: nodes, total: 2 };
+    let nodes_json = proto::AdminNodesResp::api_encode(nodes_resp);
+    let nodes_round = proto::AdminNodesResp::api_decode(nodes_json) or raise;
+    std::test::assert_eq_int(nodes_round.total, 2, "AdminNodesResp round-trips total");
+    std::test::assert_eq_int(nodes_round.nodes.count(), 2, "AdminNodesResp keeps both nodes");
+    let first = nodes_round.nodes.at(0) or raise;
+    std::test::assert_eq_str(first.node_id, "node-1", "AdminNodesResp node-1 id");
+    std::test::assert_eq_str(
+        first.transfer_url,
+        "http://127.0.0.1:8096",
+        "AdminNodesResp node-1 transfer_url",
+    );
+    let second = nodes_round.nodes.at(1) or raise;
+    std::test::assert_eq_str(second.node_id, "node-2", "AdminNodesResp node-2 id");
+    std::test::assert(
+        std::time::unix(second.last_seen) == std::time::unix(seen),
+        "AdminNodesResp round-trips last_seen",
+    );
 }
 
 /// A bid for the scorer tests: `free` bytes free, `reserved` bytes already held

@@ -228,6 +228,39 @@ type DepotStats {
     auctions_run: ItemCount = 0 `json:"auctions_run"`;
 }
 
+// ── Admin plane wire records (`/admin/v1/*`) ──────────────────────────────────
+
+/// One live storage node as the operator admin plane sees it: its id, the
+/// transfer base URL it bid with, and when the directory last heard from it.
+type AdminNodeInfo {
+    node_id: String `json:"node_id"`;
+    transfer_url: String `json:"transfer_url"`;
+    last_seen: Time `json:"last_seen"`;
+}
+
+/// `GET /admin/v1/nodes`: the bounded node directory snapshot plus its total.
+type AdminNodesResp {
+    nodes: bounded[AdminNodeInfo; 64] `json:"nodes"`;
+    total: ItemCount `json:"total"`;
+}
+
+/// `GET /admin/v1/status`: the operator dashboard summary — catalog totals,
+/// ticket/commit/auction counters, the live node count, and whether this
+/// gateway requires a bearer token and serves a static admin UI.
+type AdminStatusResp {
+    service: String = "depot" `json:"service"`;
+    version: String = "2.2.0" `json:"version"`;
+    buckets: ItemCount `json:"buckets"`;
+    objects: ItemCount `json:"objects"`;
+    total_bytes: ByteCount `json:"total_bytes"`;
+    tickets_minted: ItemCount `json:"tickets_minted"`;
+    commits_recorded: ItemCount `json:"commits_recorded"`;
+    auctions_run: ItemCount `json:"auctions_run"`;
+    known_nodes: ItemCount `json:"known_nodes"`;
+    auth_required: Bool `json:"auth_required"`;
+    ui_enabled: Bool `json:"ui_enabled"`;
+}
+
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
 
 type DepotError = enum {

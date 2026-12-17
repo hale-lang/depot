@@ -24,3 +24,18 @@ source_only = true
 
 [fleets]
 local = "fleet"
+
+[dna]
+needs = ["nerves"]
+brings = ["broker"]
+
+[dna.ui.admin]
+label = "depot admin"
+service = "gateway"
+path = "/"
+login = "operator-token"
+
+[dna.secrets.operator-token]
+kind = "drawn"
+readers = ["gateway"]
+person = "read"
