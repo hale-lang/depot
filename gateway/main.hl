@@ -69,7 +69,7 @@ locus DepotFallback {
             };
         }
         if req.method == "GET" && req.path == "/admin/v1/status" {
-            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
                 return self.unauthorized();
             }
             return std::http::Response {
@@ -79,7 +79,7 @@ locus DepotFallback {
             };
         }
         if req.method == "GET" && req.path == "/admin/v1/nodes" {
-            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
                 return self.unauthorized();
             }
             return std::http::Response {
@@ -89,7 +89,7 @@ locus DepotFallback {
             };
         }
         if req.method == "GET" && req.path == "/admin/v1/events" {
-            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
                 return self.unauthorized();
             }
             let data = proto::AdminStatusResp::api_encode(self.status_snapshot());

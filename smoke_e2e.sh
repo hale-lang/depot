@@ -1,5 +1,5 @@
 #!/bin/sh
-# smoke_e2e.sh — Depot v2.1 live E2E smoke test (control-plane gateway + TWO
+# smoke_e2e.sh — Depot v2.2 live E2E smoke test (control-plane gateway + TWO
 # storage nodes over a real NATS broker).
 #
 # Boots an ephemeral NATS server (or uses DEPOT_NATS_URL), then the REAL
@@ -21,6 +21,16 @@
 #     upload commits, then drops back to 0
 #   • stopping node-2 fails over cleanly to node-1 (:8096) for a small upload
 #
+# PLUS the v2.2 admin-plane contract:
+#   • authenticated admin plane: /admin/v1/status and /admin/v1/nodes answer
+#     401 anonymously (and with a wrong token), 200 with the operator token
+#   • SSE /admin/v1/events (text/event-stream) emits `event: ready` on connect
+#   • unauthenticated Prometheus /metrics (depot_buckets, depot_objects,
+#     depot_auctions_run, depot_known_nodes)
+#   • single-origin static SPA UI (index.html shell, /assets/* immutable
+#     caching, exact binary .woff2 bytes incl. NUL, 404 on missing assets,
+#     path traversal rejected)
+#
 # Usage: sh smoke_e2e.sh          (from the repo root; exits 0 = all green)
 
 set -u
@@ -30,6 +40,7 @@ BASE="http://$BIND"
 GW_BIN="./gateway/gateway"
 NODE_BIN="./node/node"
 SECRET="depot-smoke-ticket-secret-0123456789"
+OP_TOKEN="depot-smoke-operator-token-012345"
 
 # Two storage nodes bid in the placement auction:
 #   node-1 (:8096) local ready, mount UNMOUNTED, capacity 1KiB
@@ -145,11 +156,12 @@ cleanup() {
   [ -n "${TMP_BODY:-}" ] && rm -f "$TMP_BODY"
   [ -n "${TMP_HDR:-}" ] && rm -f "$TMP_HDR"
   [ -n "${EXPECT_FILE:-}" ] && rm -f "$EXPECT_FILE"
+  [ -n "${UI_DIR:-}" ] && rm -rf "$UI_DIR"
 }
 trap cleanup EXIT INT TERM
 
 # ── 0. Preflight ─────────────────────────────────────────────────────────────
-printf 'Depot v2.1 live E2E smoke test (gateway + 2 nodes, NATS placement auction)\n'
+printf 'Depot v2.2 live E2E smoke test (gateway + 2 nodes, NATS placement auction)\n'
 
 for b in "$GW_BIN" "$NODE_BIN"; do
   if [ ! -x "$b" ]; then
@@ -204,12 +216,23 @@ TMP_BODY=$(mktemp /tmp/depot-smoke-body.XXXXXX)
 TMP_HDR=$(mktemp /tmp/depot-smoke-hdr.XXXXXX)
 EXPECT_FILE=$(mktemp /tmp/depot-smoke-expect.XXXXXX)
 
+# v2.2 static SPA UI served from a single origin by the gateway. The .woff2
+# fixture deliberately embeds NUL bytes so a text-mode read/rewrite would
+# corrupt it — only byte-exact passthrough survives cmp.
+UI_DIR=$(mktemp -d /tmp/depot-smoke-ui.XXXXXX)
+mkdir -p "$UI_DIR/assets"
+printf '%s\n' '<!doctype html><html><body>depot-ui-shell</body></html>' > "$UI_DIR/index.html"
+printf '%s\n' 'console.log("depot-ui");' > "$UI_DIR/assets/app.js"
+printf 'wOF2\000\001\000\000DEPOT\000BIN' > "$UI_DIR/assets/font.woff2"
+
 # ── 1. Boot: GATEWAY FIRST (no unix socket, no boot-order coupling) ─────────
 DEPOT_TICKET_SECRET="$SECRET" \
   DEPOT_CATALOG_FILE="$CAT_FILE" \
   DEPOT_NATS_URL="$DEPOT_NATS_URL" \
   DEPOT_NODE_ID="$GW_NODE_ID" \
   DEPOT_NODE_URL="$GW_NODE_URL" \
+  DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
+  DEPOT_UI_DIR="$UI_DIR" \
   "$GW_BIN" >"$GW_LOG" 2>&1 &
 GW_PID=$!
 
@@ -278,12 +301,11 @@ check "gateway healthz service" '"service":"depot"' "$BODY"
 
 http GET /
 expect_code "gateway GET / -> 200" 200
-check "GET / is HTML index" '<h1>Depot' "$BODY"
-check "index documents presigned uploads" '/api/uploads' "$BODY"
-check "index documents download tickets" '/api/objects/{bucket}/{key}' "$BODY"
+check "GET / is the v2.2 SPA shell" 'depot-ui-shell' "$BODY"
 
 http GET /nope
-expect_code "gateway GET /nope -> 404 (fallback)" 404
+expect_code "gateway GET /nope -> 200 SPA shell fallback" 200
+check "unknown GET route falls back to the SPA shell" 'depot-ui-shell' "$BODY"
 
 node1_http GET /healthz
 expect_code "node-1 GET /healthz -> 200" 200
@@ -630,6 +652,8 @@ DEPOT_TICKET_SECRET="$SECRET" \
   DEPOT_NATS_URL="$DEPOT_NATS_URL" \
   DEPOT_NODE_URL="$GW_NODE_URL" \
   DEPOT_NODE_ID="$GW_NODE_ID" \
+  DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
+  DEPOT_UI_DIR="$UI_DIR" \
   "$GW_BIN" >"$GW_LOG" 2>&1 &
 GW_PID=$!
 
@@ -800,6 +824,190 @@ fi
 check "node-1 reservation released after failover commit" '"reserved_bytes":0' "$BODY"
 check "node-1 active_reservations 0 after failover commit" '"active_reservations":0' "$BODY"
 check "node-1 used_bytes tracks the failover object" "\"used_bytes\":$FO_LEN" "$BODY"
+
+# ── 11b. v2.2 Admin plane, SSE events, Prometheus /metrics, static UI ───────
+# admin_get <curl-args...> -> sets CODE (and fills TMP_HDR / TMP_BODY)
+admin_get() {
+  CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' "$@" 2>/dev/null)
+}
+# hdr_has <needle> — case-insensitive header presence in TMP_HDR
+hdr_has() { grep -qi -- "$1" "$TMP_HDR" 2>/dev/null; }
+# body_has <needle> — literal body presence in TMP_BODY
+body_has() { grep -qF -- "$1" "$TMP_BODY" 2>/dev/null; }
+
+# 11b-1. Admin plane is authenticated: no token / wrong token are refused.
+admin_get "$BASE/admin/v1/status"
+expect_code "GET /admin/v1/status without auth -> 401" 401
+admin_get -H "Authorization: Bearer wrong-token" "$BASE/admin/v1/status"
+expect_code "GET /admin/v1/status with wrong token -> 401" 401
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/status"
+expect_code "GET /admin/v1/status with operator token -> 200" 200
+if body_has '"auth_required":true'; then
+  ok "admin status reports auth_required:true"
+else
+  bad "admin status missing auth_required:true"
+fi
+if body_has '"ui_enabled":true'; then
+  ok "admin status reports ui_enabled:true"
+else
+  bad "admin status missing ui_enabled:true"
+fi
+if body_has '"buckets":'; then
+  ok "admin status carries the buckets summary"
+else
+  bad "admin status missing buckets summary"
+fi
+if body_has '"known_nodes":'; then
+  ok "admin status carries known_nodes"
+else
+  bad "admin status missing known_nodes"
+fi
+
+# 11b-2. Admin node roster (authenticated only).
+admin_get "$BASE/admin/v1/nodes"
+expect_code "GET /admin/v1/nodes without auth -> 401" 401
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/nodes"
+expect_code "GET /admin/v1/nodes with operator token -> 200" 200
+if body_has '"nodes":['; then
+  ok "admin nodes returns a nodes array"
+else
+  bad "admin nodes missing nodes array"
+fi
+if body_has '"node_id":"node-1"'; then
+  ok "admin nodes lists node-1"
+else
+  bad "admin nodes missing node-1"
+fi
+if body_has '"last_seen":'; then
+  ok "admin nodes reports last_seen heartbeats"
+else
+  bad "admin nodes missing last_seen"
+fi
+
+# 11b-3. SSE stream: authenticated only, emits `event: ready` on connect.
+admin_get "$BASE/admin/v1/events"
+expect_code "GET /admin/v1/events without auth -> 401" 401
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/events"
+expect_code "GET /admin/v1/events with operator token -> 200" 200
+if hdr_has 'text/event-stream'; then
+  ok "SSE /admin/v1/events advertises text/event-stream"
+else
+  bad "SSE /admin/v1/events missing text/event-stream header"
+fi
+if body_has 'event: ready'; then
+  ok "SSE /admin/v1/events emits event: ready"
+else
+  bad "SSE /admin/v1/events missing event: ready"
+fi
+if body_has 'data: {'; then
+  ok "SSE /admin/v1/events carries a JSON data frame"
+else
+  bad "SSE /admin/v1/events missing JSON data frame"
+fi
+if body_has '"auth_required":true'; then
+  ok "SSE ready frame reports auth_required:true"
+else
+  bad "SSE ready frame missing auth_required:true"
+fi
+
+# 11b-4. Prometheus /metrics is unauthenticated (scrapers need no bearer).
+admin_get "$BASE/metrics"
+expect_code "GET /metrics without auth -> 200" 200
+if hdr_has 'text/plain'; then
+  ok "GET /metrics advertises text/plain"
+else
+  bad "GET /metrics missing text/plain content-type"
+fi
+for m in depot_buckets depot_objects depot_auctions_run depot_known_nodes; do
+  if body_has "$m"; then
+    ok "GET /metrics exports $m"
+  else
+    bad "GET /metrics missing $m"
+  fi
+done
+
+# 11b-5. Single-origin static SPA UI.
+admin_get "$BASE/"
+expect_code "GET / -> 200" 200
+if hdr_has 'text/html'; then
+  ok "GET / served as text/html"
+else
+  bad "GET / not text/html"
+fi
+if hdr_has 'cache-control: no-cache'; then
+  ok "GET / is Cache-Control: no-cache (shell never stale)"
+else
+  bad "GET / missing Cache-Control: no-cache"
+fi
+if body_has 'depot-ui-shell'; then
+  ok "GET / returns the depot-ui-shell document"
+else
+  bad "GET / body missing depot-ui-shell"
+fi
+
+admin_get "$BASE/buckets/view"
+expect_code "GET /buckets/view (SPA route) -> 200" 200
+if hdr_has 'text/html'; then
+  ok "SPA route /buckets/view served as text/html"
+else
+  bad "SPA route /buckets/view not text/html"
+fi
+if hdr_has 'cache-control: no-cache'; then
+  ok "SPA route /buckets/view is Cache-Control: no-cache"
+else
+  bad "SPA route /buckets/view missing Cache-Control: no-cache"
+fi
+if body_has 'depot-ui-shell'; then
+  ok "SPA route /buckets/view falls back to the shell"
+else
+  bad "SPA route /buckets/view did not return the shell"
+fi
+
+admin_get "$BASE/assets/app.js"
+expect_code "GET /assets/app.js -> 200" 200
+if hdr_has 'javascript'; then
+  ok "GET /assets/app.js served as javascript"
+else
+  bad "GET /assets/app.js not javascript"
+fi
+if hdr_has 'cache-control: public, max-age=31536000, immutable'; then
+  ok "GET /assets/app.js is immutably cacheable"
+else
+  bad "GET /assets/app.js missing immutable Cache-Control"
+fi
+if body_has 'depot-ui'; then
+  ok "GET /assets/app.js returns the app bundle"
+else
+  bad "GET /assets/app.js body missing depot-ui"
+fi
+
+admin_get "$BASE/assets/font.woff2"
+expect_code "GET /assets/font.woff2 -> 200" 200
+if hdr_has 'font/woff2'; then
+  ok "GET /assets/font.woff2 served as font/woff2"
+else
+  bad "GET /assets/font.woff2 not font/woff2"
+fi
+if hdr_has 'cache-control: public, max-age=31536000, immutable'; then
+  ok "GET /assets/font.woff2 is immutably cacheable"
+else
+  bad "GET /assets/font.woff2 missing immutable Cache-Control"
+fi
+if cmp -s "$TMP_BODY" "$UI_DIR/assets/font.woff2"; then
+  ok "GET /assets/font.woff2 is byte-exact (embedded NUL bytes survive)"
+else
+  bad "GET /assets/font.woff2 bytes differ from the on-disk fixture"
+fi
+
+admin_get "$BASE/assets/missing.js"
+expect_code "GET /assets/missing.js -> 404" 404
+
+TRAV=$(curl -s -m 10 --path-as-is -o /dev/null -w '%{http_code}' "$BASE/../etc/passwd" 2>/dev/null)
+if [ "$TRAV" = "400" ] || [ "$TRAV" = "404" ]; then
+  ok "path traversal /../etc/passwd rejected (status $TRAV)"
+else
+  bad "path traversal /../etc/passwd expected 400/404, got [$TRAV]"
+fi
 
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then
