@@ -1,14 +1,32 @@
-# `depot` v2 — Control-Plane Gateway + Storage Node in Hale 0.45 (`Local` + `Mount` + `Object`)
+# `depot` v2.1 — Control-Plane Gateway + Storage Nodes in Hale (`Local` + `Mount` + `Object`), NATS Placement Auctions
 
-**Goal:** Build **Depot**, an idiomatic multi-seed + multi-binary Hale 0.45 object storage system that splits the
+**Goal:** Build **Depot**, an idiomatic multi-seed + multi-binary Hale object storage system that splits the
 **control plane** (`gateway/`) from per-host **storage capacity** (`node/`, absorbing the former `replicator/`)
-using **one-time HMAC-signed presigned transfer URLs** that clients redeem directly against storage nodes.
+using **one-time HMAC-signed presigned transfer URLs** that clients redeem directly against storage nodes, with
+**scatter-gather placement auctions over NATS** (`placement/`) and **short-lived node reservation holds**
+(`nodestore/`) picking which node serves each upload.
 
 **Preserved across the split:**
 - Compile-time strong unit types (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`)
 - Open vendor-neutral `@wire_case(snake) BackendKind = enum { Local, Mount, Object, Other(String) \`json:",other"\`, }`
 - Shared constitution in `policy/law.hl` + `hale.toml` `--matrix`
 - `handbook/` untouched (`sh handbook/verify_handbook.sh` stays green)
+
+**v2.1 additions:**
+- **Vendored NATS transport:** `hale.toml` pins `pond` (`hale-lang/pond`, `realtime/nats`); `hale fetch` writes
+  `hale.lock` and `vendor/pond/` (git-ignored). Gateway and nodes bind `proto::ObjectChanged` and
+  `proto::PlacementAward` through `nats::NatsAdapter` with a `pinned` `nats::NatsConn` — **no `unix` socket, so
+  the binaries boot in ANY order** and nodes join or leave at will.
+- **Scatter-gather placement auction** (`placement/`): `POST /api/uploads` scatters `proto::PlacementBidReq` on
+  `depot.placement.bid` with a fresh `nats::new_inbox()` reply subject, collects `proto::PlacementBid` replies for
+  `bid_window_ms` (at most 32), and hands them to the pure scorer `proto::choose_winning_bid`.
+- **Short-lived reservation holds** (`nodestore/`): a bounded `@form(hashmap)` `ReservationTable` keyed by
+  `auction_id` — tentative on bid, upgraded to `awarded` on winning, released immediately by every loser, pruned
+  on expiry, and released again when the upload commits.
+- **`NodeDirectory`** (`router/`): a bounded `@form(hashmap)` of winning `node_id -> transfer_url`, so downloads
+  always target the exact node holding the blob (`ObjectMeta.node_url`).
+- **2-node live E2E:** `smoke_e2e.sh` boots an ephemeral Docker NATS broker plus one gateway and **two** nodes
+  (`node-1` unmounted / `1KiB`, `node-2` mounted / `1MiB`) and asserts **191 checks**.
 
 > **Single Source of Truth for Architectural Laws:** Do NOT copy architectural claims into prose or inline binary
 > blocks — every law is declared once in [`policy/law.hl`](./policy/law.hl) (`hale doc ./policy`) and enforced
@@ -25,7 +43,10 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
 ```text
 Layer 0 (pure Σ-proto):  proto/        Compile-time units (`ByteCount`), bounded ranges (`ItemCount`,
                                        `PriorityLevel`), `@wire_case` enums, `x?: T`, presigned ticket
-                                       wire records, `topic ObjectChanged`, SHA-256 + canonical payloads
+                                       wire records, placement auction wire records (`PlacementBidReq`,
+                                       `PlacementBid`, `PlacementAwarded`, `BidReply`), the pure scorer
+                                       `choose_winning_bid`, topics `ObjectChanged` / `PlacementAward` /
+                                       `BidRequested` / `BidOffered`, SHA-256 + canonical payloads
                          policy/       Shared constitutions (`DepotBase extends std::law::Standard`
                                        -> `DepotGatewayLaw`, `DepotNodeLaw`) + `net_g`
 Layer 1 (domain Σ):      tickets/      @sealed TicketSigner (HMAC-SHA256 via std::secret::Signer),
@@ -36,22 +57,33 @@ Layer 1 (domain Σ):      tickets/      @sealed TicketSigner (HMAC-SHA256 via st
                          backends/     @sealed LocalBackend, @sealed MountBackend (sentinel + same-mount
                                        `.staging/`), @sealed ObjectBackend (AWS SigV4 + std::secret::Credential);
                                        string AND binary (`put_bytes`/`get_bytes`) I/O
+                         placement/    @sealed Auctioneer — NATS scatter-gather (`NatsClient` + `new_inbox()`,
+                                       bounded 32-bid window), the ONE `proto::PlacementAward` publisher
                          router/       @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
-                                       quota gate BEFORE minting, on_failure restart, bus publisher,
-                                       `api DepotApi`) — imports ONLY proto/catalog/tickets (no drivers!)
+                                       auctioneer, bounded `NodeDirectory`, quota gate BEFORE minting,
+                                       on_failure restart, bus publisher, `api DepotApi`)
+                                       — imports ONLY proto/catalog/tickets/placement (no drivers!)
                          nodestore/    @sealed NodeEngine (three drivers, TicketGate, AuditRing ring buffer,
-                                       ReplicationQueue heap, ObjectChanged subscriber) + @sealed NodeHttp
-                                       (`std::http::Handler`: /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
+                                       ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
+                                       PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
+                                       /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
 Layer 2 (binaries ⊥):    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
-                                       fallback:, unix bus publisher, 127.0.0.1:8095)
+                                       fallback:, nats::NatsAdapter bindings, pinned NatsConn, 127.0.0.1:8095)
                          node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
-                                       NodeHttp on 127.0.0.1:8096, unix bus subscriber — the node starts first)
-Layer 3 (Multi-Σ):       fleet/        fleet locus DepotFleet (1× gateway + 2× node over unix route,
+                                       NodeHttp on 127.0.0.1:8096, pinned NatsConn + NatsBidder,
+                                       nats::NatsAdapter bindings — boots in ANY order)
+Layer 3 (Multi-Σ):       fleet/        fleet locus DepotFleet (1× gateway + 2× node over NATS,
                                        verified by `hale fleet check ./fleet`)
 ```
 
+**Vendored dependency:** `[deps] pond = { git = "https://github.com/hale-lang/pond", rev = "..." }` in
+`hale.toml`; `hale fetch` clones `vendor/pond/` (git-ignored) and writes `hale.lock`. `placement/`, `gateway/`,
+`node/` and `fleet/` import `vendor/pond/realtime/nats` (`NatsClient`, `NatsConn`, `NatsAdapter`, and `NatsFake`
+for broker-less unit tests).
+
 **Removed:** `replicator/` — its event-audit and replication-queue duties now live in `nodestore/`'s
-`NodeEngine` inside the storage node, and `DepotReplicatorLaw` is replaced by `DepotNodeLaw`.
+`NodeEngine` inside the storage node, and `DepotReplicatorLaw` is replaced by `DepotNodeLaw`. Also removed in
+v2.1: the `unix("/tmp/depot-events.sock")` bus binding and the node-before-gateway boot order it forced.
 
 ---
 
@@ -77,7 +109,9 @@ declarations into their fleet topology!
 - `PatchBucket`: `name`, `storage_class?`, `backend?`, `max_bytes?`.
 - `BucketKey`: `name`.
 - `ObjectMeta`: `id` (canonical `"<bucket>/<key>"`), `bucket`, `key`, `size`, `sha256`, `content_type`,
-  `backend`, **`node_id: String = "node-1"`** (the storage node holding the blob), `created_at`, `updated_at`.
+  `backend`, **`node_id: String = "node-1"`** (the storage node holding the blob), **`node_url: String =
+  "http://127.0.0.1:8096"`** (the base URL of that node, so a download always targets it), `created_at`,
+  `updated_at`.
 - `ObjectKeyReq`: `bucket`, `key`.
 - `UploadTicketReq`: `bucket`, `key`, `size: ByteCount`, `sha256`, `content_type = "application/octet-stream"`,
   `idempotency_key?`.
@@ -86,18 +120,39 @@ declarations into their fleet topology!
   `exp_unix: Int`, `sig: String` (the node's HMAC receipt back to the gateway).
 - `DownloadTicketResp`: `meta: ObjectMeta`, `method` (`"GET"`), `download_url`, `ticket_id`, `node_id`,
   `expires_at: Time`.
+- **Placement auction wire records (v2.1):**
+  - `PlacementBidReq`: `auction_id`, `bucket`, `key`, `backend: BackendKind`, `size: ByteCount`,
+    `storage_class: StorageClass`, `reply_to`, `bid_ttl_ms: Int = 2000`.
+  - `PlacementBid`: `auction_id`, `node_id`, `transfer_url`, `backend: BackendKind`, `free_bytes: ByteCount`,
+    `reserved_bytes: ByteCount`, `active_transfers: ItemCount`.
+  - `PlacementAwarded`: `auction_id`, `winner_node_id`, `ticket_id`, `bucket`, `key`, `size: ByteCount`,
+    `ticket_ttl_secs: Int = 300`.
+  - `BidReply`: `reply_to`, `bid: PlacementBid` (the node-local lateral handoff to `NatsBidder`).
 - `NodeStats`: `node_id`, `local_ok`, `mount_ok`, `object_configured`, `total_events`, `put_events`,
-  `delete_events`, `queued_jobs`, `used_tickets`, `uploads_completed`, `downloads_completed`.
+  `delete_events`, `queued_jobs`, `used_tickets`, `uploads_completed`, `downloads_completed`, plus the v2.1
+  capacity/reservation gauges `capacity_bytes: ByteCount = 0KiB`, `used_bytes: ByteCount = 0KiB`,
+  `reserved_bytes: ByteCount = 0KiB`, `active_reservations: ItemCount = 0`, `bids_sent: ItemCount = 0`,
+  `auctions_won: ItemCount = 0`.
 - `BucketList`: `total`, `buckets: bounded[BucketConfig; 64]`.
 - `ObjectList`: `bucket`, `total`, `objects: bounded[ObjectMeta; 256]`.
 - `DepotStats` (pure control plane): `buckets`, `objects`, `total_bytes`, `default_node_id`, `default_node_url`,
-  `tickets_minted`, `commits_recorded`.
+  `tickets_minted`, `commits_recorded`, `auctions_run: ItemCount = 0`.
 - `Empty { }`
 - `DepotError`: `@not_found NotFound(String)`, `@conflict Conflict(String)`, `Invalid(String)`,
   `QuotaExceeded(String)`, `BackendDown(String)`, `Internal(String)`.
 - `ObjectEvent`: `bucket`, `key`, `kind` (`"put" | "deleted"`), `backend`, `size`, `sha256`, `priority = 5`,
   `target_delay = 5s`.
 - `topic ObjectChanged { payload: ObjectEvent; subject: "depot.object.changed"; }`
+- `topic PlacementAward { payload: PlacementAwarded; subject: "depot.placement.awarded"; }`
+- `topic BidRequested { payload: PlacementBidReq; subject: "depot.internal.bid.req"; }` and
+  `topic BidOffered { payload: BidReply; subject: "depot.internal.bid.reply"; }` — the node-local lateral handoff
+  between the `pinned` `NatsBidder` and `NodeEngine` (no cross-pool calls).
+- **Pure scorer `choose_winning_bid(bids: bounded[PlacementBid; 32], required_size: ByteCount) -> PlacementBid
+  fallible(DepotError)`:** filters eligible bids (`len(transfer_url) > 0` and `free_bytes - reserved_bytes >=
+  required_size`), then picks the highest available headroom, tie-breaking on the fewest `active_transfers` and
+  finally the lexicographically smallest `node_id` (`bid_better` is the pure comparator). Fails
+  `BackendDown("no eligible storage node bid")` when none qualify — so every caller that saw the same bids picks
+  the same node.
 - **Pure helpers in `proto/`:** `validate_bucket_name(s)` (lowercase ASCII `[a-z0-9-]`, 2..48 chars),
   `validate_object_key(k)` (1..256 codepoints, rejects leading `/`, `..`, backslash — blocks path traversal),
   `object_id(bucket, key) -> String`, `sha256_hex(data: String) -> String`,
@@ -107,7 +162,9 @@ declarations into their fleet topology!
   newline-joined form per ticket kind; gateway mints and node verifies from the same builder).
 - Tests in `proto/tests/proto_test.hl`: bucket/key validation (rejects `../etc/passwd`, `/abs`, empty),
   `sha256_hex` known vectors, `sha256_bytes_hex`, `validate_sha256_hex`, `url_encode_query` (`/` -> `%2F`,
-  space -> `%20`, `+` -> `%2B`), `@wire_case` enum `parse`/`name`, `PatchBucket` `api_decode`, canonical payloads.
+  space -> `%20`, `+` -> `%2B`), `@wire_case` enum `parse`/`name`, `PatchBucket` `api_decode`, canonical payloads,
+  and the auction scorer (`choose_winning_bid` headroom filtering, tie-breaking on `active_transfers` then
+  `node_id`, ineligible bids with an empty `transfer_url`, and the zero-bid `BackendDown` failure).
 
 ### 2. `policy/` (Layer 0 — Shared Constitution; imports ONLY `../proto`)
 - `group net_g = { std::http::* };` — the HTTP surface (`request`/`get`/`post`/`Client` plus the inbound server
@@ -117,18 +174,28 @@ declarations into their fleet topology!
   - `domain_is_sealed: require sealed(all domain_g);`
   - `edge_never_touches_secrets: forbid reaches(edge_g, effects(secret_use));`
   - `isolated_never_dials_http: forbid reaches(no_net_g, net_g);`
+- `group secret_vault_g = { std::secret::* };` — the gate that lets the gateway claim prove its domain reaches
+  `std::http::*` ONLY through the stdlib secret vault's credential resolver (which calls the pure
+  `std::http::parse_url` to split `HALE_VAULT_ADDR` — a string split, never a socket).
 - `constitution DepotGatewayLaw extends DepotBase` (the control-plane `gateway/` binary):
   - `edge_never_bypasses_router_to_catalog: forbid reaches(edge_g, catalog_g) avoiding router_g;`
-  - `gateway_domain_never_dials_http: forbid reaches(domain_g, net_g);` — control-plane domain loci (catalog,
-    ticket signer, router) make **ZERO outbound HTTP calls**; clients talk directly to storage nodes through the
-    presigned transfer URLs the gateway mints. (`program` is NOT quantified against `std::http::*` because
-    `http::Rest` itself lives in `std::http::*`.)
+  - `gateway_domain_never_dials_http: forbid reaches(domain_g, net_g) avoiding secret_vault_g;` —
+    control-plane domain loci (catalog, ticket signer, router, auctioneer) make **ZERO outbound HTTP calls**;
+    clients talk directly to storage nodes through the presigned transfer URLs the gateway mints.
+    **v2.1 transport note:** the auction and award announcements travel over NATS (`vendor/pond/realtime/nats`),
+    whose `NatsClient` dials plain TCP via `std::io::tcp::*` — NOT `std::http::*` — so `net_g` still quantifies
+    the HTTP surface alone and this claim holds unchanged. (`program` is NOT quantified against `std::http::*`
+    because `http::Rest` itself lives in `std::http::*`.)
   - `one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;`
 - `constitution DepotNodeLaw extends DepotBase` (the storage `node/` binary; replaces `DepotReplicatorLaw`):
   - `node_listens: require subscribes(some domain_g, topic proto::ObjectChanged);`
   - `local_drivers_never_touch_secrets: forbid reaches(local_backends_g, effects(secret_use));`
   - `node_never_publishes_events: count publishers(topic proto::ObjectChanged) == 0;`
-- **`hale.toml`**: `[environments.depot] constitution = "DepotBase"`,
+  - `node_never_publishes_awards: count publishers(topic proto::PlacementAward) == 0;` — the award is the
+    control plane's verdict; a node only reacts to it (upgrading its own tentative hold when it won, releasing
+    it when it lost).
+- **`hale.toml`**: `[deps] pond = { git = "https://github.com/hale-lang/pond", rev = "..." }` (vendored into
+  `vendor/pond/` by `hale fetch`); `[environments.depot] constitution = "DepotBase"`,
   `entrypoints = ["gateway", "node"]` (the former `"replicator"` entrypoint is gone); `[fleets] local = "fleet"`.
 
 ### 3. `tickets/` (Layer 1 — Shared One-Time HMAC Ticket Signing)
@@ -208,27 +275,67 @@ pair so NUL-bearing payloads survive.
   (`BackendDown`) AND mounted atomic put/get/delete, ObjectBackend SigV4 vector + unconfigured `BackendDown`,
   temp cleanup in `dissolve()`.
 
-### 6. `router/` (Layer 1 — `@sealed` Control-Plane Policy Router + `api DepotApi`)
-Imports ONLY `../proto`, `../catalog`, `../tickets` — **no `../backends` import, no storage drivers**.
+### 6. `placement/` (Layer 1 — `@sealed Auctioneer`, the NATS Scatter-Gather Placement Auction)
+Imports ONLY `../proto` and the vendored NATS client (`../vendor/pond/realtime/nats`) — no drivers, no catalog.
+
+- `@sealed locus Auctioneer`:
+  - `params`: `nats_url: String = ""`, `bid_window_ms: Int = 150`, `bid_subject: String =
+    "depot.placement.bid"`, `auctions_run: proto::ItemCount = 0`, `last_error: String = ""`.
+  - `bus { publish proto::PlacementAward; }` — the ONE publisher of that topic fleet-wide.
+  - `enabled() -> Bool` (`len(self.nats_url) > 0`): an empty `nats_url` means "no broker", so the router keeps
+    its static `node_id` / `node_url` fallback and broker-less unit tests stay green.
+  - `run_auction(req: proto::PlacementBidReq) -> proto::PlacementBid fallible(proto::DepotError)`: opens
+    `nats::NatsClient { url, name: "depot-gateway-auction" }`, mints a reply inbox with `nats::new_inbox()`,
+    subscribes it (`sub_to(inbox, "")`), publishes the `PlacementBidReq` JSON with `reply = inbox`, flushes,
+    then reads `read_msg(10ms)` in slices until `bid_window_ms` elapses or 32 bids are collected — accepting
+    ONLY replies whose `auction_id` matches (a late reply from an earlier auction can never sway this decision),
+    pushing each through a copy helper (`bid_copy`) so no message buffer is aliased. Unsubscribes, closes the
+    client, bumps `auctions_run`, and returns `decide(bids, req.size)`.
+  - `decide(bids, required) -> PlacementBid fallible(DepotError)`: delegates to the pure
+    `proto::choose_winning_bid` (`BackendDown("no eligible storage node bid")` when nobody qualifies).
+  - `publish_award(ev: proto::PlacementAwarded)`: `proto::PlacementAward <- ev;` — the gateway's
+    `nats::NatsAdapter` binding carries it to the nodes, where the winner upgrades its tentative hold and every
+    loser releases its hold at once.
+  - Broker errors fail `BackendDown("placement broker unreachable: <detail>")` and are recorded in `last_error`.
+  - Observability seam: `auctions_run_count()`.
+- Tests in `placement/tests/placement_test.hl` (no live broker required — `nats::NatsFake`): auction scoring,
+  headroom filtering, tie-breaking, zero-bid `BackendDown`, and a broker-less `enabled() == false` auctioneer.
+
+### 7. `router/` (Layer 1 — `@sealed` Control-Plane Policy Router + `api DepotApi`)
+Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `../backends` import, no storage drivers**.
 
 - `@form(lru_cache, cap = 256)` `MetaCache` (`proto::ObjectMeta indexed_by id`) and `IdemCache`
   (`SeenPut { idempotency_key, object_id } indexed_by idempotency_key`).
+- **`NodeDirectory`** — a bounded `@form(hashmap)` (`pool entries of NodeEntry indexed_by node_id;`, entry
+  `{ node_id, transfer_url }`) recording every node the control plane has seen win an auction, plus the static
+  fallback node seeded in `birth()`. It is the ONLY place a `node_id` is turned back into a transfer URL.
 - `@sealed locus StorageRouter`:
   - Owns `catalog: catalog::BucketCatalog`, `signer: tickets::TicketSigner`, `meta_cache`, `idem`,
-    `node_id = "node-1"`, `node_url = "http://127.0.0.1:8096"`, `ticket_ttl: Duration = 300s`, counters
-    (`tickets_minted`, `commits_recorded`, `cache_hits`, `cache_misses`, `seq`).
+    `auctioneer: placement::Auctioneer = placement::Auctioneer { }` (its empty-`nats_url` default disables
+    auctions), `directory: NodeDirectory`, `node_id = "node-1"`, `node_url = "http://127.0.0.1:8096"` (static
+    fallback ONLY when auctions are disabled), `ticket_ttl: Duration = 300s`, counters (`tickets_minted`,
+    `commits_recorded`, `auctions_run`, `cache_hits`, `cache_misses`, `seq`).
+  - `birth()` seeds `remember_node(self.node_id, self.node_url)` into the directory, so a download for an object
+    committed while auctions were disabled still resolves a node URL.
   - `bus { publish proto::ObjectChanged; }` — the ONE publisher fleet-wide.
   - `on_failure(c: catalog::BucketCatalog, err: ClosureViolation) { restart(c) for 3; }`
   - `backend_routable(kind)` — exhaustive `match` on `BackendKind` (`.Other(name)` -> `BackendDown`), no wildcard.
   - **`POST /api/uploads`** (`request_upload`, `status: 201`) -> `UploadTicketResp`: validates bucket/key/
     sha256/size, rejects duplicate `idempotency_key` (`409 Conflict`), looks up the bucket (`404`), rejects
-    `.Other(name)` (`BackendDown`), gates `catalog.check_quota` **BEFORE** minting (`422 QuotaExceeded`), records
-    the idempotency key, mints a one-time signed `PUT` URL to `node_url`.
+    `.Other(name)` (`BackendDown`), gates `catalog.check_quota` **BEFORE** auctioning (`422 QuotaExceeded`),
+    records the idempotency key. When `auctioneer.enabled()`, it runs the scatter-gather auction
+    (`auction_id`, `bucket`, `key`, `backend`, `size`, `storage_class`), records the winner's
+    `(node_id, transfer_url)` in `NodeDirectory`, mints the one-time signed `PUT` URL targeting the winner's
+    `transfer_url` with the winner's `node_id`, publishes `proto::PlacementAward` (`auction_id`,
+    `winner_node_id`, `ticket_id`, `size`, `ticket_ttl_secs`), and bumps `auctions_run`. With no broker it
+    falls back to the static `node_id` / `node_url`. A zero-bid auction fails `BackendDown` (`503`).
   - **`POST /api/commits`** (`commit_upload`, `200`) -> `ObjectMeta`: verifies the node's HMAC receipt via
-    `TicketSigner::verify_commit` + expiry, re-checks quota, calls `catalog.record_put(meta)`, updates
-    `MetaCache`, publishes `proto::ObjectChanged` (`kind: "put"`), returns `ObjectMeta`.
+    `TicketSigner::verify_commit` + expiry, re-checks quota, resolves `node_url` for the receipt's `node_id`
+    from `NodeDirectory` (falling back to `self.node_url`) onto `ObjectMeta`, calls `catalog.record_put(meta)`,
+    updates `MetaCache`, publishes `proto::ObjectChanged` (`kind: "put"`), returns `ObjectMeta`.
   - **`GET /api/objects/{bucket}/{key}`** (`get_object`, `200`) -> `DownloadTicketResp`: read-through
-    `MetaCache`, mints a one-time signed `GET` URL to the holding node (`meta.node_id`).
+    `MetaCache`, mints a one-time signed `GET` URL aimed at the exact node holding the blob
+    (`meta.node_url`, else the directory's URL for `meta.node_id`, else the static `node_url`).
   - **`DELETE /api/objects/{bucket}/{key}`** (`delete_object`, `status: 204`) -> `Empty`: removes from the
     catalog, evicts `MetaCache`, publishes `proto::ObjectChanged` (`kind: "deleted"`). Metadata only — the node
     purges the blob from its bus subscription.
