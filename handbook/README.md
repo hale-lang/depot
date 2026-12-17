@@ -1,8 +1,8 @@
-# Hale Agent Handbook (`v3.5.0` · `Hale 0.46.0`)
+# Hale Agent Handbook (`v3.6.0` · `Hale 0.47.0`)
 
 A compact, compiler-verified knowledge base that replaces missing Hale training data for coding agents (`wand`, `hale mcp`, or external LLM harnesses).
 
-Every `.hl` recipe in this directory is compiled, unit-tested, formatted, unit-audited, fleet-checked, and `hale verify`-gated (`0 findings`) against the live `hale 0.46.0` toolchain via [verify_handbook.sh](verify_handbook.sh).
+Every `.hl` recipe in this directory is compiled, unit-tested, formatted, unit-audited, fleet-checked, and `hale verify`-gated (`0 findings`) against the live `hale 0.47.0` toolchain via [verify_handbook.sh](verify_handbook.sh).
 
 ---
 

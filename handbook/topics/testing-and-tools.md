@@ -2,18 +2,24 @@
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [loci-and-packages.md](loci-and-packages.md) · [recipes/crud/tests/crud_test.hl](../recipes/crud/tests/crud_test.hl)
 
-## 1. How to Look Up Any Stdlib Signature (NEVER Brute-Force Probe!)
+## 1. How to Look Up Any Package or Stdlib Signature (NEVER Brute-Force Probe!)
 
-The `hale` compiler has **built-in, live stdlib documentation** for every `std::*` module (`std::str`, `std::json`, `std::http`, `std::io::fs`, `std::time`, `std::process`, `std::env`, `std::test`, `std::bytes`, `std::regex`, `std::crypto`, …):
+The `hale` compiler has **built-in, live signature headers (`--sigs`, `0.47.0+`) and stdlib documentation** for both local/vendored seeds (`proto/`, `vendor/pond/*`) and every `std::*` module:
 
-- **Inside `wand` (ALWAYS prefer this — zero shell calls!):** call **`Toolchain::doc`**:
+- **FIRST-LINE PACKAGE HEADER (`hale 0.47.0+`):** Run **`hale doc --sigs`** before `grep`-ing or chunk-reading any sibling seed or `vendor/pond/*` library! It emits a compact `.hl`-style signature outline (zero prose, ~2.4–5× smaller) **including compiler-generated surfaces** (`// generated: BackendKind::parse(s) -> BackendKind` infallible vs `fallible(ParseError)`, `has_*` optional fields, and `@form` methods):
+```sh
+hale doc --sigs ./proto                     # compact header for a local seed (55 lines!)
+hale doc --sigs ./vendor/pond/realtime/nats # compact header for a vendored pond library
+hale doc --sigs --stdlib std::time          # compact 15-line stdlib signature outline
+```
+- **Inside `wand` (`Toolchain::doc` — zero shell calls for `std::` and handbook topics!):**
   - `Toolchain::doc { }` — lists all stdlib modules
   - `Toolchain::doc { topic: "std::json" }` — lists all signatures in `std::json`
   - `Toolchain::doc { topic: "std::str::cut_last" }` — full entry for one symbol
   - `Toolchain::doc { topic: "parse_int" }` — searches every stdlib module
-- **Outside `wand` (CLI, `hale 0.44.0+`):**
+- **Full CLI docs (`hale 0.44.0+`):**
 ```sh
-hale doc std::json                 # one stdlib module (all entries)
+hale doc std::json                 # one stdlib module (all entries with prose)
 hale doc std::str::cut_last        # one stdlib symbol (full signature + effects)
 hale doc --stdlib parse_int        # keyword search across stdlib (nearest first)
 hale doc --stdlib --json split     # structured JSON output for tools/scripts

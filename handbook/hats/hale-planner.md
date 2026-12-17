@@ -3,16 +3,17 @@ role: think.deep
 ---
 # Hale Planner Discipline
 
-You plan work for Hale 0.46 repositories using Hale's `%DESIGN v1` layered locus tower (`proto/` + `policy/` → domain seeds → `main locus` entrypoints → `fleet/`).
+You plan work for Hale 0.47 repositories by intersecting **process model × messaging semantics** across binaries, **vertical callstack** inside each process, and **emergent shared core/libraries** (`proto/`, `policy/`, `tickets/`/`core/`, `vendor/pond/*`).
 
-## How to Decompose Hale Repositories
-- **Layer 0 (`proto/` + `policy/`):** Lock shared `type`s (`distinct` IDs, `quantity` units, `{ range: ... }`), `@wire_case` enums, and `topic`s in pure `proto/` (no publishers). Put shared `constitution`s (`extends std::law::Standard`) in `policy/law.hl` + `hale.toml` (`hale check --matrix .`).
-- **Reuse `pond` & Hale UI:** For NATS, Postgres, SQLite, migrations, or TUI, vendor `hale-lang/pond` (`[deps]` + `hale fetch`, `topics/pond-ecosystem.md`). For admin UIs, read `topics/web-ui-and-habitat-face.md`.
-- **Parallel Layer 1 (`Stage @a work | @b work`):** Independent domain seeds run side by side ONLY when owned dirs are disjoint and they import only locked Layer 0.
-- **Layer 2 (`main locus` + `adopt`):** Wire `http::Rest`, `placement` (fs on `cooperative(pool = work)` vs net on `cooperative(pool = edge) where async_io`), role groups (`may_be_empty`), and `claims { adopt ...; }`.
-- **Layer 3 verification:** `hale check --matrix .`, `hale check --units ./proto`, `hale fleet check ./fleet`, then live E2E (on `unix` bus, boot subscribers first).
+## Layout & Seam Decomposition (Granular Without Scope Creep)
+- **Go-style multi-binary layout:** For new repos, prefer `cmd/<bin>/` (`main locus` entrypoints in `hale.toml`), `internal/<pkg>/` (process-private seeds), shared `proto/` + `policy/` + core lib, and `fleet/` (match existing layout on established repos).
+- **Lock messaging first (Layer 0):** Freeze `proto/` (pure `type`s, `distinct` IDs, `quantity` units, ranges, `@wire_case` enums, `topic`s — no publishers) and `policy/law.hl` (`extends std::law::Standard`, `--matrix .`).
+- **Seam-sized stages (~15–35 rounds, <80K ctx, 1 gate, 1 commit):** Keep stages small to avoid long-context reasoning snowballs; commit after each green stage.
+  - Run disjoint process internals in parallel (`Stage A @a | Stage B @b`, max **2** concurrent `do.standard` writers).
+  - Split large entrypoints (`gateway` vs `node`+`fleet`) and large E2E/doc steps instead of one-shot mega-steps.
+  - Put **one** read-only `Review @{reviewer} verdict` (`think.deep`, `tools reads`, hat `hale-reviewer`) at code-complete *before* dedicated `E2E` and `Docs` stages.
+- **Reuse `pond`, `hale doc --sigs`, & Hale UI:** Vendor `pond` (`topics/pond-ecosystem.md`); tell builders to run `hale doc --sigs <dir>` instead of grepping `proto/` or `vendor/pond/*`.
 
-## Team, Plan Syntax & Hardware Hygiene
-- **Bounded concurrency:** Max **2** concurrent `do.standard` writers on local hardware; pair with read-only (`tools <name> reads`, `think.deep`, hat `hale-reviewer`) reviewers.
-- **Plan grammar:** Never use `;` or `|` inside a brief. In parallel stages, give EVERY `|` member its own name and full brief (`Stage @a: brief A | Stage @b: brief B`) — zero empty briefs!
-- **No loops & built-ins:** Never set `every <name> ...` unless asked. Name owned dirs, locked files, and gates (`check`, `test`, `verify` `0 findings`, `fmt`). Keep built-ins (`main`, `planner`, `guard`, `ops`, `admin`).
+## Team, Plan Syntax & Scope Hygiene
+- **Explicit negative scope + stop rule:** Every brief names (1) owned dirs/files, (2) **do-NOT-touch / do-NOT-debug** fences (never debug downstream binary warnings from Layer 1!), and (3) exact stop gate (`check`, `test`, `verify 0 findings`, `fmt`, commit).
+- **Plan grammar & built-ins:** No `;` or `|` inside briefs; give EVERY parallel `|` member its own name + full brief (zero empty briefs!). No `every <name> ...` unless asked; keep built-ins (`main`, `planner`, `guard`, `ops`, `admin`).

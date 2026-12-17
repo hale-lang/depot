@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.5 · Hale 0.46.0)
+# Hale Agent Handbook (v3.6 · Hale 0.47.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -23,14 +23,14 @@ Hale is **not** "Go/Rust with `locus` instead of `struct`." Every idiomatic Hale
   dna / habitat        ↔ Org     (autonomous governed organism + local/remote infrastructure)
 ```
 
-### Default Multi-Seed Architecture (Use This for Every Real Service!)
-Never drop `main locus` or `claims` just to make unit tests work — **split the testable domain seed from the thin entrypoint seed** (the exact pattern used by `wand` and `depot`):
+### Default Multi-Seed Architecture (`process × messaging` → `callstack` → `shared core`)
+Never drop `main locus` or `claims` just to make unit tests work — **split testable domain seeds from thin `main locus` entrypoints**. For new multi-binary repos, prefer a discoverable Go-style layout (`cmd/<bin>/` + `internal/<pkg>/` + shared `proto/`, `policy/`, core lib + `fleet/`):
 
 | Layer | Seed | What lives here | Verified by |
 |---|---|---|---|
-| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/` + `policy/` | `proto/`: pure `type`s, units (`ByteCount`, `Fee`), `distinct` IDs, `{ range: ... }`, `x?: T`, `@wire_case` enums, `topic`s (NO publishing loci!). `policy/law.hl`: shared `group`s & `constitution`s (`extends std::law::Standard`) | `hale check --units ./proto && hale doc ./policy` |
-| **1. Domain (`Σ`)** | `core/` (or `catalog/`, `backends/`, `router/`) | `@sealed` `@form` loci, `closure` invariants, `api` surface, `tests/*_test.hl` | `hale check ./core && hale test ./core` |
-| **2. Entrypoint (`main locus` `⊥`)** | `app/` (or `gateway/`, `worker/`) | `import "../policy" as policy;`, local role groups (`may_be_empty` if omitted), `main locus App { claims { adopt ...; } params placement }`, env injection in `fn main()` | `hale check --matrix . && hale verify ./app && hale build ./app` |
+| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/` + `policy/` | `proto/`: pure `type`s, units (`ByteCount`, `Fee`), `distinct` IDs, `{ range: ... }`, `x?: T`, `@wire_case` enums, `topic`s (NO publishing loci!). `policy/law.hl`: shared `group`s & `constitution`s (`extends std::law::Standard`) | `hale check --units ./proto && hale doc --sigs ./proto` |
+| **1. Domain (`Σ`)** | `internal/<pkg>/` or `core/` | `@sealed` `@form` loci, `closure` invariants, `api` surface, `tests/*_test.hl` | `hale check ./core && hale test ./core` |
+| **2. Entrypoint (`main locus` `⊥`)** | `cmd/<bin>/` or `app/` | `import "../policy" as policy;`, local role groups (`may_be_empty` if omitted), `main locus App { claims { adopt ...; } params placement }`, whole-literal env injection in `fn main()` | `hale check --matrix . && hale verify ./app && hale build ./app` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` *(when >1 binary)* | `fleet locus` composing multiple entrypoints + cross-binary `bindings` & `claims` | `hale fleet check ./fleet` |
 
 *(Only use a single seed with plain `fn main()` for tiny throwaway scripts or when a task spec explicitly requires a single directory.)*
@@ -56,7 +56,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 | Interfaces, `@ffi("c")`, `Drain<T>` batch rings, logging, CLI config, metrics, TLS | Structural **`interface`**, **`@ffi("c")`**, **`std::log`**, **`std::cli::Resolver`**, **`std::metrics`**, **`std::io::tls`** | [topics/language-and-ops-stdlib.md](topics/language-and-ops-stdlib.md) |
 | Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
 | `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
-| Shell `for`-loops probing stdlib names or `ls ~/.local` | **`Toolchain::doc`** (or `hale doc std::<ns>[::<fn>]` / `hale doc --stdlib <word>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
+| Shell `for`-loops or grepping `proto/` / `vendor/pond/*` | **`hale doc --sigs <dir>`** (`0.47.0+`) & **`Toolchain::doc`** (`hale doc --sigs --stdlib std::<ns>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
 
 ---
 
@@ -77,7 +77,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split the
 13. **Strings & escapes:** One-line raw JSON is **`r#"{"ok":true}"#`**; `"""` MUST end its opening line. `\u{...}`/`\xNN` are lex errors; `String` is NUL-terminated (use `Bytes`/`req.body_bytes` for binary data).
 14. **Raw `std::http::is_route` short-circuit:** A missed `is_route` clears `ctx.params`! Read `path_param(ctx.params, "id")` **after** `is_route` matches, and combine `PATCH || PUT` with `||`.
 15. **Shell & workflow hygiene:** Never dump temp files to dotfiles; never send heredocs (`<<'EOF'`) or multi-line scripts to `Ops::exec` (write a `.sh` file or use one line).
-16. **Iterate early with the compiler (~150ms):** Prefer **`Toolchain::check` / `verify` / `test` / `build` / `fmt` / `doc`** (`hale doc std::str`, `hale doc --stdlib <word>`) over shell probing — put `.hl` on disk early instead of burning multiple rounds reasoning before writing!
+16. **Fast discovery & compiler oracle (~150ms):** Run **`hale doc --sigs <dir>`** (`0.47.0+`) on `proto/` or `vendor/pond/*` before grepping/reading source, use **`Toolchain::doc`** for `std::`, and put `.hl` on disk early instead of burning rounds reasoning before writing!
 
 ---
 

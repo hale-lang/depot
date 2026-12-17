@@ -4,13 +4,33 @@ Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](unit
 
 Hale is not "Go with `locus` instead of `struct`." Every non-trivial Hale program is a **layered locus tower** (`%DESIGN v1`) with compiler-checked architectural boundaries.
 
-## 1. The Four-Layer Architecture (How Real Hale Apps Split Seeds)
+## 1. The Four-Layer Architecture & Go-Style Repo Layout
+
+Think about every non-trivial Hale codebase at three nested levels:
+1. **System level (`process model × messaging semantics`):** Which OS binaries exist (`cmd/<bin>/`), what wire contracts/units/topics cross them (`proto/`), what constitutional laws govern them (`policy/`), and how they compose (`fleet/`).
+2. **Inside one process (`vertical callstack`):** Edge exposure → domain `@sealed` state → storage/I/O, owned strictly vertically via `params` and placed on matching pools.
+3. **Shared core & libraries (emergent from real reuse):** Shared domain packages used by multiple binaries (e.g. `tickets/`, `core/`) plus vendored `vendor/pond/*` libraries.
+
+For **new multi-binary repos**, prefer the discoverable **Go-style layout** (`cmd/` for entrypoints + `internal/` for process-private seeds — Hale's directory=seed model maps 1-to-1 onto Go packages, and `policy/law.hl` enforces `internal/` boundaries at compile time!):
+
+```text
+proto/               # Layer 0: shared wire types, units, topics (pure)
+policy/              # Layer 0: shared constitutions (policy/law.hl)
+core/ (or tickets/)  # Shared domain library used by >1 binary
+cmd/
+  gateway/           # Layer 2: thin main locus entrypoint (`hale.toml` entrypoints)
+  node/              # Layer 2: thin main locus entrypoint
+internal/
+  gateway/           # Layer 1: gateway-private seeds (catalog, placement, router)
+  node/              # Layer 1: node-private seeds (nodestore, backends)
+fleet/               # Layer 3: multi-binary fleet locus composing cmd/*
+```
 
 | Layer | Seed(s) | What lives here | Verified by |
 |---|---|---|---|
-| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/`, `policy/` | `proto/`: pure `type`s, units, `distinct` IDs, ranges, `x?: T`, `@wire_case` enums, `topic`s. `policy/`: shared `group`s and `constitution`s (single source of truth for all binaries!) | `hale check --units ./proto` & `hale doc ./policy` |
-| **1. Domain Loci (`Σ`)** | `core/`, `store/` | `@sealed` state loci, `@form(...)` capacity pools, `closure` invariants, business methods, unit tests (`tests/*_test.hl`) | `hale test ./core` |
-| **2. Entrypoint (`⊥` = `main locus`)** | `app/` (or `gateway/`, `worker/`) | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), local role-group bindings, `main locus App { claims { adopt ...; } params placement bindings }` | `hale check --matrix .` & `hale verify ./app` |
+| **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/`, `policy/` | `proto/`: pure `type`s, units, `distinct` IDs, ranges, `x?: T`, `@wire_case` enums, `topic`s. `policy/`: shared `group`s and `constitution`s (single source of truth for all binaries!) | `hale check --units ./proto` & `hale doc --sigs ./proto` |
+| **1. Domain Loci (`Σ`)** | `internal/<pkg>/` or `core/` | `@sealed` state loci, `@form(...)` capacity pools, `closure` invariants, business methods, unit tests (`tests/*_test.hl`) | `hale test ./core` |
+| **2. Entrypoint (`⊥` = `main locus`)** | `cmd/<bin>/` or `app/` | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), local role-group bindings, `main locus App { claims { adopt ...; } params placement bindings }` | `hale check --matrix .` & `hale verify ./app` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` | Multiple `main locus` binaries composed across hosts with cross-binary `bindings` and `claims` | `hale fleet check ./fleet` |
 
 **Why split `core/` (testable domain seed) from `app/` (`main locus` + `claims`)?**
@@ -105,7 +125,7 @@ fn main() {
     };
 }
 ```
-*(Unmentioned `main locus` params keep their defaults. This is the only place a nested child-locus literal is needed for runtime injection.)*
+*(Unmentioned top-level `main locus` params keep their defaults. **CRITICAL GOTCHA:** Passing a child-locus literal like `conn: nats::NatsConn { url: env_url }` replaces the parent's `params` default literal **whole** — any unmentioned field of `NatsConn` resets to `NatsConn`'s own default `""`, dropping `subjects:`/`name:`/`untyped:`! Always spell every non-default field of any child locus you override in `fn main()`.)*
 
 ### Shared Constitutions: One Policy Seed + `hale.toml` `--matrix` (Never Laws in Markdown!)
 

@@ -2,17 +2,17 @@
 
 Depot is a multi-host, tier-aware object storage system written in [Hale](https://hale-lang.org). It separates a stateless/metadata control plane (`gateway/`) from per-host storage capacity (`node/`), letting clients stream bytes directly to and from storage nodes using one-time HMAC-signed presigned transfer URLs.
 
-## Where Depot Stands (v2)
+## Where Depot Stands (v2.1)
 
-- **Control plane (`gateway/` + `router/` + `catalog/` + `tickets/`):** Owns bucket/object metadata, quotas, idempotency, atomic catalog snapshots, and `std::secret::Signer`-backed one-time presigned transfer tickets. Holds zero storage drivers and makes zero outbound HTTP calls (proven by `policy/law.hl`).
-- **Per-host storage node (`node/` + `nodestore/` + `backends/`):** Owns vendor-neutral storage tiers (`local`, `mount` with `.depot-mounted` liveness law + same-mount atomic staging, `object` with AWS SigV4, plus open `Other(String)` catch-all), redeems one-time upload/download tickets with NUL-safe raw binary HTTP transfers (`req.body_bytes` / `takeover_raw`), posts signed `CommitNotice` receipts back to `gateway`, and consumes `ObjectChanged` events for audit, replication queueing, and async delete cleanup.
-- **Verified architecture:** Shared `policy/law.hl` constitution enforced across all entrypoints via `hale check --matrix .`, compile-time units (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`), `0` `hale verify` findings, `hale fleet check ./fleet`, and live E2E coverage (`smoke_e2e.sh`).
+- **Control plane (`gateway/` + `router/` + `placement/` + `catalog/` + `tickets/`):** Owns bucket/object metadata, quotas, idempotency, atomic catalog snapshots, `std::secret::Signer`-backed one-time presigned transfer tickets, `placement::Auctioneer` scatter-gather NATS placement auctions, and `NodeDirectory` per-node download targeting. Holds zero storage drivers and makes zero outbound HTTP dials (proven by `policy/law.hl`).
+- **Per-host storage node (`node/` + `nodestore/` + `backends/`):** Owns vendor-neutral storage tiers (`local`, `mount` with `.depot-mounted` liveness law + same-mount atomic staging, `object` with AWS SigV4, plus open `Other(String)` catch-all), bounded `@form(hashmap)` `ReservationTable` tentative/awarded holds, pinned `NatsBidder` over vendored `hale-lang/pond/realtime/nats`, NUL-safe raw binary HTTP transfers (`req.body_bytes` / `takeover_raw`), signed `CommitNotice` receipts, and NATS `ObjectChanged`/`PlacementAward` consumption.
+- **Verified architecture:** Shared `policy/law.hl` constitution enforced across all entrypoints via `hale check --matrix .`, compile-time units (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`), `0` `hale verify` findings, `hale fleet check ./fleet` (1 gateway + 2 storage nodes over `NatsAdapter`), 7/7 per-seed tests, and 191/191 live 2-node Docker NATS E2E assertions (`smoke_e2e.sh`).
 
 ---
 
-## Next Milestones
+## Completed Milestones
 
-### v2.1 — NATS Bus & Scatter-Gather Placement Auctions (`pond/realtime/nats`)
+### v2.1 — NATS Bus & Scatter-Gather Placement Auctions (`pond/realtime/nats`) *(SHIPPED)*
 
 Single-machine local storage is just a filesystem; Depot's real target is multi-host storage across a cluster over NATS.
 
@@ -26,6 +26,10 @@ Single-machine local storage is just a filesystem; Depot's real target is multi-
      - **Winner** upgrades its hold to the ticket TTL, releasing on commit or expiry.
   4. `ObjectMeta` records `node_id` and `node_url` (or resolves `node_id` -> `transfer_url`) so `GET /api/objects/{bucket}/{key}` mints a one-time `GET` URL straight to the holding node.
 - **Testing:** Deterministic broker-less unit tests via `nats::NatsFake` + live multi-node E2E (`smoke_e2e.sh` running NATS + 1 `gateway` + **2 live `node`s**, proving routing across heterogeneous backends/capacities, mount-down avoidance, reservation accounting, and delete propagation).
+
+---
+
+## Next Milestones
 
 ### v2.2 — Admin Plane & Habitat Organism Seam
 

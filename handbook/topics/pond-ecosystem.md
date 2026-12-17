@@ -67,6 +67,14 @@ main locus App {
 
 - **Request-reply & JetStream:** `nats::NatsClient` provides core pub/sub, `nats::new_inbox()` for scatter-gather request-reply, JetStream streams/durable consumers (`js_stream_create_with`, `js_publish_headers`, `JsPuller`), and message headers (`Nats-Msg-Id`, `Nats-TTL`).
 - **Broker-less unit tests:** Use **`nats::NatsFake`** (`params { nats: nats::NatsFake = nats::NatsFake { }; }`) to test NATS publish/subscribe/ack flows in milliseconds with zero live broker.
+- **Fast API discovery (`hale 0.47.0+`):** Run `hale doc --sigs ./vendor/pond/realtime/nats` to get the full typed surface in one call instead of grepping `adapter.hl`/`client.hl`.
+
+### 2.1 Four Real-World `NatsConn` Gotchas (`hale verify`, `fleet`, `fn main()`, & Laws)
+
+1. **Whole-literal `NatsConn` override in `fn main()` (CRITICAL!):** Partial child-locus construction in `fn main()` replaces the `main locus` param default **whole** — passing `App { conn: nats::NatsConn { url: env_url } }` silently resets `name:`, `subjects:`, and `untyped:` back to `""`, dropping every NATS subscription at runtime! Always repeat every non-default field (`url:`, `name:`, `subjects:`, `untyped:`) inside `fn main()`.
+2. **`hale verify` & dynamic `std::bus::__local_dispatch`:** Importing `vendor/pond/realtime/nats` enables dynamic inbound dispatch (`std::bus::__local_dispatch`), causing `hale verify` to treat every `topic` in the program's import closure as potentially published. If another binary shares `proto/` and intentionally never subscribes to node-local topics (e.g. `proto::BidRequested`), answer `hale verify` cleanly with a claim (`count subscribers(topic proto::BidRequested) >= 0;`) — the exact idiom used by `vendor/pond/realtime/nats/types.hl`.
+3. **`hale fleet check` completeness withdrawal:** Because `NatsConn` dispatches dynamically, any replica hosting `NatsConn` withdraws static publisher-completeness at the fleet level — so `count publishers(topic T) == 1` across a fleet becomes `uncertified`. Enforce exact publisher counts on the publishing binary itself (or use `count publishers(topic T) >= 1;` / `require subscribes(some nd, topic T);` in `fleet/main.hl`).
+4. **Gateway `Credential` vs `std::http::*` law:** `NatsClient` carries a `std::secret::Credential` whose stdlib vault helper calls pure `std::http::parse_url`. When a control-plane binary imports `nats`, define `group http_dial_g = { std::http::get, std::http::post, std::http::request, std::http::Client };` (or `avoiding` the secret gate) instead of blanket `std::http::*` so the law forbids real outbound HTTP dialing cleanly.
 
 ---
 

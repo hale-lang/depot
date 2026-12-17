@@ -1,5 +1,5 @@
 #!/bin/sh
-# Self-verifying CI gate for the Hale Agent Handbook (v3.5 · Hale 0.46.0).
+# Self-verifying CI gate for the Hale Agent Handbook (v3.6 · Hale 0.47.0).
 # Verifies:
 #   1. index.json schema, paths, relative markdown links, and hat token budgets
 #   2. Every recipe seed passes `hale check`, `hale check --units`, `hale check --matrix`,
