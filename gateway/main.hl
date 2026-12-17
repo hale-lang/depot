@@ -276,9 +276,11 @@ fn main() {
     if len(op_token) == 0 {
         op_token = "";
     }
+    // Unset/empty disables the single-origin static UI: `StaticUi.enabled()`
+    // reports `false` and every non-API path falls through to `404`.
     let mut ui_dir = std::env::var("DEPOT_UI_DIR");
     if len(ui_dir) == 0 {
-        ui_dir = "/tmp/depot-ui";
+        ui_dir = "";
     }
     DepotGateway {
         front: GatewayFront {
