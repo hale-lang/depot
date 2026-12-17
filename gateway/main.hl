@@ -4,9 +4,11 @@
 // claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
 // ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
 // publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with
-// the static fallback on the same port, and carries `proto::ObjectChanged` and
-// `proto::PlacementAward` over NATS (`nats::NatsConn` placed `pinned` with
-// `nats::NatsAdapter` bindings) — no unix bus socket, no boot-order coupling.
+// the admin plane (`/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/events`
+// SSE), Prometheus `/metrics` and the static UI fallback on the same port, and
+// carries `proto::ObjectChanged` and `proto::PlacementAward` over NATS
+// (`nats::NatsConn` placed `pinned` with `nats::NatsAdapter` bindings) — no unix
+// bus socket, no boot-order coupling.
 //
 // The gateway owns NO storage drivers and NO blob bytes: it holds bucket/object
 // metadata, scatter-gathers a placement auction over NATS (`placement::Auctioneer`)
@@ -14,9 +16,9 @@
 // per-host storage node (`node/`), which redeems them directly.
 //
 // Placement law: `router` touches blocking std::io::fs (catalog persistence), so
-// it rides the plain `cooperative(pool = work)` pool (NO `where async_io`); `web`
-// and `front` are network loci and ride `cooperative(pool = edge) where async_io`;
-// `conn` is the pinned NATS bus connection (its own thread).
+// it rides the plain `cooperative(pool = work)` pool (NO `where async_io`); the
+// `GatewayFront` (which owns `web`, the admin plane and the static UI) and the
+// `conn` NATS bus connection are placed at the root.
 
 import "../proto" as proto;
 import "../policy" as policy;
@@ -24,13 +26,31 @@ import "../catalog" as catalog;
 import "../tickets" as tickets;
 import "../placement" as placement;
 import "../router" as router;
+import "../admin" as admin;
 import "../vendor/pond/realtime/nats" as nats;
 
-// ── Static front: health + status/index page, 404 otherwise ───────────────────
+// ── Static front: health, metrics, admin plane, SSE and the static UI ─────────
 // Never touches the catalog directly — proven by `claims`!
 
 locus DepotFallback {
-    params { }
+    params {
+        router: router::StorageRouter = router::StorageRouter { };
+        op_auth: admin::OperatorBearer = admin::OperatorBearer { };
+        ui: admin::StaticUi = admin::StaticUi { };
+        metrics: admin::DepotMetrics = admin::DepotMetrics { };
+    }
+
+    fn unauthorized() -> std::http::Response {
+        return std::http::Response {
+            status: 401,
+            content_type: "application/json",
+            body: r#"{"error":"unauthorized"}"#,
+        };
+    }
+
+    fn status_snapshot() -> proto::AdminStatusResp {
+        return self.router.admin_status(self.op_auth.auth_required(), self.ui.enabled());
+    }
 
     @unbounded
     fn handle(req: std::http::Request) -> std::http::Response {
@@ -41,31 +61,129 @@ locus DepotFallback {
                 body: r#"{"ok":true,"service":"depot"}"#,
             };
         }
-        if req.method == "GET" && req.path == "/" {
-            let mut body: String = "<!doctype html><html><head><meta charset=\"utf-8\">";
-            body += "<title>Depot</title></head><body>";
-            body += "<h1>Depot — control-plane gateway for object storage</h1>";
-            body += "<p>Bucket metadata and one-time presigned transfer URLs to per-host storage nodes.</p>";
-            body += "<h2>API index</h2><ul>";
-            body += "<li><code>GET /api/stats</code> — catalog &amp; node summary</li>";
-            body += "<li><code>GET /api/buckets</code> — list buckets</li>";
-            body += "<li><code>POST /api/buckets</code> — create a bucket</li>";
-            body += "<li><code>GET /api/buckets/{name}</code> — read a bucket</li>";
-            body += "<li><code>PATCH /api/buckets/{name}</code> — patch a bucket</li>";
-            body += "<li><code>DELETE /api/buckets/{name}</code> — delete an empty bucket</li>";
-            body += "<li><code>GET /api/buckets/{name}/objects</code> — list objects</li>";
-            body += "<li><code>POST /api/uploads</code> — mint a presigned upload URL</li>";
-            body += "<li><code>POST /api/commits</code> — record a node's signed commit receipt</li>";
-            body += "<li><code>GET /api/objects/{bucket}/{key}</code> — mint a presigned download URL</li>";
-            body += "<li><code>DELETE /api/objects/{bucket}/{key}</code> — delete an object</li>";
-            body += "</ul></body></html>";
+        if req.method == "GET" && req.path == "/metrics" {
             return std::http::Response {
                 status: 200,
-                content_type: "text/html; charset=utf-8",
-                body: body,
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body: self.metrics.render(self.status_snapshot()),
             };
         }
+        if req.method == "GET" && req.path == "/admin/v1/status" {
+            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+                return self.unauthorized();
+            }
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: proto::AdminStatusResp::api_encode(self.status_snapshot()),
+            };
+        }
+        if req.method == "GET" && req.path == "/admin/v1/nodes" {
+            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+                return self.unauthorized();
+            }
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: proto::AdminNodesResp::api_encode(self.router.list_nodes()),
+            };
+        }
+        if req.method == "GET" && req.path == "/admin/v1/events" {
+            if !self.op_auth.authorized(std::http::header(req.headers, "Authorization")) {
+                return self.unauthorized();
+            }
+            let data = proto::AdminStatusResp::api_encode(self.status_snapshot());
+            if req.conn_fd <= 0 {
+                return std::http::Response {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    headers: "Cache-Control: no-cache",
+                    body: "event: ready\ndata: " + data + "\n\n",
+                };
+            }
+            let bw = std::http::BodyWriter {
+                conn_fd: req.conn_fd,
+                status: 200,
+                content_type: "text/event-stream",
+                headers: "",
+            };
+            let sse = std::http::SseWriter {
+                conn_fd: req.conn_fd,
+                status: 200,
+                headers: "",
+                body: bw,
+            };
+            let ready = std::http::SseEvent {
+                data: data,
+                event: "ready",
+                id: "",
+                retry: 0ns,
+            };
+            sse.event(ready) or { return sse.end(); };
+            return sse.end();
+        }
+        if req.method == "GET"
+            && !std::str::starts_with(req.path, "/api/")
+            && !std::str::starts_with(req.path, "/admin/") {
+                let a = self.ui.resolve_file(req.path);
+                if !a.ok {
+                    return std::http::Response {
+                        status: a.status,
+                        content_type: a.content_type,
+                        headers: "Cache-Control: " + a.cache_control,
+                        body: std::str::from_bytes(a.body),
+                    };
+                }
+                if req.conn_fd <= 0 {
+                    return std::http::Response {
+                        status: 200,
+                        content_type: a.content_type,
+                        headers: "Cache-Control: " + a.cache_control,
+                        body: std::str::from_bytes(a.body),
+                    };
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: " + a.content_type
+                    + "\r\nContent-Length: " + to_string(len(a.body))
+                    + "\r\nCache-Control: " + a.cache_control
+                    + "\r\nConnection: close\r\n\r\n";
+                std::io::tcp::send_fd(req.conn_fd, std::bytes::from_string(head)) or discard;
+                std::io::tcp::send_fd(req.conn_fd, a.body) or discard;
+                let _ = std::io::tcp::close_fd(req.conn_fd);
+                return std::http::Response { status: 200, body: "", takeover_raw: true };
+            }
         return std::http::Response { status: 404, content_type: "text/plain", body: "not found" };
+    }
+}
+
+// ── The gateway's whole edge surface, owned by one child locus ────────────────
+
+locus GatewayFront {
+    params {
+        router: router::StorageRouter = router::StorageRouter { };
+        op_auth: admin::OperatorBearer = admin::OperatorBearer { };
+        ui: admin::StaticUi = admin::StaticUi { };
+        metrics: admin::DepotMetrics = admin::DepotMetrics { };
+        fallback: DepotFallback = DepotFallback {
+            router: self.router,
+            op_auth: self.op_auth,
+            ui: self.ui,
+            metrics: self.metrics,
+        };
+        bearer: std::api::NoBearer = std::api::NoBearer { };
+        web: api::Exposure = api::serve(
+            router::DepotApi,
+            http::Rest {
+                bind: "127.0.0.1:8095",
+                codec: json,
+                principals: self.bearer,
+                anonymous: "public",
+                fallback: self.fallback,
+            },
+            as: "web",
+            receivers: { StorageRouter: self.router },
+            bound: 64,
+            on_full: refuse,
+        );
     }
 }
 
@@ -78,13 +196,16 @@ group domain_g = {
     tickets::TicketSigner,
     router::StorageRouter,
     placement::Auctioneer,
+    admin::OperatorBearer,
+    admin::StaticUi,
+    admin::DepotMetrics,
 };
 /// The metadata catalog locus.
 group catalog_g = { catalog::BucketCatalog };
 /// The single policy router mediating all edge traffic.
 group router_g = { router::StorageRouter };
-/// The unprivileged static HTTP edge fallback.
-group edge_g = { DepotFallback };
+/// The unprivileged static UI edge locus.
+group edge_g = { admin::StaticUi };
 /// Non-network domain loci forbidden from dialing outbound HTTP.
 group no_net_g = { catalog::BucketCatalog, tickets::TicketSigner };
 
@@ -103,9 +224,7 @@ main locus DepotGateway {
     }
 
     params {
-        router: router::StorageRouter = router::StorageRouter { };
-        front: DepotFallback = DepotFallback { };
-        bearer: std::api::NoBearer = std::api::NoBearer { };
+        front: GatewayFront = GatewayFront { };
         // The pinned NATS connection that carries the bound topics to the server
         // and dispatches inbound messages back onto the local bus.
         conn: nats::NatsConn = nats::NatsConn {
@@ -113,20 +232,6 @@ main locus DepotGateway {
             name: "depot-gateway",
             subjects: "depot.placement.awarded",
         };
-        web: api::Exposure = api::serve(
-            router::DepotApi,
-            http::Rest {
-                bind: "127.0.0.1:8095",
-                codec: json,
-                principals: self.bearer,
-                anonymous: "public",
-                fallback: self.front,
-            },
-            as: "web",
-            receivers: { StorageRouter: self.router },
-            bound: 64,
-            on_full: refuse,
-        );
     }
 
     bindings {
@@ -135,17 +240,17 @@ main locus DepotGateway {
     }
 
     placement {
-        // Blocking std::io::fs lives here — plain pool, NO `where async_io`.
-        router: cooperative(pool = work);
-        web: cooperative(pool = edge) where async_io;
         front: cooperative(pool = edge) where async_io;
         conn: pinned;
     }
 }
 
 // Runtime configuration seam for the live E2E smoke test: the catalog snapshot
-// file, the NATS broker URL and the static fallback storage node are selectable
-// from the environment. Unset/empty keeps the certified defaults.
+// file, the NATS broker URL, the static fallback storage node, the operator
+// bearer token and the static UI directory are selectable from the environment.
+// Unset/empty keeps the certified defaults. The operator token's vault slot is
+// read directly (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into the
+// `std::secret::Credential` the `admin::OperatorBearer` holds.
 //
 // The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
@@ -167,12 +272,29 @@ fn main() {
     if len(nats_url) == 0 {
         nats_url = "nats://127.0.0.1:4222";
     }
+    let mut op_token = std::env::var("DEPOT_OPERATOR_TOKEN");
+    if len(op_token) == 0 {
+        op_token = "";
+    }
+    let mut ui_dir = std::env::var("DEPOT_UI_DIR");
+    if len(ui_dir) == 0 {
+        ui_dir = "/tmp/depot-ui";
+    }
     DepotGateway {
-        router: router::StorageRouter {
-            catalog: catalog::BucketCatalog { data_file: catalog_file },
-            auctioneer: placement::Auctioneer { nats_url: nats_url },
-            node_id: node_id,
-            node_url: node_url,
+        front: GatewayFront {
+            router: router::StorageRouter {
+                catalog: catalog::BucketCatalog { data_file: catalog_file },
+                auctioneer: placement::Auctioneer { nats_url: nats_url },
+                node_id: node_id,
+                node_url: node_url,
+            },
+            op_auth: admin::OperatorBearer {
+                token: op_token,
+                vault_cred: std::secret::Credential {
+                    vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
+                },
+            },
+            ui: admin::StaticUi { ui_dir: ui_dir },
         },
         // The WHOLE literal, not just `url`: a partial child-locus literal takes
         // the child locus's own defaults for every unmentioned field, so leaving
