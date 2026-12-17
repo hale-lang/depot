@@ -4,8 +4,9 @@
 // claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
 // ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
 // publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with
-// the admin plane (`/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/events`
-// SSE), Prometheus `/metrics` and the static UI fallback on the same port, and
+// the admin plane (`/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/activity`,
+// `/admin/v1/events` SSE), Prometheus `/metrics` and the static UI fallback on
+// the same port, and
 // carries `proto::ObjectChanged` and `proto::PlacementAward` over NATS
 // (`nats::NatsConn` placed `pinned` with `nats::NatsAdapter` bindings) — no unix
 // bus socket, no boot-order coupling.
@@ -86,6 +87,16 @@ locus DepotFallback {
                 status: 200,
                 content_type: "application/json",
                 body: proto::AdminNodesResp::api_encode(self.router.list_nodes()),
+            };
+        }
+        if req.method == "GET" && req.path == "/admin/v1/activity" {
+            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
+                return self.unauthorized();
+            }
+            return std::http::Response {
+                status: 200,
+                content_type: "application/json",
+                body: proto::AdminActivityResp::api_encode(self.router.recent_activity()),
             };
         }
         if req.method == "GET" && req.path == "/admin/v1/events" {
