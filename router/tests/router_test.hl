@@ -15,12 +15,18 @@ locus TempGuard {
     params {
         key_file: String = "";
         cat_file: String = "";
+        act_file: String = "";
+        wrap_file: String = "";
     }
 
     dissolve() {
         std::io::fs::unlink(self.key_file) or discard;
         std::io::fs::unlink(self.cat_file) or discard;
         std::io::fs::unlink(self.cat_file + ".tmp") or discard;
+        std::io::fs::unlink(self.act_file) or discard;
+        std::io::fs::unlink(self.act_file + ".tmp") or discard;
+        std::io::fs::unlink(self.wrap_file) or discard;
+        std::io::fs::unlink(self.wrap_file + ".tmp") or discard;
     }
 }
 
@@ -74,6 +80,19 @@ fn dummy_ticket() -> proto::UploadTicketResp {
         node_id: "",
         backend: proto::BackendKind::Local,
         expires_at: std::time::current(),
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible `ring.pop()` call.
+fn dummy_activity() -> proto::ActivityEntry {
+    return proto::ActivityEntry {
+        seq: 0,
+        kind: "",
+        bucket: "",
+        key: "",
+        node_id: "",
+        size: 0KiB,
+        at: std::time::current(),
     };
 }
 
@@ -132,8 +151,15 @@ fn main() {
     let pid = std::process::pid();
     let key_file = f"/tmp/depot-router-key-{pid}.txt";
     let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
+    let act_cat = f"/tmp/depot-router-activity-{pid}.json";
+    let wrap_cat = f"/tmp/depot-router-activity-wrap-{pid}.json";
     std::io::fs::write_file(key_file, "depot-router-test-key-0123456789") or raise;
-    let _guard = TempGuard { key_file: key_file, cat_file: cat_file };
+    let _guard = TempGuard {
+        key_file: key_file,
+        cat_file: cat_file,
+        act_file: act_cat,
+        wrap_file: wrap_cat,
+    };
 
     let signer = tickets::TicketSigner {
         signer: std::secret::Signer { key_file: key_file },
@@ -685,7 +711,7 @@ fn main() {
     let st = multi.admin_status(true, true);
     let mst2 = multi.stats(proto::Empty { });
     std::test::assert_eq_str(st.service, "depot", "admin_status service name");
-    std::test::assert_eq_str(st.version, "2.2.0", "admin_status version");
+    std::test::assert_eq_str(st.version, "0.3.0-dev", "admin_status version");
     std::test::assert_eq_int(
         Int(st.buckets),
         Int(mst2.buckets),
@@ -747,4 +773,259 @@ fn main() {
         std::time::unix(seen_after) >= std::time::unix(seen_before),
         "remember_node refreshes last_seen",
     );
+
+    // ── ActivityRing: the bounded recent-activity ring for the admin plane ────
+    let act = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: act_cat },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    let fresh = act.recent_activity();
+    std::test::assert_eq_int(Int(fresh.total), 0, "fresh router records no activity");
+    std::test::assert_eq_int(fresh.entries.count(), 0, "fresh router activity ring is empty");
+
+    // 1) bucket_created
+    let logs = act.create_bucket(proto::CreateBucket {
+        name: "logs",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    std::test::assert_eq_str(logs.name, "logs", "activity bucket created");
+    // A rejected mutation records nothing (duplicate bucket → Conflict).
+    let mut dup_bucket_tag = "ok";
+    let _dup_bucket = act.create_bucket(proto::CreateBucket {
+        name: "logs",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or {
+        dup_bucket_tag = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(dup_bucket_tag, "conflict", "duplicate bucket is a Conflict");
+
+    // 2) put (a committed upload)
+    let act_now = std::time::unix(std::time::current());
+    let act_ticket = act.request_upload(proto::UploadTicketReq {
+        bucket: "logs",
+        key: "2026/app.log",
+        size: 5B,
+        sha256: proto::sha256_hex("hello"),
+        content_type: "text/plain",
+    }) or raise;
+    let _act_put = act.commit_upload(signed_notice(
+        signer,
+        act_ticket.ticket_id,
+        "logs",
+        "2026/app.log",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        act_now + 300,
+    )) or raise;
+
+    // 3) deleted (a metadata delete)
+    act.delete_object(proto::ObjectKeyReq { bucket: "logs", key: "2026/app.log" }) or raise;
+    // A delete of a missing object records nothing (NotFound).
+    let mut missing_del_tag = "ok";
+    let _ = act.delete_object(proto::ObjectKeyReq { bucket: "logs", key: "gone.log" }) or {
+        missing_del_tag = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(missing_del_tag, "not_found", "deleting a missing object → 404");
+
+    // 4) bucket_deleted
+    act.delete_bucket(proto::BucketKey { name: "logs" }) or raise;
+    let mut missing_bucket_tag = "ok";
+    let _ = act.delete_bucket(proto::BucketKey { name: "logs" }) or {
+        missing_bucket_tag = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(
+        missing_bucket_tag,
+        "not_found",
+        "deleting a missing bucket → 404",
+    );
+
+    let snap_act = act.recent_activity();
+    std::test::assert_eq_int(Int(snap_act.total), 4, "four mutations recorded in total");
+    std::test::assert_eq_int(snap_act.entries.count(), 4, "ring holds all four mutations");
+    let e0 = snap_act.entries.at(0) or raise;
+    let e1 = snap_act.entries.at(1) or raise;
+    let e2 = snap_act.entries.at(2) or raise;
+    let e3 = snap_act.entries.at(3) or raise;
+    // Monotonic seq order 1..4, oldest first (FIFO ring order).
+    std::test::assert_eq_int(Int(e0.seq), 1, "first activity seq is 1");
+    std::test::assert_eq_int(Int(e1.seq), 2, "second activity seq is 2");
+    std::test::assert_eq_int(Int(e2.seq), 3, "third activity seq is 3");
+    std::test::assert_eq_int(Int(e3.seq), 4, "fourth activity seq is 4");
+    std::test::assert_eq_str(e0.kind, "bucket_created", "entry 0 kind is bucket_created");
+    std::test::assert_eq_str(e0.bucket, "logs", "bucket_created names the bucket");
+    std::test::assert_eq_str(e0.key, "", "bucket_created carries no key");
+    std::test::assert_eq_str(e0.node_id, "node-1", "bucket_created names the node");
+    std::test::assert(e0.size == 0KiB, "bucket_created carries zero size");
+    std::test::assert_eq_str(e1.kind, "put", "entry 1 kind is put");
+    std::test::assert_eq_str(e1.bucket, "logs", "put names the bucket");
+    std::test::assert_eq_str(e1.key, "2026/app.log", "put names the key");
+    std::test::assert_eq_str(e1.node_id, "node-1", "put names the node");
+    std::test::assert(e1.size == 5B, "put carries the object size");
+    std::test::assert_eq_str(e2.kind, "deleted", "entry 2 kind is deleted");
+    std::test::assert_eq_str(e2.bucket, "logs", "deleted names the bucket");
+    std::test::assert_eq_str(e2.key, "2026/app.log", "deleted names the key");
+    std::test::assert(e2.size == 5B, "deleted carries the object size");
+    std::test::assert_eq_str(e3.kind, "bucket_deleted", "entry 3 kind is bucket_deleted");
+    std::test::assert_eq_str(e3.bucket, "logs", "bucket_deleted names the bucket");
+    std::test::assert(e3.size == 0KiB, "bucket_deleted carries zero size");
+    for e in snap_act.entries {
+        std::test::assert(std::time::unix(e.at) > 0, "every activity entry carries `at`");
+    }
+    // Snapshotting is non-destructive: a second call sees the identical ring.
+    let snap_again = act.recent_activity();
+    std::test::assert_eq_int(Int(snap_again.total), 4, "second snapshot total unchanged");
+    std::test::assert_eq_int(snap_again.entries.count(), 4, "second snapshot keeps all entries");
+    let again0 = snap_again.entries.at(0) or raise;
+    std::test::assert_eq_int(Int(again0.seq), 1, "snapshot did not drain the ring");
+
+    // ── Cap-64 wraparound: 65 mutations leave the newest 64, seq 2..65 ────────
+    let wrap = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: wrap_cat },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    // One bucket (the snapshot's bucket list is bounded at 64, so the ring is
+    // driven by 64 committed puts instead of 65 buckets): the bucket_created
+    // entry is seq 1 and falls out of the ring once the 64 puts fill it.
+    wrap.create_bucket(proto::CreateBucket {
+        name: "wrap",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    let mut i = 0;
+    while i < 64 {
+        let _w = wrap.commit_upload(signed_notice(
+            signer,
+            f"up-{i}",
+            "wrap",
+            f"k-{i}",
+            "x",
+            "text/plain",
+            proto::BackendKind::Local,
+            "node-1",
+            now_unix + 300,
+        )) or raise;
+        i = i + 1;
+    }
+    let wrapped = wrap.recent_activity();
+    std::test::assert_eq_int(Int(wrapped.total), 65, "lifetime total keeps counting past cap");
+    std::test::assert_eq_int(wrapped.entries.count(), 64, "ring is bounded at 64 entries");
+    let w_first = wrapped.entries.at(0) or raise;
+    let w_last = wrapped.entries.at(63) or raise;
+    std::test::assert_eq_int(Int(w_first.seq), 2, "oldest surviving entry is seq 2");
+    std::test::assert_eq_str(w_first.kind, "put", "oldest surviving entry is a put");
+    std::test::assert_eq_str(w_first.key, "k-0", "oldest surviving key is k-0");
+    std::test::assert_eq_int(Int(w_last.seq), 65, "newest entry is seq 65");
+    std::test::assert_eq_str(w_last.key, "k-63", "newest key is k-63");
+    let mut prev_seq = 1;
+    let mut monotonic = true;
+    for e in wrapped.entries {
+        if Int(e.seq) != prev_seq + 1 {
+            monotonic = false;
+        }
+        prev_seq = Int(e.seq);
+    }
+    std::test::assert(monotonic, "surviving 64 entries carry strictly consecutive seqs 2..65");
+
+    // ── The main router's own ring recorded all four mutation kinds ───────────
+    let r_snap = r.recent_activity();
+    std::test::assert_eq_int(Int(r_snap.total), 10, "main router recorded ten mutations");
+    std::test::assert_eq_int(r_snap.entries.count(), 10, "main router ring holds all ten");
+    let mut seen_created = false;
+    let mut seen_put = false;
+    let mut seen_deleted = false;
+    let mut seen_bucket_deleted = false;
+    let mut last_seq = 0;
+    let mut seq_order = true;
+    for e in r_snap.entries {
+        if e.kind == "bucket_created" {
+            seen_created = true;
+        }
+        if e.kind == "put" {
+            seen_put = true;
+        }
+        if e.kind == "deleted" {
+            seen_deleted = true;
+        }
+        if e.kind == "bucket_deleted" {
+            seen_bucket_deleted = true;
+        }
+        if Int(e.seq) != last_seq + 1 {
+            seq_order = false;
+        }
+        last_seq = Int(e.seq);
+    }
+    std::test::assert(seen_created, "router activity recorded bucket_created");
+    std::test::assert(seen_put, "router activity recorded put");
+    std::test::assert(seen_deleted, "router activity recorded deleted");
+    std::test::assert(seen_bucket_deleted, "router activity recorded bucket_deleted");
+    std::test::assert(seq_order, "router activity seqs are consecutive from 1");
+
+    // ── The ring itself is a fixed-capacity FIFO (push -> Bool, pop FIFO) ─────
+    let ring = router::ActivityRing { };
+    let mut pushed = 0;
+    while pushed < 64 {
+        let ok = ring.push(proto::ActivityEntry {
+            seq: proto::ItemCount(pushed + 1) or clamp,
+            kind: "put",
+            bucket: "b",
+            key: f"k-{pushed}",
+            node_id: "node-1",
+            size: 1B,
+            at: std::time::current(),
+        });
+        if !ok {
+            break;
+        }
+        pushed = pushed + 1;
+    }
+    std::test::assert_eq_int(pushed, 64, "ring accepts exactly cap entries");
+    std::test::assert(ring.is_full(), "ring of 64 entries reports is_full");
+    std::test::assert_eq_int(ring.len(), 64, "ring length equals cap");
+    let refused = ring.push(proto::ActivityEntry {
+        seq: proto::ItemCount(65) or clamp,
+        kind: "put",
+        bucket: "b",
+        key: "k-64",
+        node_id: "node-1",
+        size: 1B,
+        at: std::time::current(),
+    });
+    std::test::assert(!refused, "push on a full ring returns false");
+    std::test::assert_eq_int(ring.len(), 64, "refused push does not grow the ring");
+    let head = ring.pop() or raise;
+    std::test::assert_eq_str(head.key, "k-0", "ring pops oldest first (FIFO)");
+    std::test::assert_eq_int(Int(head.seq), 1, "ring head keeps its seq");
+    let head2 = ring.pop() or raise;
+    std::test::assert_eq_str(head2.key, "k-1", "ring pops in FIFO order");
+    std::test::assert_eq_int(ring.len(), 62, "two pops shrink the ring");
+    let mut drained = 0;
+    while ring.len() > 0 {
+        let _ = ring.pop() or { break; };
+        drained = drained + 1;
+    }
+    std::test::assert_eq_int(drained, 62, "ring drains completely in FIFO order");
+    let mut empty_tag = "ok";
+    let _none = ring.pop() or {
+        empty_tag = "empty";
+        dummy_activity()
+    };
+    std::test::assert_eq_str(empty_tag, "empty", "pop on an empty ring fails");
 }

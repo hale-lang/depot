@@ -79,6 +79,35 @@ fn node_copy(e: NodeEntry) -> proto::AdminNodeInfo {
     };
 }
 
+// ── ActivityRing: bounded recent control-plane mutations (cap = 64) ───────────
+
+/// Fixed-capacity FIFO ring of the most recent control-plane mutations
+/// (`bucket_created`, `bucket_deleted`, `put`, `deleted`). Oldest entries fall
+/// out of the front once the ring is full, so the newest 64 mutations always
+/// survive; the monotonic `seq` and the lifetime total live on the router.
+@form(ring_buffer, cap = 64)
+locus ActivityRing {
+    capacity {
+        pool events of proto::ActivityEntry;
+    }
+}
+
+/// Fresh record for one activity entry: pushing a ring cell straight into the
+/// admin snapshot's `bounded[ActivityEntry; 64]` would alias the live ring
+/// (`hot-path copy` under `hale verify`), so every entry is copied field by
+/// field through this pure helper first.
+fn activity_copy(e: proto::ActivityEntry) -> proto::ActivityEntry {
+    return proto::ActivityEntry {
+        seq: e.seq,
+        kind: e.kind,
+        bucket: e.bucket,
+        key: e.key,
+        node_id: e.node_id,
+        size: e.size,
+        at: e.at,
+    };
+}
+
 // ── The router ────────────────────────────────────────────────────────────────
 
 @sealed
@@ -94,6 +123,11 @@ locus StorageRouter {
         auctioneer: placement::Auctioneer = placement::Auctioneer { };
         /// Winning nodes seen by this router (`node_id -> transfer_url`).
         directory: NodeDirectory = NodeDirectory { };
+        /// Bounded recent-activity ring (newest 64 mutations) for the admin plane.
+        activity: ActivityRing = ActivityRing { };
+        /// Lifetime count of recorded mutations (drives the admin `total` and the
+        /// monotonic `seq` stamped onto each `ActivityEntry`).
+        activity_seq: proto::ItemCount = 0;
         /// Static fallback node: used ONLY when auctions are disabled (no broker).
         node_id: String = "node-1";
         node_url: String = "http://127.0.0.1:8096";
@@ -294,6 +328,55 @@ locus StorageRouter {
 
     // ── Admin plane snapshot (read-only queries for `/admin/v1/*`) ─────────────
 
+    /// Record one control-plane mutation in the bounded activity ring: bump the
+    /// lifetime counter (also the entry's monotonic `seq`) and push a fresh
+    /// `proto::ActivityEntry`. When the 64-slot ring is full the oldest entry is
+    /// popped first, so the newest 64 mutations always survive while `seq` and
+    /// `total` keep counting across the wraparound.
+    @bounded_by(activity)
+    fn record_activity(
+        kind: String,
+        bucket: String,
+        key: String,
+        node_id: String,
+        size: proto::ByteCount
+    ) {
+        self.activity_seq = proto::ItemCount(Int(self.activity_seq) + 1) or clamp;
+        if self.activity.is_full() {
+            self.activity.pop() or discard;
+        }
+        let _ = self.activity.push(proto::ActivityEntry {
+            seq: self.activity_seq,
+            kind: kind,
+            bucket: bucket,
+            key: key,
+            node_id: node_id,
+            size: size,
+            at: std::time::current(),
+        });
+    }
+
+    /// Snapshot of the bounded recent-activity ring for `GET /admin/v1/activity`:
+    /// the ring's entries in FIFO (oldest-first) order plus the lifetime total of
+    /// mutations recorded so far. A `@form(ring_buffer)` has no iteration, so the
+    /// ring is drained into a local bounded list (copying each entry through the
+    /// pure `activity_copy` helper, keeping `hot-path copy` out of `hale verify`)
+    /// and pushed straight back in the same order — the ring is left untouched.
+    @bounded_by(activity)
+    fn recent_activity() -> proto::AdminActivityResp {
+        let mut out = proto::AdminActivityResp { total: self.activity_seq };
+        let mut keep: bounded[proto::ActivityEntry; 64] = [];
+        while self.activity.len() > 0 {
+            let e = self.activity.pop() or { break; };
+            keep.push(activity_copy(e)) or discard;
+            out.entries.push(activity_copy(e)) or discard;
+        }
+        for e in keep {
+            let _ = self.activity.push(activity_copy(e));
+        }
+        return out;
+    }
+
     /// Snapshot of the bounded node directory for `GET /admin/v1/nodes`: every
     /// remembered `(node_id, transfer_url, last_seen)` plus the live total.
     @bounded_by(directory)
@@ -331,7 +414,9 @@ locus StorageRouter {
     }
 
     fn create_bucket(req: proto::CreateBucket) -> proto::BucketConfig fallible(proto::DepotError) {
-        return self.catalog.create_bucket(req) or raise;
+        let cfg = self.catalog.create_bucket(req) or raise;
+        self.record_activity("bucket_created", cfg.name, "", self.node_id, 0KiB);
+        return cfg;
     }
 
     fn get_bucket(req: proto::BucketKey) -> proto::BucketConfig fallible(proto::DepotError) {
@@ -343,7 +428,9 @@ locus StorageRouter {
     }
 
     fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError) {
-        return self.catalog.delete_bucket(req) or raise;
+        self.catalog.delete_bucket(req) or raise;
+        self.record_activity("bucket_deleted", req.name, "", self.node_id, 0KiB);
+        return proto::Empty { };
     }
 
     /// Route keeps `{name}` (locked); the request record must therefore carry a
@@ -492,6 +579,7 @@ locus StorageRouter {
         self.catalog.record_put(meta) or raise;
         self.meta_cache.put(meta);
         self.commits_recorded = proto::ItemCount(Int(self.commits_recorded) + 1) or clamp;
+        self.record_activity("put", notice.bucket, notice.key, notice.node_id, notice.size);
         // Lateral publication: the router is the ONE publisher of ObjectChanged.
         proto::ObjectChanged <- proto::ObjectEvent {
             bucket: notice.bucket,
@@ -563,6 +651,7 @@ locus StorageRouter {
         let meta = self.catalog.get_object(req) or raise;
         self.catalog.record_delete(req.bucket, req.key) or raise;
         self.meta_cache.remove(meta.id) or discard;
+        self.record_activity("deleted", req.bucket, req.key, meta.node_id, meta.size);
         proto::ObjectChanged <- proto::ObjectEvent {
             bucket: req.bucket,
             key: req.key,
