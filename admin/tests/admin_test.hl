@@ -1,0 +1,197 @@
+// admin/tests/admin_test.hl — Layer 1 admin seed tests: the operator bearer
+// gate (dev open, exact match, wrong/missing refused), the static SPA resolver
+// (index, immutable assets, binary bytes with NULs, SPA fallback, traversal
+// 400, missing asset 404) and the Prometheus exposition. Silent stdout on pass.
+
+import ".." as admin;
+import "../../proto" as proto;
+
+/// Owns a unique temp UI directory and removes every file it wrote.
+locus UiDir {
+    params {
+        dir: String = "";
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.dir + "/assets/font.woff2") or discard;
+        std::io::fs::unlink(self.dir + "/assets/app.js") or discard;
+        std::io::fs::unlink(self.dir + "/index.html") or discard;
+    }
+}
+
+fn main() {
+    let pid = std::process::pid();
+    let dir = f"/tmp/depot-admin-ui-{pid}";
+    std::io::fs::mkdir(dir) or raise;
+    std::io::fs::mkdir(dir + "/assets") or raise;
+    let _guard = UiDir { dir: dir };
+
+    let index_html = "<html><body>depot admin</body></html>";
+    std::io::fs::write_file(dir + "/index.html", index_html) or raise;
+    std::io::fs::write_file(dir + "/assets/app.js", "console.log(\"depot\");") or raise;
+
+    // A binary font with an embedded NUL byte: it must survive the round-trip.
+    let font = std::bytes::concat(
+        std::bytes::from_string("wOF2"),
+        std::bytes::concat(std::bytes::from_int(0), std::bytes::from_string("tail")),
+    );
+    std::io::fs::write_bytes(dir + "/assets/font.woff2", font) or raise;
+
+    // ── OperatorBearer ───────────────────────────────────────────────────────
+    let open = admin::OperatorBearer { token: "", vault_cred: std::secret::Credential { } };
+    std::test::assert(!open.auth_required(), "dev mode needs no auth");
+    std::test::assert(open.authorized(""), "dev mode allows an empty header");
+    std::test::assert(open.authorized("Bearer anything"), "dev mode allows any bearer");
+
+    let gated = admin::OperatorBearer { token: "depot-op-token" };
+    std::test::assert(gated.auth_required(), "a configured token requires auth");
+    std::test::assert(
+        gated.authorized("Bearer depot-op-token"),
+        "exact bearer token is accepted",
+    );
+    std::test::assert(!gated.authorized("Bearer wrong-token"), "wrong token is refused");
+    std::test::assert(!gated.authorized(""), "missing header is refused");
+    std::test::assert(!gated.authorized("depot-op-token"), "unprefixed token is refused");
+    std::test::assert(!gated.authorized("Bearer "), "empty bearer is refused");
+    std::test::assert(!gated.authorized("Bearer depot-op-token-extra"), "extra suffix refused");
+
+    let p = gated.principal("depot-op-token");
+    std::test::assert_eq_str(p.name, "operator", "principal names the operator");
+    std::test::assert_eq_str(p.mode, "bearer", "principal mode is bearer");
+    std::test::assert(len(gated.refused()) > 0, "refusal message is non-empty");
+
+    // ── StaticUi: disabled ───────────────────────────────────────────────────
+    let off = admin::StaticUi { ui_dir: "" };
+    std::test::assert(!off.enabled(), "unset ui_dir is disabled");
+    std::test::assert_eq_int(off.resolve_file("/").status, 404, "disabled ui is 404");
+
+    // ── StaticUi: enabled ────────────────────────────────────────────────────
+    let ui = admin::StaticUi { ui_dir: dir };
+    std::test::assert(ui.enabled(), "a ui_dir enables the resolver");
+
+    std::test::assert_eq_str(
+        ui.safe_rel_path("/"),
+        "index.html",
+        "root maps to index.html",
+    );
+    std::test::assert_eq_str(
+        ui.safe_rel_path("/assets/app.js?v=2"),
+        "assets/app.js",
+        "query string is stripped",
+    );
+    std::test::assert_eq_str(ui.safe_rel_path("/../etc/passwd"), "", "traversal rejected");
+    std::test::assert_eq_str(ui.safe_rel_path("/a\\b"), "", "backslash rejected");
+    std::test::assert_eq_str(ui.safe_rel_path("/a//b"), "", "double slash rejected");
+
+    std::test::assert_eq_str(
+        ui.mime_for("index.html"),
+        "text/html; charset=utf-8",
+        "html mime",
+    );
+    std::test::assert_eq_str(
+        ui.mime_for("assets/app.js"),
+        "application/javascript; charset=utf-8",
+        "js mime",
+    );
+    std::test::assert_eq_str(ui.mime_for("assets/font.woff2"), "font/woff2", "woff2 mime");
+    std::test::assert_eq_str(ui.mime_for("blob.bin"), "application/octet-stream", "fallback mime");
+
+    // GET /
+    let root = ui.resolve_file("/");
+    std::test::assert(root.ok, "root resolves");
+    std::test::assert_eq_int(root.status, 200, "root is 200");
+    std::test::assert_eq_str(root.content_type, "text/html; charset=utf-8", "root content type");
+    std::test::assert_eq_str(root.cache_control, "no-cache", "html is no-cache");
+    std::test::assert_eq_str(
+        std::str::from_bytes(root.body),
+        index_html,
+        "root serves index.html",
+    );
+
+    // GET /assets/app.js — immutable caching
+    let js = ui.resolve_file("/assets/app.js");
+    std::test::assert(js.ok, "asset resolves");
+    std::test::assert_eq_int(js.status, 200, "asset is 200");
+    std::test::assert_eq_str(
+        js.cache_control,
+        "public, max-age=31536000, immutable",
+        "assets are immutable",
+    );
+    std::test::assert_eq_str(
+        std::str::from_bytes(js.body),
+        "console.log(\"depot\");",
+        "asset body matches",
+    );
+
+    // GET /assets/font.woff2 — binary bytes, NUL preserved
+    let f = ui.resolve_file("/assets/font.woff2");
+    std::test::assert(f.ok, "binary asset resolves");
+    std::test::assert_eq_int(f.status, 200, "binary asset is 200");
+    std::test::assert_eq_str(f.content_type, "font/woff2", "binary content type");
+    std::test::assert_eq_int(len(f.body), 9, "binary length preserved");
+    std::test::assert_eq_int(std::bytes::at(f.body, 4) or - 1, 0, "NUL byte preserved");
+    std::test::assert_eq_int(std::bytes::at(f.body, 0) or - 1, 119, "leading w preserved");
+    std::test::assert_eq_int(std::bytes::at(f.body, 8) or - 1, 108, "trailing l preserved");
+
+    // SPA fallback: /buckets/123 → index.html
+    let spa = ui.resolve_file("/buckets/123");
+    std::test::assert(spa.ok, "SPA route falls back");
+    std::test::assert_eq_int(spa.status, 200, "SPA route is 200");
+    std::test::assert_eq_str(spa.cache_control, "no-cache", "SPA fallback is no-cache");
+    std::test::assert_eq_str(
+        std::str::from_bytes(spa.body),
+        index_html,
+        "SPA route serves index.html",
+    );
+
+    // Traversal → 400
+    let bad = ui.resolve_file("/../etc/passwd");
+    std::test::assert(!bad.ok, "traversal is refused");
+    std::test::assert_eq_int(bad.status, 400, "traversal is 400");
+    let bad_bs = ui.resolve_file("/assets\\app.js");
+    std::test::assert_eq_int(bad_bs.status, 400, "backslash is 400");
+
+    // Missing asset → 404 (never an SPA fallback under /assets/)
+    let gone = ui.resolve_file("/assets/missing.js");
+    std::test::assert(!gone.ok, "missing asset is refused");
+    std::test::assert_eq_int(gone.status, 404, "missing asset is 404");
+
+    // Missing non-asset route with an extension → 404 (no fallback)
+    let missing_html = ui.resolve_file("/nope.html");
+    std::test::assert_eq_int(missing_html.status, 404, "missing .html is 404");
+
+    // API paths never fall back to the SPA shell
+    let api_path = ui.resolve_file("/api/nothing");
+    std::test::assert_eq_int(api_path.status, 404, "/api/ never falls back");
+
+    // ── DepotMetrics ─────────────────────────────────────────────────────────
+    let st = proto::AdminStatusResp {
+        buckets: 3,
+        objects: 7,
+        total_bytes: 12B,
+        tickets_minted: 5,
+        commits_recorded: 4,
+        auctions_run: 2,
+        known_nodes: 2,
+        auth_required: true,
+        ui_enabled: true,
+    };
+    let metrics = admin::DepotMetrics { };
+    let text = metrics.render(st);
+    std::test::assert(std::str::contains(text, "depot_buckets"), "buckets series present");
+    std::test::assert(std::str::contains(text, "depot_objects"), "objects series present");
+    std::test::assert(std::str::contains(text, "depot_total_bytes"), "total_bytes series present");
+    std::test::assert(
+        std::str::contains(text, "depot_auctions_run"),
+        "auctions_run series present",
+    );
+    std::test::assert(std::str::contains(text, "depot_known_nodes"), "known_nodes series present");
+    std::test::assert(
+        std::str::contains(text, "depot_tickets_minted"),
+        "tickets_minted series present",
+    );
+    std::test::assert(
+        std::str::contains(text, "depot_commits_recorded"),
+        "commits_recorded series present",
+    );
+}
