@@ -331,6 +331,118 @@ fn run_checks() fallible(CheckErr) {
         std::time::unix(second.last_seen) == std::time::unix(seen),
         "AdminNodesResp round-trips last_seen",
     );
+
+    // ── AdminActivityResp: the bounded recent-activity ring snapshot ───────────
+    run_activity_checks() or raise;
+}
+
+/// A recent-activity record for the admin activity ring tests.
+fn activity_entry(
+    seq: proto::ItemCount,
+    kind: String,
+    bucket: String,
+    key: String,
+    node_id: String,
+    size: proto::ByteCount,
+    at: Time
+) -> proto::ActivityEntry {
+    return proto::ActivityEntry {
+        seq: seq,
+        kind: kind,
+        bucket: bucket,
+        key: key,
+        node_id: node_id,
+        size: size,
+        at: at,
+    };
+}
+
+fn run_activity_checks() fallible(CheckErr) {
+    let at = std::time::current();
+
+    // An empty ring round-trips: zero entries and a zero total.
+    let mut none: bounded[proto::ActivityEntry; 64] = [];
+    let empty_resp = proto::AdminActivityResp { entries: none, total: 0 };
+    let empty_json = proto::AdminActivityResp::api_encode(empty_resp);
+    let empty_round = proto::AdminActivityResp::api_decode(empty_json) or raise;
+    std::test::assert_eq_int(empty_round.total, 0, "empty AdminActivityResp total");
+    std::test::assert_eq_int(empty_round.entries.count(), 0, "empty AdminActivityResp entries");
+
+    // All four mutation kinds round-trip with every field intact.
+    let mut entries: bounded[proto::ActivityEntry; 64] = [];
+    entries.push(activity_entry(1, "put", "logs", "2026/app.log", "node-1", 512B, at)) or raise;
+    entries.push(activity_entry(2, "deleted", "logs", "2026/old.log", "node-2", 64B, at)) or raise;
+    entries.push(activity_entry(3, "bucket_created", "logs", "", "node-1", 0KiB, at)) or raise;
+    entries.push(activity_entry(4, "bucket_deleted", "tmp", "", "node-2", 0KiB, at)) or raise;
+    let resp = proto::AdminActivityResp { entries: entries, total: 4 };
+    let activity_json = proto::AdminActivityResp::api_encode(resp);
+    let round = proto::AdminActivityResp::api_decode(activity_json) or raise;
+    std::test::assert_eq_int(round.total, 4, "AdminActivityResp round-trips total");
+    std::test::assert_eq_int(
+        round.entries.count(),
+        4,
+        "AdminActivityResp keeps all four entries",
+    );
+
+    let put = round.entries.at(0) or raise;
+    std::test::assert_eq_int(put.seq, 1, "ActivityEntry seq");
+    std::test::assert_eq_str(put.kind, "put", "ActivityEntry put kind");
+    std::test::assert_eq_str(put.bucket, "logs", "ActivityEntry put bucket");
+    std::test::assert_eq_str(put.key, "2026/app.log", "ActivityEntry put key");
+    std::test::assert_eq_str(put.node_id, "node-1", "ActivityEntry put node_id");
+    std::test::assert(put.size == 512B, "ActivityEntry round-trips size");
+    std::test::assert(
+        std::time::unix(put.at) == std::time::unix(at),
+        "ActivityEntry round-trips at",
+    );
+
+    let deleted = round.entries.at(1) or raise;
+    std::test::assert_eq_int(deleted.seq, 2, "ActivityEntry deleted seq");
+    std::test::assert_eq_str(deleted.kind, "deleted", "ActivityEntry deleted kind");
+    std::test::assert_eq_str(deleted.key, "2026/old.log", "ActivityEntry deleted key");
+    std::test::assert_eq_str(deleted.node_id, "node-2", "ActivityEntry deleted node_id");
+    std::test::assert(deleted.size == 64B, "ActivityEntry deleted size");
+
+    let created = round.entries.at(2) or raise;
+    std::test::assert_eq_int(created.seq, 3, "ActivityEntry bucket_created seq");
+    std::test::assert_eq_str(created.kind, "bucket_created", "ActivityEntry bucket_created kind");
+    std::test::assert_eq_str(created.bucket, "logs", "ActivityEntry bucket_created bucket");
+    std::test::assert(created.size == 0KiB, "ActivityEntry bucket_created zero size");
+
+    let dropped = round.entries.at(3) or raise;
+    std::test::assert_eq_int(dropped.seq, 4, "ActivityEntry bucket_deleted seq");
+    std::test::assert_eq_str(dropped.kind, "bucket_deleted", "ActivityEntry bucket_deleted kind");
+    std::test::assert_eq_str(dropped.bucket, "tmp", "ActivityEntry bucket_deleted bucket");
+    std::test::assert_eq_str(dropped.node_id, "node-2", "ActivityEntry bucket_deleted node_id");
+
+    // ── bounded cap: the snapshot holds at most 64 entries ─────────────────────
+    let mut many: bounded[proto::ActivityEntry; 64] = [];
+    for i in 0..64 {
+        many.push(
+            activity_entry(proto::ItemCount(i) or clamp, "put", "logs", "k", "node-1", 1B, at),
+        ) or raise;
+    }
+    std::test::assert_eq_int(many.count(), 64, "a full ring holds exactly 64 entries");
+    // The 65th push is refused by the bounded collection: the cap holds.
+    many.push(activity_entry(64, "put", "logs", "k", "node-1", 1B, at)) or discard;
+    std::test::assert_eq_int(many.count(), 64, "the 65th entry overflows the cap of 64");
+    let capped = proto::AdminActivityResp { entries: many, total: 65 };
+    let capped_json = proto::AdminActivityResp::api_encode(capped);
+    let capped_round = proto::AdminActivityResp::api_decode(capped_json) or raise;
+    std::test::assert_eq_int(
+        capped_round.entries.count(),
+        64,
+        "a capped snapshot encodes exactly 64 entries",
+    );
+    std::test::assert_eq_int(
+        capped_round.total,
+        65,
+        "total reports the true recorded count beyond the cap",
+    );
+    let oldest_kept = capped_round.entries.at(0) or raise;
+    std::test::assert_eq_int(oldest_kept.seq, 0, "first entry of the capped snapshot is seq 0");
+    let newest_kept = capped_round.entries.at(63) or raise;
+    std::test::assert_eq_int(newest_kept.seq, 63, "last entry of the capped snapshot is seq 63");
 }
 
 /// A bid for the scorer tests: `free` bytes free, `reserved` bytes already held

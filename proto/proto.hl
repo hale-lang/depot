@@ -261,6 +261,27 @@ type AdminStatusResp {
     ui_enabled: Bool `json:"ui_enabled"`;
 }
 
+/// One recent control-plane mutation as the operator admin plane records it:
+/// a monotonic sequence number, the mutation kind (`put` / `deleted` /
+/// `bucket_created` / `bucket_deleted`), the bucket and key it touched, the
+/// storage node involved, the object's byte size, and when it happened.
+type ActivityEntry {
+    seq: ItemCount `json:"seq"`;
+    kind: String `json:"kind"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    node_id: String `json:"node_id"`;
+    size: ByteCount `json:"size"`;
+    at: Time `json:"at"`;
+}
+
+/// `GET /admin/v1/activity`: the bounded recent-activity ring snapshot plus the
+/// total number of mutations recorded so far.
+type AdminActivityResp {
+    entries: bounded[ActivityEntry; 64] `json:"entries"`;
+    total: ItemCount `json:"total"`;
+}
+
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
 
 type DepotError = enum {
