@@ -48,10 +48,12 @@ locus IdemCache {
 // ── NodeDirectory: winning `node_id -> transfer_url`, keyed by node id ─────────
 
 /// One directory entry: the base URL a storage node advertised as its
-/// `transfer_url` when it won a placement auction.
+/// `transfer_url` when it won a placement auction, plus when the directory last
+/// heard from it (`last_seen`, refreshed on every `remember_node`).
 type NodeEntry {
     node_id: String `json:"node_id"`;
     transfer_url: String `json:"transfer_url"`;
+    last_seen: Time `json:"last_seen"`;
 }
 
 /// Bounded directory of every storage node the control plane has seen win an
@@ -63,6 +65,18 @@ locus NodeDirectory {
     capacity {
         pool entries of NodeEntry indexed_by node_id;
     }
+}
+
+/// Fresh record for a directory entry: pushing a map cell straight into the
+/// admin snapshot's `bounded[AdminNodeInfo; 64]` would alias the live directory
+/// (`hot-path copy` under `hale verify`), so every entry is copied field by
+/// field through this helper first.
+fn node_copy(e: NodeEntry) -> proto::AdminNodeInfo {
+    return proto::AdminNodeInfo {
+        node_id: e.node_id,
+        transfer_url: e.transfer_url,
+        last_seen: e.last_seen,
+    };
 }
 
 // ── The router ────────────────────────────────────────────────────────────────
@@ -206,7 +220,11 @@ locus StorageRouter {
         if len(node_id) == 0 || len(transfer_url) == 0 {
             return;
         }
-        self.directory.set(NodeEntry { node_id: node_id, transfer_url: transfer_url });
+        self.directory.set(NodeEntry {
+            node_id: node_id,
+            transfer_url: transfer_url,
+            last_seen: std::time::current(),
+        });
     }
 
     /// The base URL for a node: its remembered winning `transfer_url`, else the
@@ -271,6 +289,40 @@ locus StorageRouter {
             tickets_minted: self.tickets_minted,
             commits_recorded: self.commits_recorded,
             auctions_run: self.auctions_run,
+        };
+    }
+
+    // ── Admin plane snapshot (read-only queries for `/admin/v1/*`) ─────────────
+
+    /// Snapshot of the bounded node directory for `GET /admin/v1/nodes`: every
+    /// remembered `(node_id, transfer_url, last_seen)` plus the live total.
+    @bounded_by(directory)
+    fn list_nodes() -> proto::AdminNodesResp {
+        let mut out = proto::AdminNodesResp {
+            total: proto::ItemCount(self.directory.len()) or clamp,
+        };
+        for e in self.directory.entries {
+            out.nodes.push(node_copy(e)) or discard;
+        }
+        return out;
+    }
+
+    /// Dashboard summary for `GET /admin/v1/status`: catalog totals, the
+    /// ticket/commit/auction counters, the live node count and the two
+    /// gateway-level flags (whether a bearer token is required and whether a
+    /// static admin UI is served).
+    fn admin_status(auth_required: Bool, ui_enabled: Bool) -> proto::AdminStatusResp {
+        let counts = self.catalog.stats(proto::Empty { });
+        return proto::AdminStatusResp {
+            buckets: counts.buckets,
+            objects: counts.objects,
+            total_bytes: counts.total_bytes,
+            tickets_minted: self.tickets_minted,
+            commits_recorded: self.commits_recorded,
+            auctions_run: self.auctions_run,
+            known_nodes: proto::ItemCount(self.directory.len()) or clamp,
+            auth_required: auth_required,
+            ui_enabled: ui_enabled,
         };
     }
 

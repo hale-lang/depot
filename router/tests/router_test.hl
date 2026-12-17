@@ -496,7 +496,11 @@ fn main() {
 
     // ── NodeDirectory: a winning node's transfer_url drives commit + download ──
     let dir = router::NodeDirectory { };
-    dir.set(router::NodeEntry { node_id: "node-2", transfer_url: "http://127.0.0.1:8097" });
+    dir.set(router::NodeEntry {
+        node_id: "node-2",
+        transfer_url: "http://127.0.0.1:8097",
+        last_seen: std::time::current(),
+    });
     let multi = router::StorageRouter {
         catalog: catalog::BucketCatalog { data_file: cat_file },
         signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
@@ -645,5 +649,102 @@ fn main() {
         Int(auctioning.directory_len()),
         1,
         "a failed auction leaves only the static fallback in the directory",
+    );
+
+    // ── Admin plane snapshot: list_nodes + admin_status ───────────────────────
+    let snap = multi.list_nodes();
+    std::test::assert_eq_int(Int(snap.total), 2, "list_nodes total matches the directory");
+    std::test::assert_eq_int(snap.nodes.count(), 2, "list_nodes carries every directory entry");
+    let mut seen_node1 = false;
+    let mut seen_node2 = false;
+    for n in snap.nodes {
+        if n.node_id == "node-1" {
+            seen_node1 = true;
+            std::test::assert_eq_str(
+                n.transfer_url,
+                "http://127.0.0.1:8096",
+                "node-1 transfer_url in the admin snapshot",
+            );
+        }
+        if n.node_id == "node-2" {
+            seen_node2 = true;
+            std::test::assert_eq_str(
+                n.transfer_url,
+                "http://127.0.0.1:8097",
+                "node-2 transfer_url in the admin snapshot",
+            );
+        }
+        std::test::assert(
+            std::time::unix(n.last_seen) > 0,
+            "every admin snapshot entry carries a last_seen timestamp",
+        );
+    }
+    std::test::assert(seen_node1, "admin snapshot lists the static fallback node");
+    std::test::assert(seen_node2, "admin snapshot lists the winning node");
+
+    let st = multi.admin_status(true, true);
+    let mst2 = multi.stats(proto::Empty { });
+    std::test::assert_eq_str(st.service, "depot", "admin_status service name");
+    std::test::assert_eq_str(st.version, "2.2.0", "admin_status version");
+    std::test::assert_eq_int(
+        Int(st.buckets),
+        Int(mst2.buckets),
+        "admin_status buckets match stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.objects),
+        Int(mst2.objects),
+        "admin_status objects match stats",
+    );
+    std::test::assert(st.total_bytes == mst2.total_bytes, "admin_status total_bytes match stats");
+    std::test::assert_eq_int(
+        Int(st.tickets_minted),
+        Int(mst2.tickets_minted),
+        "admin_status tickets_minted matches stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.commits_recorded),
+        Int(mst2.commits_recorded),
+        "admin_status commits_recorded matches stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.auctions_run),
+        Int(mst2.auctions_run),
+        "admin_status auctions_run matches stats",
+    );
+    std::test::assert_eq_int(Int(st.known_nodes), 2, "admin_status known_nodes matches directory");
+    std::test::assert(st.auth_required, "admin_status reports auth_required true");
+    std::test::assert(st.ui_enabled, "admin_status reports ui_enabled true");
+
+    // Dev-open gateway: no operator token, no UI dir.
+    let dev = r.admin_status(false, false);
+    std::test::assert(!dev.auth_required, "dev-open gateway reports auth_required false");
+    std::test::assert(!dev.ui_enabled, "no UI dir reports ui_enabled false");
+    std::test::assert_eq_int(Int(dev.known_nodes), 1, "dev router knows only the fallback node");
+
+    // `last_seen` is refreshed whenever the directory entry is updated.
+    let mut seen_before = std::time::current();
+    for n in r.list_nodes().nodes {
+        if n.node_id == "node-1" {
+            seen_before = n.last_seen;
+        }
+    }
+    r.remember_node("node-1", "http://127.0.0.1:9000");
+    let mut seen_after = seen_before;
+    let mut url_after = "";
+    for n in r.list_nodes().nodes {
+        if n.node_id == "node-1" {
+            seen_after = n.last_seen;
+            url_after = n.transfer_url;
+        }
+    }
+    std::test::assert_eq_str(
+        url_after,
+        "http://127.0.0.1:9000",
+        "remember_node updates the remembered transfer_url",
+    );
+    std::test::assert(
+        std::time::unix(seen_after) >= std::time::unix(seen_before),
+        "remember_node refreshes last_seen",
     );
 }
