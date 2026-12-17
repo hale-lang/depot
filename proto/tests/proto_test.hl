@@ -210,6 +210,9 @@ fn run_checks() fallible(CheckErr) {
     // ── Placement auction winner scorer ────────────────────────────────────────
     run_auction_scorer_checks() or raise;
 
+    // ── RFC 9110 single byte-range parsing & If-None-Match ETag matching ───────
+    run_range_and_etag_checks();
+
     // ── Auction wire records: defaults and round-trip ──────────────────────────
     let req = proto::PlacementBidReq::api_decode(
         r#"{"auction_id":"a-1","bucket":"logs","key":"a","backend":"local","size":1024,"storage_class":"hot","reply_to":"_INBOX.x"}"#,
@@ -265,7 +268,7 @@ fn run_checks() fallible(CheckErr) {
     std::test::assert_eq_str(meta.node_id, "node-1", "ObjectMeta default node_id");
 
     // ── Admin plane wire records (`/admin/v1/*`) ──────────────────────────────
-    // AdminStatusResp carries the v2.2 defaults (`service` / `version`) and
+    // AdminStatusResp carries the pre-1.0 defaults (`service` / `version`) and
     // strong-unit counters; api_encode fills every field, api_decode reads it back.
     let status = proto::AdminStatusResp {
         buckets: 2,
@@ -281,7 +284,11 @@ fn run_checks() fallible(CheckErr) {
     let status_json = proto::AdminStatusResp::api_encode(status);
     let status_round = proto::AdminStatusResp::api_decode(status_json) or raise;
     std::test::assert_eq_str(status_round.service, "depot", "AdminStatusResp default service");
-    std::test::assert_eq_str(status_round.version, "2.2.0", "AdminStatusResp default version");
+    std::test::assert_eq_str(
+        status_round.version,
+        "0.3.0-dev",
+        "AdminStatusResp default version",
+    );
     std::test::assert_eq_int(status_round.buckets, 2, "AdminStatusResp round-trips buckets");
     std::test::assert_eq_int(status_round.objects, 7, "AdminStatusResp round-trips objects");
     std::test::assert(status_round.total_bytes == 5KiB, "AdminStatusResp round-trips total_bytes");
@@ -462,4 +469,221 @@ fn run_auction_scorer_checks() fallible(CheckErr) {
         "no eligible storage node bid",
         "ineligible bids fail BackendDown",
     );
+}
+
+/// Unwrap a `RangeParse::Ok` into its `(start, end)` pair; `(-1, -1)` for any
+/// other variant so a failed parse fails the assertion that follows.
+fn ok_range(r: proto::RangeParse) -> (Int, Int) {
+    return match r {
+        .Ok(br) -> (br.start, br.end),
+        _ -> (-1, -1),
+    };
+}
+
+fn range_is_absent(r: proto::RangeParse) -> Bool {
+    return match r {
+        .Absent -> true,
+        _ -> false,
+    };
+}
+
+fn range_is_unsatisfiable(r: proto::RangeParse) -> Bool {
+    return match r {
+        .Unsatisfiable -> true,
+        _ -> false,
+    };
+}
+
+fn range_is_invalid(r: proto::RangeParse) -> Bool {
+    return match r {
+        .Invalid -> true,
+        _ -> false,
+    };
+}
+
+fn run_range_and_etag_checks() {
+    // ── parse_byte_range: absent ────────────────────────────────────────────────
+    std::test::assert(range_is_absent(proto::parse_byte_range("", 10)), "empty header is Absent");
+    std::test::assert(
+        range_is_absent(proto::parse_byte_range("   ", 10)),
+        "blank header is Absent",
+    );
+
+    // ── parse_byte_range: Case A (`bytes=start-end`, inclusive) ────────────────
+    let a = ok_range(proto::parse_byte_range("bytes=0-4", 10));
+    std::test::assert_eq_int(a.0, 0, "bytes=0-4 start");
+    std::test::assert_eq_int(a.1, 4, "bytes=0-4 end");
+    let clamped = ok_range(proto::parse_byte_range("bytes=5-99", 10));
+    std::test::assert_eq_int(clamped.0, 5, "bytes=5-99 start");
+    std::test::assert_eq_int(clamped.1, 9, "bytes=5-99 end clamped to total-1");
+    let whole = ok_range(proto::parse_byte_range("bytes=0-9", 10));
+    std::test::assert_eq_int(whole.0, 0, "bytes=0-9 start");
+    std::test::assert_eq_int(whole.1, 9, "bytes=0-9 end");
+    let single = ok_range(proto::parse_byte_range("bytes=4-4", 10));
+    std::test::assert_eq_int(single.0, 4, "single-byte range start");
+    std::test::assert_eq_int(single.1, 4, "single-byte range end");
+    // Surrounding whitespace is trimmed; the unit is case-insensitive.
+    let spaced = ok_range(proto::parse_byte_range("  bytes=2-3  ", 10));
+    std::test::assert_eq_int(spaced.0, 2, "trimmed range start");
+    std::test::assert_eq_int(spaced.1, 3, "trimmed range end");
+    let upper = ok_range(proto::parse_byte_range("BYTES=1-2", 10));
+    std::test::assert_eq_int(upper.0, 1, "case-insensitive unit start");
+    std::test::assert_eq_int(upper.1, 2, "case-insensitive unit end");
+
+    // ── parse_byte_range: Case B (`bytes=start-`) ──────────────────────────────
+    let open = ok_range(proto::parse_byte_range("bytes=5-", 10));
+    std::test::assert_eq_int(open.0, 5, "bytes=5- start");
+    std::test::assert_eq_int(open.1, 9, "bytes=5- end is total-1");
+    let last = ok_range(proto::parse_byte_range("bytes=9-", 10));
+    std::test::assert_eq_int(last.0, 9, "bytes=9- last byte start");
+    std::test::assert_eq_int(last.1, 9, "bytes=9- last byte end");
+
+    // ── parse_byte_range: Case C (`bytes=-suffix`) ─────────────────────────────
+    let tail = ok_range(proto::parse_byte_range("bytes=-3", 10));
+    std::test::assert_eq_int(tail.0, 7, "bytes=-3 start is total-suffix");
+    std::test::assert_eq_int(tail.1, 9, "bytes=-3 end is total-1");
+    let big_suffix = ok_range(proto::parse_byte_range("bytes=-50", 10));
+    std::test::assert_eq_int(big_suffix.0, 0, "suffix >= total starts at 0");
+    std::test::assert_eq_int(big_suffix.1, 9, "suffix >= total ends at total-1");
+    let exact_suffix = ok_range(proto::parse_byte_range("bytes=-10", 10));
+    std::test::assert_eq_int(exact_suffix.0, 0, "suffix == total starts at 0");
+    std::test::assert_eq_int(exact_suffix.1, 9, "suffix == total ends at total-1");
+
+    // ── parse_byte_range: Unsatisfiable ────────────────────────────────────────
+    std::test::assert(
+        range_is_unsatisfiable(proto::parse_byte_range("bytes=10-", 10)),
+        "start at total is Unsatisfiable",
+    );
+    std::test::assert(
+        range_is_unsatisfiable(proto::parse_byte_range("bytes=10-20", 10)),
+        "start past total is Unsatisfiable",
+    );
+    std::test::assert(
+        range_is_unsatisfiable(proto::parse_byte_range("bytes=-0", 10)),
+        "zero suffix is Unsatisfiable",
+    );
+    std::test::assert(
+        range_is_unsatisfiable(proto::parse_byte_range("bytes=0-4", 0)),
+        "total=0 is Unsatisfiable",
+    );
+    std::test::assert(
+        range_is_unsatisfiable(proto::parse_byte_range("bytes=-3", 0)),
+        "total=0 with suffix is Unsatisfiable",
+    );
+
+    // ── parse_byte_range: Invalid ──────────────────────────────────────────────
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=5-2", 10)),
+        "inverted range is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=0-1,2-3", 10)),
+        "multi-range is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("items=0-4", 10)),
+        "other unit is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes", 10)),
+        "missing '=' is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=", 10)),
+        "empty spec is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=-", 10)),
+        "bare dash is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=abc-5", 10)),
+        "letters in start is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=1-abc", 10)),
+        "letters in end is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=-abc", 10)),
+        "letters in suffix is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=-5-5", 10)),
+        "two dashes is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=1 -2", 10)),
+        "space inside a bound is Invalid",
+    );
+    std::test::assert(
+        range_is_invalid(proto::parse_byte_range("bytes=+1-2", 10)),
+        "sign in a bound is Invalid",
+    );
+
+    // ── Content-Range formatting ────────────────────────────────────────────────
+    std::test::assert_eq_str(
+        proto::content_range_header(0, 4, 10),
+        "bytes 0-4/10",
+        "content_range_header satisfied range",
+    );
+    std::test::assert_eq_str(
+        proto::content_range_header(7, 9, 10),
+        "bytes 7-9/10",
+        "content_range_header suffix range",
+    );
+    std::test::assert_eq_str(
+        proto::content_range_unsatisfiable(10),
+        "bytes */10",
+        "content_range_unsatisfiable",
+    );
+
+    // ── etag_matches (`If-None-Match` against the object's sha256 ETag) ─────────
+    let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    std::test::assert(
+        proto::etag_matches("\"" + sha + "\"", sha),
+        "exact quoted ETag matches",
+    );
+    std::test::assert(
+        proto::etag_matches("W/\"" + sha + "\"", sha),
+        "weak ETag matches",
+    );
+    std::test::assert(proto::etag_matches("*", sha), "wildcard matches any sha");
+    std::test::assert(proto::etag_matches("  *  ", sha), "wildcard after trim matches");
+    std::test::assert(
+        proto::etag_matches("\"aaa\", \"" + sha + "\"", sha),
+        "comma-separated list matches the second item",
+    );
+    std::test::assert(
+        proto::etag_matches("\"aaa\", W/\"" + sha + "\"", sha),
+        "comma list with a weak item matches",
+    );
+    std::test::assert(
+        proto::etag_matches("\"" + sha + "\", \"bbb\"", sha),
+        "comma list matches the first item",
+    );
+    std::test::assert(
+        proto::etag_matches("   \"" + sha + "\"   ", sha),
+        "surrounding whitespace trimmed",
+    );
+    std::test::assert(
+        !proto::etag_matches("\"deadbeef\"", sha),
+        "mismatched ETag does not match",
+    );
+    std::test::assert(
+        !proto::etag_matches("\"aaa\", \"bbb\"", sha),
+        "list without the sha does not match",
+    );
+    std::test::assert(!proto::etag_matches("", sha), "empty header does not match");
+    std::test::assert(!proto::etag_matches("   ", sha), "blank header does not match");
+    std::test::assert(
+        !proto::etag_matches("\"\"", sha),
+        "empty quoted ETag does not match a non-empty sha",
+    );
+    std::test::assert(
+        !proto::etag_matches("\"" + sha + "\"", ""),
+        "empty sha never matches a bare ETag",
+    );
+    // The header value may also carry the digest unquoted.
+    std::test::assert(proto::etag_matches(sha, sha), "unquoted digest matches");
 }
