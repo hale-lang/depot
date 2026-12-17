@@ -30,13 +30,15 @@ path = "/"
 login = "operator-token"
 
 # Habitat draws this secret into the vault at graft (`hale dna secret show operator-token`).
-# Standalone runs accept an env var (e.g. `APP_OPERATOR_TOKEN`) or print a dev token at startup.
+# Standalone runs accept an env var (e.g. `APP_OPERATOR_TOKEN`) or run open in dev mode.
 [dna.secrets.operator-token]
 kind = "drawn"
-readers = ["gateway"]      # add "host.node" if per-host node installs also authenticate with it
+readers = ["gateway"]      # every listed binary must read `HALE_SECRET_OPERATOR_TOKEN`; `"host.<name>"` requires `[dna.host.<name>]`
 person = "read"
 ```
 
+- **Hale 0.47.0 manifest drift check:** `hale verify` checks that every binary named in `[dna.secrets.<name>].readers` actually reads `std::secret::Credential { vault: std::env::var("HALE_SECRET_<NAME>") }` in its code (upper-cased with `-` → `_`), and refuses `"host.<name>"` unless `[dna.host.<name>]` is declared in `hale.toml`.
+- **Header lookup gotcha:** `std::http::header(req, "Authorization")` takes the `std::http::Request` (or `Response`) struct directly — **never** `req.headers` (a `String` passes `hale check` but fails C codegen in `hale build`!).
 - **Live UI updates without polling (SSE):** Expose `GET /admin/v1/events` via `std::http::SseWriter` (see [rpc-mcp-and-streaming.md](rpc-mcp-and-streaming.md)) fed by your domain `topic`s. Read the stream in the browser with `fetch()` (NOT `EventSource`, which cannot send `Authorization: Bearer ...` headers!) and invalidate UI query caches when change events arrive.
 
 ---
@@ -85,7 +87,9 @@ fn serve_static(dir: String, req: std::http::Request) -> std::http::Response {
 }
 ```
 
-- **Placement note:** Because `serve_static` calls blocking `std::io::fs`, either route static asset reads through a plain `work`-pool helper or serve from a plain-pool `std::http::Server` so `hale verify` stays at `0 findings` (never call blocking `std::io::fs` directly on a `where async_io` pool!).
+- **Single-front placement idiom (`0 findings` under `hale verify`, verified in `voice/api` & `depot/gateway`):** When your `http::Rest` `fallback:` shares live domain state (`StorageRouter`, `OperatorBearer`, `StaticUi`) that calls blocking `std::io::fs`, you cannot alias a `work`-pool locus into an `edge` fallback (F.31 forbids cross-pool aliasing), nor place multiple loci alongside blocking calls on `edge where async_io` (`hale verify` warns about stalling sibling loci on `edge`'s single worker). Instead:
+  1. Wrap the domain receiver, `OperatorBearer`, `StaticUi`, `Fallback`, and `web: api::Exposure = api::serve(...)` inside **one** child locus (`GatewayFront` / `Front`), and place **only** `front: cooperative(pool = edge) where async_io;` in `main locus` (with background/NATS actors on `pinned;`). Because no sibling shares `edge`'s worker, `hale verify` passes with **0 findings**.
+  2. **Non-blocking `birth()` (`spec/api.md § Serving`):** No locus inside `GatewayFront` may run blocking `std::io::fs` inside `birth()`. Move snapshot/config loading from `birth()` to a lazy `ensure_loaded()` latch on first method call.
 
 ---
 

@@ -109,7 +109,7 @@ let resp = std::http::request(std::http::ClientRequest {
 
 let status = resp.status;
 let body_text = std::str::from_bytes(resp.body);
-let ct = std::http::header(resp.headers, "content-type");   // case-insensitive lookup
+let ct = std::http::header(resp, "content-type");           // takes Request or Response (NOT .headers String!)
 ```
 
 - **Placement:** Any locus calling `std::http::request` should be placed on `cooperative(pool = edge) where async_io;` (never mixed on a blocking-only pool if a sibling locus does blocking fs — keep network loci and blocking fs loci in separate pools).

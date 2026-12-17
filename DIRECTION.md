@@ -2,11 +2,11 @@
 
 Depot is a multi-host, tier-aware object storage system written in [Hale](https://hale-lang.org). It separates a stateless/metadata control plane (`gateway/`) from per-host storage capacity (`node/`), letting clients stream bytes directly to and from storage nodes using one-time HMAC-signed presigned transfer URLs.
 
-## Where Depot Stands (v2.1)
+## Where Depot Stands (v2.2)
 
-- **Control plane (`gateway/` + `router/` + `placement/` + `catalog/` + `tickets/`):** Owns bucket/object metadata, quotas, idempotency, atomic catalog snapshots, `std::secret::Signer`-backed one-time presigned transfer tickets, `placement::Auctioneer` scatter-gather NATS placement auctions, and `NodeDirectory` per-node download targeting. Holds zero storage drivers and makes zero outbound HTTP dials (proven by `policy/law.hl`).
+- **Control plane (`gateway/` + `router/` + `admin/` + `placement/` + `catalog/` + `tickets/`):** Owns bucket/object metadata, quotas, idempotency, lazy-loaded atomic catalog snapshots, `std::secret::Signer`-backed one-time presigned transfer tickets, `placement::Auctioneer` scatter-gather NATS placement auctions, `NodeDirectory` per-node download targeting with `last_seen`, operator bearer auth (`OperatorBearer`, standalone `DEPOT_OPERATOR_TOKEN` or Habitat `HALE_SECRET_OPERATOR_TOKEN`), single-origin binary-safe static SPA serving (`StaticUi` + `takeover_raw`), Prometheus `/metrics` (`DepotMetrics`), SSE `/admin/v1/events`, and `[dna]` / `[dna.ui.admin]` / `[dna.secrets.operator-token]` Habitat organism metadata. Holds zero storage drivers and makes zero outbound HTTP dials (proven by `policy/law.hl`).
 - **Per-host storage node (`node/` + `nodestore/` + `backends/`):** Owns vendor-neutral storage tiers (`local`, `mount` with `.depot-mounted` liveness law + same-mount atomic staging, `object` with AWS SigV4, plus open `Other(String)` catch-all), bounded `@form(hashmap)` `ReservationTable` tentative/awarded holds, pinned `NatsBidder` over vendored `hale-lang/pond/realtime/nats`, NUL-safe raw binary HTTP transfers (`req.body_bytes` / `takeover_raw`), signed `CommitNotice` receipts, and NATS `ObjectChanged`/`PlacementAward` consumption.
-- **Verified architecture:** Shared `policy/law.hl` constitution enforced across all entrypoints via `hale check --matrix .`, compile-time units (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`), `0` `hale verify` findings, `hale fleet check ./fleet` (1 gateway + 2 storage nodes over `NatsAdapter`), 7/7 per-seed tests, and 191/191 live 2-node Docker NATS E2E assertions (`smoke_e2e.sh`).
+- **Verified architecture:** Shared `policy/law.hl` constitution enforced across all entrypoints via `hale check --matrix .` (`8/8`), compile-time units (`ByteCount`, `ItemCount`, `PriorityLevel`, `Duration`, `Time`), `0` `hale verify` findings on both binaries, `hale fleet check ./fleet` (1 gateway + 2 storage nodes over `NatsAdapter`), **8/8 per-seed `hale test`**, and **232/232 live 2-node Docker NATS E2E assertions** (`smoke_e2e.sh`).
 
 ---
 
@@ -27,23 +27,17 @@ Single-machine local storage is just a filesystem; Depot's real target is multi-
   4. `ObjectMeta` records `node_id` and `node_url` (or resolves `node_id` -> `transfer_url`) so `GET /api/objects/{bucket}/{key}` mints a one-time `GET` URL straight to the holding node.
 - **Testing:** Deterministic broker-less unit tests via `nats::NatsFake` + live multi-node E2E (`smoke_e2e.sh` running NATS + 1 `gateway` + **2 live `node`s**, proving routing across heterogeneous backends/capacities, mount-down avoidance, reservation accounting, and delete propagation).
 
+### v2.2 — Admin Plane, Metrics & Habitat Organism Seam *(SHIPPED)*
+
+Made Depot a first-class standalone & `hale habitat`-ready service on a single origin (`127.0.0.1:8095`):
+
+- **Habitat manifest (`hale.toml` `[dna.*]`):** `[dna]` (`needs`/`brings`), `[dna.ui.admin]` (`label = "depot admin"`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`), and `[dna.secrets.operator-token]` (`kind = "drawn"`, `readers = ["gateway"]`, `person = "read"`), read via `std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") }` with standalone `DEPOT_OPERATOR_TOKEN` fallback (or open dev mode when neither is configured).
+- **Layer-1 `admin/` seed & router snapshots:** `@sealed OperatorBearer`, `@sealed StaticUi` (traversal `400`, `/assets/*` immutable caching, SPA fallback to `index.html`, binary-safe `takeover_raw` streaming for `.woff2`/NUL bytes), `@sealed DepotMetrics` (`std::metrics::Registry` Prometheus exposition), and `StorageRouter.list_nodes()` / `admin_status()` with `NodeDirectory.last_seen`.
+- **Single-front gateway (`GatewayFront`):** Serves `/healthz`, `/metrics`, bearer-gated `/admin/v1/{status,nodes,events}` (SSE `std::http::SseWriter`), and static SPA UI alongside `/api/*` with `0` `hale verify` findings and lazy non-blocking `BucketCatalog` snapshot loading (`ensure_loaded()`).
+
 ---
 
 ## Next Milestones
-
-### v2.2 — Admin Plane & Habitat Organism Seam
-
-Make Depot a first-class autonomous organism that works identically standalone or grafted into a `hale habitat` deployment (matching `voice`'s organism contract):
-
-- **Habitat manifest (`hale.toml` `[dna.*]`):**
-  - `[dna]`: `needs = ["memory", "nerves", "broker"]`, `brings = ["broker"]`.
-  - `[dna.ui.admin]`: registers Depot's admin console on the Habitat dashboard (`label = "depot admin"`, `service = "gateway"`, `path = "/"`, `login = "operator-token"`).
-  - `[dna.secrets.operator-token]` & `[dna.secrets.ticket-secret]`: drawn by the habitat at graft (`readers = ["gateway", "host.node"]`; `operator-token` `person = "read"` for `hale dna secret show operator-token`). Standalone runs accept `DEPOT_OPERATOR_TOKEN` / `DEPOT_TICKET_SECRET`.
-  - `[dna.host.node]`: per-host `depot-node` service installation for Linux (systemd) and macOS (launchd).
-- **Admin API & live event stream:**
-  - Protect `/admin/v1/*` with a `BearerSource` checking `operator-token` (keeping the compiler-enforced trust boundary at `gateway`).
-  - Expose `GET /admin/v1/events` (`std::http::SseWriter`) fed by `ObjectChanged` and placement auction outcomes so UIs stay live without polling.
-  - Serve built static SPA files from `DepotFallback` (`DEPOT_UI_DIR` / `--ui DIR`, single-origin at `/` with SPA fallback and immutable `/assets/*` caching) while preserving `edge_never_touches_secrets` and `edge_never_bypasses_router_to_catalog` in `policy/law.hl`.
 
 ### v2.3 — Admin UI (Built on the Hale UI Kit)
 
