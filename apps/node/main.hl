@@ -231,6 +231,7 @@ fn main() {
             gateway_url: gateway_url,
             public_url: public_url,
             capacity_bytes: capacity_bytes,
+            mp_dir: local_root + "/.multipart",
         },
         // The WHOLE literal, not just `url`: a partial child-locus literal takes
         // the child locus's own defaults for every unmentioned field, so leaving
