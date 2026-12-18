@@ -1,0 +1,1031 @@
+// router/tests/router_test.hl — control-plane StorageRouter tests (no ports, no
+// sockets, no storage drivers): bucket CRUD, upload-ticket minting, quota gate
+// BEFORE minting, idempotency Conflict, signed commit receipt verification +
+// expiry, MetaCache hit/invalidation, download-ticket minting, delete + 404,
+// exhaustive BackendKind dispatch (incl. Other(name) -> BackendDown), and the
+// control-plane-only DepotStats.
+
+import ".." as router;
+import "../../../proto" as proto;
+import "../../catalog" as catalog;
+import "../../tickets" as tickets;
+import "../../placement" as placement;
+
+locus TempGuard {
+    params {
+        key_file: String = "";
+        cat_file: String = "";
+        act_file: String = "";
+        wrap_file: String = "";
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.key_file) or discard;
+        std::io::fs::unlink(self.cat_file) or discard;
+        std::io::fs::unlink(self.cat_file + ".tmp") or discard;
+        std::io::fs::unlink(self.act_file) or discard;
+        std::io::fs::unlink(self.act_file + ".tmp") or discard;
+        std::io::fs::unlink(self.wrap_file) or discard;
+        std::io::fs::unlink(self.wrap_file + ".tmp") or discard;
+    }
+}
+
+/// Error tag of a DepotError variant (fallible assertions capture with `or { }`).
+fn tag_of(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(_) -> "not_found",
+        .Conflict(_) -> "conflict",
+        .Invalid(_) -> "invalid",
+        .QuotaExceeded(_) -> "quota_exceeded",
+        .BackendDown(_) -> "backend_down",
+        .Internal(_) -> "internal",
+    };
+}
+
+/// Message payload of a DepotError variant.
+fn msg_of(e: proto::DepotError) -> String {
+    return match e {
+        .NotFound(m) -> m,
+        .Conflict(m) -> m,
+        .Invalid(m) -> m,
+        .QuotaExceeded(m) -> m,
+        .BackendDown(m) -> m,
+        .Internal(m) -> m,
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible ObjectMeta call.
+fn dummy_meta() -> proto::ObjectMeta {
+    let now = std::time::current();
+    return proto::ObjectMeta {
+        id: "",
+        bucket: "",
+        key: "",
+        size: 0KiB,
+        sha256: "",
+        content_type: "",
+        backend: proto::BackendKind::Local,
+        node_id: "node-1",
+        created_at: now,
+        updated_at: now,
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible UploadTicketResp call.
+fn dummy_ticket() -> proto::UploadTicketResp {
+    return proto::UploadTicketResp {
+        ticket_id: "",
+        method: "",
+        upload_url: "",
+        node_id: "",
+        backend: proto::BackendKind::Local,
+        expires_at: std::time::current(),
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible `ring.pop()` call.
+fn dummy_activity() -> proto::ActivityEntry {
+    return proto::ActivityEntry {
+        seq: 0,
+        kind: "",
+        bucket: "",
+        key: "",
+        node_id: "",
+        size: 0KiB,
+        at: std::time::current(),
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible DownloadTicketResp call.
+fn dummy_download() -> proto::DownloadTicketResp {
+    return proto::DownloadTicketResp {
+        meta: dummy_meta(),
+        method: "",
+        download_url: "",
+        ticket_id: "",
+        node_id: "",
+        expires_at: std::time::current(),
+    };
+}
+
+/// Build a signed CommitNotice for `(bucket, key, size, payload)`.
+fn signed_notice(
+    signer: tickets::TicketSigner,
+    ticket_id: String,
+    bucket: String,
+    key: String,
+    payload: String,
+    content_type: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> proto::CommitNotice {
+    let sha = proto::sha256_hex(payload);
+    let size: proto::ByteCount = len(payload) * 1B;
+    let sig = signer.sign_commit(
+        ticket_id,
+        bucket,
+        key,
+        size,
+        sha,
+        content_type,
+        backend,
+        node_id,
+        exp_unix,
+    );
+    return proto::CommitNotice {
+        ticket_id: ticket_id,
+        bucket: bucket,
+        key: key,
+        size: size,
+        sha256: sha,
+        content_type: content_type,
+        backend: backend,
+        node_id: node_id,
+        exp_unix: exp_unix,
+        sig: sig,
+    };
+}
+
+fn main() {
+    let pid = std::process::pid();
+    let key_file = f"/tmp/depot-router-key-{pid}.txt";
+    let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
+    let act_cat = f"/tmp/depot-router-activity-{pid}.json";
+    let wrap_cat = f"/tmp/depot-router-activity-wrap-{pid}.json";
+    std::io::fs::write_file(key_file, "depot-router-test-key-0123456789") or raise;
+    let _guard = TempGuard {
+        key_file: key_file,
+        cat_file: cat_file,
+        act_file: act_cat,
+        wrap_file: wrap_cat,
+    };
+
+    let signer = tickets::TicketSigner {
+        signer: std::secret::Signer { key_file: key_file },
+    };
+
+    let r = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+
+    // ── Bucket control plane ──────────────────────────────────────────────────
+    let media = r.create_bucket(proto::CreateBucket {
+        name: "media",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1000B,
+    }) or raise;
+    std::test::assert_eq_str(media.name, "media", "created bucket name");
+    std::test::assert(media.used_bytes == 0KiB, "fresh bucket used_bytes");
+
+    // ── Upload ticket minting ─────────────────────────────────────────────────
+    let hello_sha = proto::sha256_hex("hello");
+    let ticket = r.request_upload(proto::UploadTicketReq {
+        bucket: "media",
+        key: "a.txt",
+        size: 5B,
+        sha256: hello_sha,
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(ticket.method, "PUT", "upload ticket method is PUT");
+    std::test::assert_eq_str(ticket.node_id, "node-1", "upload ticket targets the node");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(ticket.backend),
+        "local",
+        "upload ticket carries the bucket backend",
+    );
+    std::test::assert(
+        ticket.upload_url.starts_with("http://127.0.0.1:8096/u/" + ticket.ticket_id + "?"),
+        "upload URL points directly at the storage node",
+    );
+    std::test::assert(
+        std::str::contains(ticket.upload_url, "&key=a.txt"),
+        "upload URL carries the object key",
+    );
+    std::test::assert(
+        std::str::contains(ticket.upload_url, "&sha256=" + hello_sha),
+        "upload URL carries the sha256",
+    );
+    std::test::assert_eq_int(Int(r.tickets_minted_count()), 1, "one ticket minted");
+
+    // Invalid sha256 is rejected before minting anything.
+    let mut bad_sha_tag = "ok";
+    let _bad_sha = r.request_upload(proto::UploadTicketReq {
+        bucket: "media",
+        key: "bad.txt",
+        size: 5B,
+        sha256: "not-a-sha256",
+    }) or {
+        bad_sha_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(bad_sha_tag, "invalid", "malformed sha256 rejected");
+    std::test::assert_eq_int(Int(r.tickets_minted_count()), 1, "rejected upload minted no ticket");
+
+    // ── Signed commit receipt -> catalog + MetaCache + event ──────────────────
+    let now_unix = std::time::unix(std::time::current());
+    let notice = signed_notice(
+        signer,
+        ticket.ticket_id,
+        "media",
+        "a.txt",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        now_unix + 300,
+    );
+    let m1 = r.commit_upload(notice) or raise;
+    std::test::assert(m1.size == 5B, "committed size");
+    std::test::assert_eq_str(m1.sha256, hello_sha, "committed sha256");
+    std::test::assert_eq_str(m1.id, "media/a.txt", "canonical object id");
+    std::test::assert_eq_str(m1.node_id, "node-1", "committed node_id");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(m1.backend),
+        "local",
+        "committed backend",
+    );
+    std::test::assert_eq_int(Int(r.commits_recorded_count()), 1, "one commit recorded");
+
+    // Tampered commit receipt signature is rejected.
+    let mut bad_notice = notice;
+    bad_notice.sha256 = proto::sha256_hex("hellp");
+    let mut bad_sig_tag = "ok";
+    let _bad_commit = r.commit_upload(bad_notice) or {
+        bad_sig_tag = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(bad_sig_tag, "invalid", "tampered commit receipt rejected");
+    std::test::assert_eq_int(Int(r.commits_recorded_count()), 1, "rejected commit not recorded");
+
+    // Expired commit receipt (valid signature, past exp_unix) is rejected.
+    let expired_notice = signed_notice(
+        signer,
+        "up-expired",
+        "media",
+        "exp.txt",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        now_unix - 10,
+    );
+    let mut expired_tag = "ok";
+    let _expired_commit = r.commit_upload(expired_notice) or {
+        expired_tag = tag_of(err);
+        dummy_meta()
+    };
+    std::test::assert_eq_str(expired_tag, "invalid", "expired commit receipt rejected");
+
+    // ── Download ticket minting + MetaCache hit/miss ──────────────────────────
+    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "no misses before any read");
+    let dl1 = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(dl1.method, "GET", "download ticket method is GET");
+    std::test::assert_eq_str(dl1.node_id, "node-1", "download ticket targets the holding node");
+    std::test::assert(
+        dl1.download_url.starts_with("http://127.0.0.1:8096/d/" + dl1.ticket_id + "?"),
+        "download URL points directly at the storage node",
+    );
+    std::test::assert_eq_str(dl1.meta.sha256, hello_sha, "download ticket carries meta");
+    // The commit populated MetaCache, so this read was a hit.
+    std::test::assert_eq_int(Int(r.cache_hit_count()), 1, "read after commit hits MetaCache");
+    std::test::assert_eq_int(Int(r.cache_miss_count()), 0, "hit adds no miss");
+
+    // A fresh cold router reads through the catalog (miss) then hits.
+    let cold = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    let c1 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(c1.meta.sha256, hello_sha, "cold read reaches catalog");
+    std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "first read misses MetaCache");
+    std::test::assert_eq_int(Int(cold.cache_hit_count()), 0, "first read not a hit");
+    let c2 = cold.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    std::test::assert_eq_str(c2.meta.sha256, hello_sha, "second read body");
+    std::test::assert_eq_int(Int(cold.cache_hit_count()), 1, "second read hits MetaCache");
+    std::test::assert_eq_int(Int(cold.cache_miss_count()), 1, "second read adds no miss");
+
+    // ── Idempotency key: duplicate → Conflict ─────────────────────────────────
+    let idem = r.request_upload(proto::UploadTicketReq {
+        bucket: "media",
+        key: "b.txt",
+        size: 5B,
+        sha256: proto::sha256_hex("world"),
+        content_type: "text/plain",
+        idempotency_key: "idem-1",
+    }) or raise;
+    std::test::assert_eq_str(idem.method, "PUT", "idempotent upload ticket minted");
+    std::test::assert_eq_int(Int(r.idem_len()), 1, "one idempotency entry");
+    let mut dup_kind = "ok";
+    let _dup = r.request_upload(proto::UploadTicketReq {
+        bucket: "media",
+        key: "c.txt",
+        size: 5B,
+        sha256: proto::sha256_hex("again"),
+        content_type: "text/plain",
+        idempotency_key: "idem-1",
+    }) or {
+        dup_kind = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(dup_kind, "conflict", "duplicate idempotency key is a Conflict");
+    std::test::assert_eq_int(Int(r.idem_len()), 1, "rejected duplicate does not grow the cache");
+
+    // ── Quota gate BEFORE minting + overwrite delta math ─────────────────────
+    r.create_bucket(proto::CreateBucket {
+        name: "tiny",
+        storage_class: proto::StorageClass::Warm,
+        backend: proto::BackendKind::Local,
+        max_bytes: 10B,
+    }) or raise;
+    let t1 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 6B, sha256: proto::sha256_hex("123456"),
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(t1.method, "PUT", "tiny first ticket minted");
+    let tx = r.commit_upload(signed_notice(
+        signer, t1.ticket_id, "tiny", "x", "123456", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(tx.size == 6B, "tiny first commit size");
+    // A second 6B object would cross the 10B cap: refused BEFORE a ticket is minted.
+    let minted_before = Int(r.tickets_minted_count());
+    let mut over_kind = "ok";
+    let _over = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "y", size: 6B, sha256: proto::sha256_hex("abcdef"),
+        content_type: "text/plain",
+    }) or {
+        over_kind = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(over_kind, "quota_exceeded", "bucket quota enforced before minting");
+    std::test::assert_eq_int(
+        Int(r.tickets_minted_count()),
+        minted_before,
+        "rejected upload minted no ticket",
+    );
+    // Overwrite with a SMALLER body nets a negative delta and is allowed.
+    let t2 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 4B, sha256: proto::sha256_hex("1234"),
+        content_type: "text/plain",
+    }) or raise;
+    let shrink = r.commit_upload(signed_notice(
+        signer, t2.ticket_id, "tiny", "x", "1234", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(shrink.size == 4B, "overwrite commit size");
+    let tiny = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    std::test::assert(tiny.used_bytes == 4B, "overwrite nets delta (-2B)");
+    std::test::assert_eq_int(Int(tiny.object_count), 1, "overwrite does not add an object");
+    // Overwrite at a larger size stays within the cap (4B -> 9B).
+    let t3 = r.request_upload(proto::UploadTicketReq {
+        bucket: "tiny", key: "x", size: 9B, sha256: proto::sha256_hex("123456789"),
+        content_type: "text/plain",
+    }) or raise;
+    let grow = r.commit_upload(signed_notice(
+        signer, t3.ticket_id, "tiny", "x", "123456789", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+    std::test::assert(grow.size == 9B, "grown overwrite commit size");
+    let tiny2 = r.get_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    std::test::assert(tiny2.used_bytes == 9B, "grow nets delta (+5B)");
+
+    // ── Unknown backend name (.Other) → BackendDown carrying the name ─────────
+    r.create_bucket(proto::CreateBucket {
+        name: "future",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Other("azureblob"),
+        max_bytes: 4KiB,
+    }) or raise;
+    let mut unknown_kind = "ok";
+    let mut unknown_msg = "";
+    let _unknown = r.request_upload(proto::UploadTicketReq {
+        bucket: "future", key: "k.txt", size: 1B, sha256: proto::sha256_hex("x"),
+        content_type: "text/plain",
+    }) or {
+        unknown_kind = tag_of(err);
+        unknown_msg = msg_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(unknown_kind, "backend_down", "Other(azureblob) upload → BackendDown");
+    std::test::assert(
+        std::str::contains(unknown_msg, "azureblob"),
+        "BackendDown signal surfaces the unknown backend name",
+    );
+
+    // ── Control-plane stats ───────────────────────────────────────────────────
+    let st = r.stats(proto::Empty { });
+    std::test::assert_eq_int(Int(st.buckets), 3, "stats bucket count");
+    std::test::assert_eq_int(Int(st.objects), 2, "stats object count");
+    std::test::assert_eq_str(st.default_node_id, "node-1", "stats default_node_id");
+    std::test::assert_eq_str(
+        st.default_node_url,
+        "http://127.0.0.1:8096",
+        "stats default_node_url",
+    );
+    std::test::assert_eq_int(Int(st.commits_recorded), 4, "stats commits_recorded");
+    std::test::assert_eq_int(Int(st.tickets_minted), 6, "stats tickets_minted");
+
+    // ── list_objects (BucketKey adapter) + list_buckets ───────────────────────
+    let objs = r.list_objects(proto::BucketKey { name: "tiny" });
+    std::test::assert_eq_int(Int(objs.total), 1, "tiny has one object");
+    let all = r.list_buckets(proto::Empty { });
+    std::test::assert_eq_int(Int(all.total), 3, "list_buckets total");
+
+    // ── patch_bucket: cannot shrink below used_bytes ──────────────────────────
+    let mut patch_kind = "ok";
+    let _patched = r.patch_bucket(proto::PatchBucket {
+        name: "tiny",
+        max_bytes: 5B,
+    }) or {
+        patch_kind = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(patch_kind, "conflict", "shrink below used_bytes → Conflict");
+    let grown = r.patch_bucket(proto::PatchBucket {
+        name: "tiny",
+        max_bytes: 50B,
+    }) or raise;
+    std::test::assert(grown.max_bytes == 50B, "patch grew max_bytes");
+
+    // ── delete_bucket: non-empty → Conflict ───────────────────────────────────
+    let mut del_kind = "ok";
+    let _del = r.delete_bucket(proto::BucketKey { name: "tiny" }) or {
+        del_kind = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del_kind, "conflict", "non-empty bucket delete → Conflict");
+
+    // ── Delete + 404 + cache invalidation ─────────────────────────────────────
+    let misses_before = Int(r.cache_miss_count());
+    r.delete_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or raise;
+    let mut gone_kind = "ok";
+    let _gone = r.get_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
+        gone_kind = tag_of(err);
+        dummy_download()
+    };
+    std::test::assert_eq_str(gone_kind, "not_found", "deleted object → 404");
+    std::test::assert_eq_int(
+        Int(r.cache_miss_count()),
+        misses_before + 1,
+        "delete invalidated the MetaCache entry",
+    );
+    let mut del2_kind = "ok";
+    let _del2 = r.delete_object(proto::ObjectKeyReq { bucket: "media", key: "a.txt" }) or {
+        del2_kind = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del2_kind, "not_found", "second delete → 404");
+
+    // ── Emptied bucket can be deleted ─────────────────────────────────────────
+    r.delete_object(proto::ObjectKeyReq { bucket: "tiny", key: "x" }) or raise;
+    r.delete_bucket(proto::BucketKey { name: "tiny" }) or raise;
+    let mut missing_kind = "ok";
+    let _missing = r.get_bucket(proto::BucketKey { name: "tiny" }) or {
+        missing_kind = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(missing_kind, "not_found", "deleted bucket → 404");
+
+    // ── Placement fallback: static node_id / node_url while auctions are off ──
+    std::test::assert_eq_int(Int(r.auctions_run_count()), 0, "broker-less router ran no auction");
+    std::test::assert_eq_int(
+        Int(r.directory_len()),
+        1,
+        "directory is seeded with the static fallback node at birth",
+    );
+    std::test::assert_eq_str(
+        r.directory_url("node-1"),
+        "http://127.0.0.1:8096",
+        "directory resolves the static fallback node",
+    );
+    std::test::assert_eq_str(r.directory_url("node-9"), "", "unknown node has no directory entry");
+    std::test::assert_eq_str(
+        m1.node_url,
+        "http://127.0.0.1:8096",
+        "commit stamps node_url from the directory",
+    );
+
+    // ── NodeDirectory: a winning node's transfer_url drives commit + download ──
+    let dir = router::NodeDirectory { };
+    dir.set(router::NodeEntry {
+        node_id: "node-2",
+        transfer_url: "http://127.0.0.1:8097",
+        last_seen: std::time::current(),
+    });
+    let multi = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        directory: dir,
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    multi.create_bucket(proto::CreateBucket {
+        name: "multi",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    let nt = multi.request_upload(proto::UploadTicketReq {
+        bucket: "multi", key: "n.bin", size: 3B, sha256: proto::sha256_hex("abc"),
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(nt.node_id, "node-1", "broker-less upload targets the static node");
+    std::test::assert(
+        nt.upload_url.starts_with("http://127.0.0.1:8096/u/" + nt.ticket_id + "?"),
+        "broker-less upload URL targets the static node_url",
+    );
+    // A commit from the node the directory remembers resolves that node's URL.
+    let mn = multi.commit_upload(signed_notice(
+        signer, nt.ticket_id, "multi", "n.bin", "abc", "text/plain",
+        proto::BackendKind::Local, "node-2", now_unix + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        mn.node_url,
+        "http://127.0.0.1:8097",
+        "commit resolves node_url from the directory for a winning node",
+    );
+    let mdl = multi.get_object(proto::ObjectKeyReq { bucket: "multi", key: "n.bin" }) or raise;
+    std::test::assert(
+        mdl.download_url.starts_with("http://127.0.0.1:8097/d/" + mdl.ticket_id + "?"),
+        "download URL is minted against the node that holds the blob",
+    );
+    std::test::assert_eq_str(mdl.node_id, "node-2", "download ticket names the holding node");
+
+    // A commit from a node the directory has never seen falls back to node_url.
+    let nt2 = multi.request_upload(proto::UploadTicketReq {
+        bucket: "multi", key: "u.bin", size: 3B, sha256: proto::sha256_hex("xyz"),
+        content_type: "text/plain",
+    }) or raise;
+    let mu = multi.commit_upload(signed_notice(
+        signer, nt2.ticket_id, "multi", "u.bin", "xyz", "text/plain",
+        proto::BackendKind::Local, "node-unknown", now_unix + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        mu.node_url,
+        "http://127.0.0.1:8096",
+        "an unknown node falls back to the static node_url",
+    );
+    let mst = multi.stats(proto::Empty { });
+    std::test::assert_eq_int(Int(mst.auctions_run), 0, "stats.auctions_run is 0 without a broker");
+    std::test::assert_eq_int(
+        Int(multi.directory_len()),
+        2,
+        "directory holds the static fallback plus the winning node",
+    );
+
+    // ── Auction ordering: the quota gate runs BEFORE the auction ───────────────
+    // A bucket whose 1B cap is already spent by a committed object (set up through
+    // the broker-less router, then re-read by the auctioning router from the same
+    // catalog file).
+    multi.create_bucket(proto::CreateBucket {
+        name: "capped",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1B,
+    }) or raise;
+    let ct = multi.request_upload(proto::UploadTicketReq {
+        bucket: "capped", key: "one.bin", size: 1B, sha256: proto::sha256_hex("1"),
+        content_type: "text/plain",
+    }) or raise;
+    std::test::assert_eq_str(ct.node_id, "node-1", "broker-less upload targets the static node");
+    std::test::assert(
+        ct.upload_url.starts_with("http://127.0.0.1:8096/u/" + ct.ticket_id + "?"),
+        "broker-less upload URL targets the static node_url",
+    );
+    let _c = multi.commit_upload(signed_notice(
+        signer, ct.ticket_id, "capped", "one.bin", "1", "text/plain",
+        proto::BackendKind::Local, "node-1", now_unix + 300,
+    )) or raise;
+
+    // A broker URL that refuses the connection instantly: the auction fails
+    // BackendDown. A spent-quota upload must fail QuotaExceeded instead, proving
+    // the gate runs first and a doomed upload never dials a broker.
+    let auctioning = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        auctioneer: placement::Auctioneer { nats_url: "nats://127.0.0.1:1" },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    std::test::assert(
+        auctioning.auctioneer_enabled(),
+        "the auctioning router has a broker configured",
+    );
+    let minted_pre = Int(auctioning.tickets_minted_count());
+    let mut quota_tag = "ok";
+    let _q = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "capped", key: "two.bin", size: 1B, sha256: proto::sha256_hex("2"),
+        content_type: "text/plain",
+    }) or {
+        quota_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(
+        quota_tag,
+        "quota_exceeded",
+        "a spent quota fails before the (unreachable) auction is dialled",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.tickets_minted_count()),
+        minted_pre,
+        "a quota-refused upload mints no ticket",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.auctions_run_count()),
+        0,
+        "a quota-refused upload runs no auction",
+    );
+    // With a routable bucket and headroom, the unreachable broker fails
+    // BackendDown: no ticket is minted and no auction is counted as run.
+    let mut broker_tag = "ok";
+    let _b = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "media", key: "b.bin", size: 1B, sha256: proto::sha256_hex("b"),
+        content_type: "text/plain",
+    }) or {
+        broker_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(broker_tag, "backend_down", "unreachable broker → BackendDown");
+    std::test::assert_eq_int(
+        Int(auctioning.tickets_minted_count()),
+        minted_pre,
+        "a failed auction mints no ticket",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.auctions_run_count()),
+        0,
+        "a failed auction is not counted as run",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.directory_len()),
+        1,
+        "a failed auction leaves only the static fallback in the directory",
+    );
+
+    // ── Admin plane snapshot: list_nodes + admin_status ───────────────────────
+    let snap = multi.list_nodes();
+    std::test::assert_eq_int(Int(snap.total), 2, "list_nodes total matches the directory");
+    std::test::assert_eq_int(snap.nodes.count(), 2, "list_nodes carries every directory entry");
+    let mut seen_node1 = false;
+    let mut seen_node2 = false;
+    for n in snap.nodes {
+        if n.node_id == "node-1" {
+            seen_node1 = true;
+            std::test::assert_eq_str(
+                n.transfer_url,
+                "http://127.0.0.1:8096",
+                "node-1 transfer_url in the admin snapshot",
+            );
+        }
+        if n.node_id == "node-2" {
+            seen_node2 = true;
+            std::test::assert_eq_str(
+                n.transfer_url,
+                "http://127.0.0.1:8097",
+                "node-2 transfer_url in the admin snapshot",
+            );
+        }
+        std::test::assert(
+            std::time::unix(n.last_seen) > 0,
+            "every admin snapshot entry carries a last_seen timestamp",
+        );
+    }
+    std::test::assert(seen_node1, "admin snapshot lists the static fallback node");
+    std::test::assert(seen_node2, "admin snapshot lists the winning node");
+
+    let st = multi.admin_status(true, true);
+    let mst2 = multi.stats(proto::Empty { });
+    std::test::assert_eq_str(st.service, "depot", "admin_status service name");
+    std::test::assert_eq_str(st.version, "0.3.0-dev", "admin_status version");
+    std::test::assert_eq_int(
+        Int(st.buckets),
+        Int(mst2.buckets),
+        "admin_status buckets match stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.objects),
+        Int(mst2.objects),
+        "admin_status objects match stats",
+    );
+    std::test::assert(st.total_bytes == mst2.total_bytes, "admin_status total_bytes match stats");
+    std::test::assert_eq_int(
+        Int(st.tickets_minted),
+        Int(mst2.tickets_minted),
+        "admin_status tickets_minted matches stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.commits_recorded),
+        Int(mst2.commits_recorded),
+        "admin_status commits_recorded matches stats",
+    );
+    std::test::assert_eq_int(
+        Int(st.auctions_run),
+        Int(mst2.auctions_run),
+        "admin_status auctions_run matches stats",
+    );
+    std::test::assert_eq_int(Int(st.known_nodes), 2, "admin_status known_nodes matches directory");
+    std::test::assert(st.auth_required, "admin_status reports auth_required true");
+    std::test::assert(st.ui_enabled, "admin_status reports ui_enabled true");
+
+    // Dev-open gateway: no operator token, no UI dir.
+    let dev = r.admin_status(false, false);
+    std::test::assert(!dev.auth_required, "dev-open gateway reports auth_required false");
+    std::test::assert(!dev.ui_enabled, "no UI dir reports ui_enabled false");
+    std::test::assert_eq_int(Int(dev.known_nodes), 1, "dev router knows only the fallback node");
+
+    // `last_seen` is refreshed whenever the directory entry is updated.
+    let mut seen_before = std::time::current();
+    for n in r.list_nodes().nodes {
+        if n.node_id == "node-1" {
+            seen_before = n.last_seen;
+        }
+    }
+    r.remember_node("node-1", "http://127.0.0.1:9000");
+    let mut seen_after = seen_before;
+    let mut url_after = "";
+    for n in r.list_nodes().nodes {
+        if n.node_id == "node-1" {
+            seen_after = n.last_seen;
+            url_after = n.transfer_url;
+        }
+    }
+    std::test::assert_eq_str(
+        url_after,
+        "http://127.0.0.1:9000",
+        "remember_node updates the remembered transfer_url",
+    );
+    std::test::assert(
+        std::time::unix(seen_after) >= std::time::unix(seen_before),
+        "remember_node refreshes last_seen",
+    );
+
+    // ── ActivityRing: the bounded recent-activity ring for the admin plane ────
+    let act = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: act_cat },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    let fresh = act.recent_activity();
+    std::test::assert_eq_int(Int(fresh.total), 0, "fresh router records no activity");
+    std::test::assert_eq_int(fresh.entries.count(), 0, "fresh router activity ring is empty");
+
+    // 1) bucket_created
+    let logs = act.create_bucket(proto::CreateBucket {
+        name: "logs",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    std::test::assert_eq_str(logs.name, "logs", "activity bucket created");
+    // A rejected mutation records nothing (duplicate bucket → Conflict).
+    let mut dup_bucket_tag = "ok";
+    let _dup_bucket = act.create_bucket(proto::CreateBucket {
+        name: "logs",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or {
+        dup_bucket_tag = tag_of(err);
+        proto::BucketConfig {
+            name: "",
+            created_at: std::time::current(),
+            updated_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(dup_bucket_tag, "conflict", "duplicate bucket is a Conflict");
+
+    // 2) put (a committed upload)
+    let act_now = std::time::unix(std::time::current());
+    let act_ticket = act.request_upload(proto::UploadTicketReq {
+        bucket: "logs",
+        key: "2026/app.log",
+        size: 5B,
+        sha256: proto::sha256_hex("hello"),
+        content_type: "text/plain",
+    }) or raise;
+    let _act_put = act.commit_upload(signed_notice(
+        signer,
+        act_ticket.ticket_id,
+        "logs",
+        "2026/app.log",
+        "hello",
+        "text/plain",
+        proto::BackendKind::Local,
+        "node-1",
+        act_now + 300,
+    )) or raise;
+
+    // 3) deleted (a metadata delete)
+    act.delete_object(proto::ObjectKeyReq { bucket: "logs", key: "2026/app.log" }) or raise;
+    // A delete of a missing object records nothing (NotFound).
+    let mut missing_del_tag = "ok";
+    let _ = act.delete_object(proto::ObjectKeyReq { bucket: "logs", key: "gone.log" }) or {
+        missing_del_tag = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(missing_del_tag, "not_found", "deleting a missing object → 404");
+
+    // 4) bucket_deleted
+    act.delete_bucket(proto::BucketKey { name: "logs" }) or raise;
+    let mut missing_bucket_tag = "ok";
+    let _ = act.delete_bucket(proto::BucketKey { name: "logs" }) or {
+        missing_bucket_tag = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(
+        missing_bucket_tag,
+        "not_found",
+        "deleting a missing bucket → 404",
+    );
+
+    let snap_act = act.recent_activity();
+    std::test::assert_eq_int(Int(snap_act.total), 4, "four mutations recorded in total");
+    std::test::assert_eq_int(snap_act.entries.count(), 4, "ring holds all four mutations");
+    let e0 = snap_act.entries.at(0) or raise;
+    let e1 = snap_act.entries.at(1) or raise;
+    let e2 = snap_act.entries.at(2) or raise;
+    let e3 = snap_act.entries.at(3) or raise;
+    // Monotonic seq order 1..4, oldest first (FIFO ring order).
+    std::test::assert_eq_int(Int(e0.seq), 1, "first activity seq is 1");
+    std::test::assert_eq_int(Int(e1.seq), 2, "second activity seq is 2");
+    std::test::assert_eq_int(Int(e2.seq), 3, "third activity seq is 3");
+    std::test::assert_eq_int(Int(e3.seq), 4, "fourth activity seq is 4");
+    std::test::assert_eq_str(e0.kind, "bucket_created", "entry 0 kind is bucket_created");
+    std::test::assert_eq_str(e0.bucket, "logs", "bucket_created names the bucket");
+    std::test::assert_eq_str(e0.key, "", "bucket_created carries no key");
+    std::test::assert_eq_str(e0.node_id, "node-1", "bucket_created names the node");
+    std::test::assert(e0.size == 0KiB, "bucket_created carries zero size");
+    std::test::assert_eq_str(e1.kind, "put", "entry 1 kind is put");
+    std::test::assert_eq_str(e1.bucket, "logs", "put names the bucket");
+    std::test::assert_eq_str(e1.key, "2026/app.log", "put names the key");
+    std::test::assert_eq_str(e1.node_id, "node-1", "put names the node");
+    std::test::assert(e1.size == 5B, "put carries the object size");
+    std::test::assert_eq_str(e2.kind, "deleted", "entry 2 kind is deleted");
+    std::test::assert_eq_str(e2.bucket, "logs", "deleted names the bucket");
+    std::test::assert_eq_str(e2.key, "2026/app.log", "deleted names the key");
+    std::test::assert(e2.size == 5B, "deleted carries the object size");
+    std::test::assert_eq_str(e3.kind, "bucket_deleted", "entry 3 kind is bucket_deleted");
+    std::test::assert_eq_str(e3.bucket, "logs", "bucket_deleted names the bucket");
+    std::test::assert(e3.size == 0KiB, "bucket_deleted carries zero size");
+    for e in snap_act.entries {
+        std::test::assert(std::time::unix(e.at) > 0, "every activity entry carries `at`");
+    }
+    // Snapshotting is non-destructive: a second call sees the identical ring.
+    let snap_again = act.recent_activity();
+    std::test::assert_eq_int(Int(snap_again.total), 4, "second snapshot total unchanged");
+    std::test::assert_eq_int(snap_again.entries.count(), 4, "second snapshot keeps all entries");
+    let again0 = snap_again.entries.at(0) or raise;
+    std::test::assert_eq_int(Int(again0.seq), 1, "snapshot did not drain the ring");
+
+    // ── Cap-64 wraparound: 65 mutations leave the newest 64, seq 2..65 ────────
+    let wrap = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: wrap_cat },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    // One bucket (the snapshot's bucket list is bounded at 64, so the ring is
+    // driven by 64 committed puts instead of 65 buckets): the bucket_created
+    // entry is seq 1 and falls out of the ring once the 64 puts fill it.
+    wrap.create_bucket(proto::CreateBucket {
+        name: "wrap",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    let mut i = 0;
+    while i < 64 {
+        let _w = wrap.commit_upload(signed_notice(
+            signer,
+            f"up-{i}",
+            "wrap",
+            f"k-{i}",
+            "x",
+            "text/plain",
+            proto::BackendKind::Local,
+            "node-1",
+            now_unix + 300,
+        )) or raise;
+        i = i + 1;
+    }
+    let wrapped = wrap.recent_activity();
+    std::test::assert_eq_int(Int(wrapped.total), 65, "lifetime total keeps counting past cap");
+    std::test::assert_eq_int(wrapped.entries.count(), 64, "ring is bounded at 64 entries");
+    let w_first = wrapped.entries.at(0) or raise;
+    let w_last = wrapped.entries.at(63) or raise;
+    std::test::assert_eq_int(Int(w_first.seq), 2, "oldest surviving entry is seq 2");
+    std::test::assert_eq_str(w_first.kind, "put", "oldest surviving entry is a put");
+    std::test::assert_eq_str(w_first.key, "k-0", "oldest surviving key is k-0");
+    std::test::assert_eq_int(Int(w_last.seq), 65, "newest entry is seq 65");
+    std::test::assert_eq_str(w_last.key, "k-63", "newest key is k-63");
+    let mut prev_seq = 1;
+    let mut monotonic = true;
+    for e in wrapped.entries {
+        if Int(e.seq) != prev_seq + 1 {
+            monotonic = false;
+        }
+        prev_seq = Int(e.seq);
+    }
+    std::test::assert(monotonic, "surviving 64 entries carry strictly consecutive seqs 2..65");
+
+    // ── The main router's own ring recorded all four mutation kinds ───────────
+    let r_snap = r.recent_activity();
+    std::test::assert_eq_int(Int(r_snap.total), 10, "main router recorded ten mutations");
+    std::test::assert_eq_int(r_snap.entries.count(), 10, "main router ring holds all ten");
+    let mut seen_created = false;
+    let mut seen_put = false;
+    let mut seen_deleted = false;
+    let mut seen_bucket_deleted = false;
+    let mut last_seq = 0;
+    let mut seq_order = true;
+    for e in r_snap.entries {
+        if e.kind == "bucket_created" {
+            seen_created = true;
+        }
+        if e.kind == "put" {
+            seen_put = true;
+        }
+        if e.kind == "deleted" {
+            seen_deleted = true;
+        }
+        if e.kind == "bucket_deleted" {
+            seen_bucket_deleted = true;
+        }
+        if Int(e.seq) != last_seq + 1 {
+            seq_order = false;
+        }
+        last_seq = Int(e.seq);
+    }
+    std::test::assert(seen_created, "router activity recorded bucket_created");
+    std::test::assert(seen_put, "router activity recorded put");
+    std::test::assert(seen_deleted, "router activity recorded deleted");
+    std::test::assert(seen_bucket_deleted, "router activity recorded bucket_deleted");
+    std::test::assert(seq_order, "router activity seqs are consecutive from 1");
+
+    // ── The ring itself is a fixed-capacity FIFO (push -> Bool, pop FIFO) ─────
+    let ring = router::ActivityRing { };
+    let mut pushed = 0;
+    while pushed < 64 {
+        let ok = ring.push(proto::ActivityEntry {
+            seq: proto::ItemCount(pushed + 1) or clamp,
+            kind: "put",
+            bucket: "b",
+            key: f"k-{pushed}",
+            node_id: "node-1",
+            size: 1B,
+            at: std::time::current(),
+        });
+        if !ok {
+            break;
+        }
+        pushed = pushed + 1;
+    }
+    std::test::assert_eq_int(pushed, 64, "ring accepts exactly cap entries");
+    std::test::assert(ring.is_full(), "ring of 64 entries reports is_full");
+    std::test::assert_eq_int(ring.len(), 64, "ring length equals cap");
+    let refused = ring.push(proto::ActivityEntry {
+        seq: proto::ItemCount(65) or clamp,
+        kind: "put",
+        bucket: "b",
+        key: "k-64",
+        node_id: "node-1",
+        size: 1B,
+        at: std::time::current(),
+    });
+    std::test::assert(!refused, "push on a full ring returns false");
+    std::test::assert_eq_int(ring.len(), 64, "refused push does not grow the ring");
+    let head = ring.pop() or raise;
+    std::test::assert_eq_str(head.key, "k-0", "ring pops oldest first (FIFO)");
+    std::test::assert_eq_int(Int(head.seq), 1, "ring head keeps its seq");
+    let head2 = ring.pop() or raise;
+    std::test::assert_eq_str(head2.key, "k-1", "ring pops in FIFO order");
+    std::test::assert_eq_int(ring.len(), 62, "two pops shrink the ring");
+    let mut drained = 0;
+    while ring.len() > 0 {
+        let _ = ring.pop() or { break; };
+        drained = drained + 1;
+    }
+    std::test::assert_eq_int(drained, 62, "ring drains completely in FIFO order");
+    let mut empty_tag = "ok";
+    let _none = ring.pop() or {
+        empty_tag = "empty";
+        dummy_activity()
+    };
+    std::test::assert_eq_str(empty_tag, "empty", "pop on an empty ring fails");
+}

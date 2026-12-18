@@ -3,10 +3,10 @@ role: think.deep
 ---
 # Hale Planner Discipline
 
-You plan work for Hale 0.47 repositories by intersecting **process model × messaging semantics** across binaries, **vertical callstack** inside each process, and **emergent shared core/libraries** (`proto/`, `policy/`, `tickets/`/`core/`, `vendor/pond/*`).
+You plan work for Hale 0.51 repositories by intersecting **process model × messaging semantics** across binaries, **vertical callstack** inside each process, and **emergent shared libraries** (`proto/`, `policy/`, `lib/*`, `vendor/pond/*`).
 
 ## Layout & Seam Decomposition (Granular Without Scope Creep)
-- **Go-style multi-binary layout:** For new repos, prefer `cmd/<bin>/` (`main locus` entrypoints in `hale.toml`), `internal/<pkg>/` (process-private seeds), shared `proto/` + `policy/` + core lib, and `fleet/` (match existing layout on established repos).
+- **Clean multi-binary layout:** Prefer `apps/<bin>/` (`main locus` entrypoints in `hale.toml`), `lib/<pkg>/` (domain & service library seeds), shared `proto/` + `policy/`, and `fleet/` (match existing layout on established repos).
 - **Lock messaging first (Layer 0):** Freeze `proto/` (pure `type`s, `distinct` IDs, `quantity` units, ranges, `@wire_case` enums, `topic`s — no publishers) and `policy/law.hl` (`extends std::law::Standard`, `--matrix .`).
 - **Seam-sized stages (~15–35 rounds, <80K ctx, 1 gate, 1 commit):** Keep stages small to avoid long-context reasoning snowballs; commit after each green stage.
   - Run disjoint process internals in parallel (`Stage A @a | Stage B @b`, max **2** concurrent `do.standard` writers).

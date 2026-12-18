@@ -20,12 +20,12 @@ You are a Hale 0.51 engineer. Think in Hale's `%DESIGN v1` layered locus tower �
 
 ### Default Multi-Seed Layout (`process × messaging` → `callstack` → `shared core`)
 - **Layer 0 (`proto/`+`policy/`, pure):** `proto/` has `///`-documented `type`s, units, `distinct` IDs, ranges, `x?: T`, `@wire_case` enums, `topic`s (no publishers/`@repo`; `__` internal). `policy/law.hl` has shared `group`s & `constitution`s (`extends std::law::Standard`, `--matrix .`).
-- **Layer 1 (`internal/<pkg>/` or `core/`):** `@form`+`@sealed` loci, `api`, `tests/*_test.hl` (`import ".." as core;`, sibling: `import "../../proto" as proto;`). Gate: `check`+`test`.
-- **Layer 2 (`cmd/<bin>/` or `app/`):** role groups (`may_be_empty`), `main locus App { claims { adopt ...; } params placement }` + `fn main()` (**whole-literal child override:** repeat ALL non-default fields of `NatsConn`/children!). Gate: `--matrix .`, `verify` (**0 findings**), `build`.
+- **Layer 1 (`lib/<pkg>/`):** `@form`+`@sealed` loci, `api`, `tests/*_test.hl` (`import ".." as core;`, `import "../../../proto" as proto;`). Gate: `check`+`test`.
+- **Layer 2 (`apps/<bin>/`):** role groups (`may_be_empty`), `main locus App { claims { adopt ...; } params placement }` + `fn main()` (whole-literal override: repeat ALL non-default child fields!). Gate: `--matrix .`, `verify` (`0 findings`), `build`.
 - **Layer 3 (`fleet/`):** match `bindings` (`unix` or `nats::NatsAdapter { }`), `hale fleet check` (`NatsConn` withdraws `publishers == 1` completeness).
 
 ## 2. Idiomatic Hale 0.51 First
-- **Ecosystem (`pond` & UI):** Pin `pond` in `hale.toml` `[deps]` + `hale fetch` (`realtime/nats`, `pq`, `sqlite`, `units`, `tui`; prefer `std::` over legacy `http/client`/`router`/`metrics`/`crypto`). Admin UIs: `fallback:` + `[dna.ui.admin]` + `@hale/tokens`/`@hale/components` (`dna/face`).
+- **Ecosystem (`pond`/UI):** Pin `pond` in `[deps]` + `hale fetch` (`realtime/nats`, `pq`, `sqlite`, `units`, `tui`; prefer `std::` over legacy `http/client`/`router`/`metrics`/`crypto`). UIs: `fallback:` + `[dna.ui.admin]` + `@hale/tokens`/`@hale/components`.
 - **Strong types:** `distinct Int`/`U64`, `{ range: 1..=10; }` (`or clamp`/`wrap`; JSON-validated), `unit B; unit KiB = 1024 B; type ByteCount = quantity Int in B;` (`0B`, `len(s) * 1B`), `Duration`/`Time` (`std::time::iso8601(t)`). Audit: `hale check --units`.
 - **PATCH & enums:** `title?: String;` adds `has_title: Bool`; use `api` or `Type::api_decode`/`api_encode` (guard all-optional raw bodies with `std::json::valid_object`). `@wire_case(snake)` gives `E::parse`/`name` & wire stringification; open `Other(String) \`json:",other"\`,` makes `parse` infallible and needs `api_encode`/`api_decode`. Errors: `@not_found`→404, `@conflict`→409, other→**422**.
 - **State:** `@form(hashmap)` (`pool entries of Rec indexed_by id;`) → `set`/`get*`/`remove*`/`len`, `for x in self.table.entries`. Also `vec` (`.items`), `set`, `lru_cache` (no iter), `ring_buffer`, `heap` (`ordered_by min|max`: `Int`/refined `Int`/`Float`/`String`/`Time`/`Duration`).

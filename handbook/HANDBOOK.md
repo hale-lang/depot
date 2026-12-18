@@ -24,13 +24,13 @@ Hale is **not** "Go/Rust with `locus` instead of `struct`." Every idiomatic Hale
 ```
 
 ### Default Multi-Seed Architecture (`process × messaging` → `callstack` → `shared core`)
-Never drop `main locus` or `claims` just to make unit tests work — **split testable domain seeds from thin `main locus` entrypoints**. For new multi-binary repos, prefer a discoverable Go-style layout (`cmd/<bin>/` + `internal/<pkg>/` + shared `proto/`, `policy/`, core lib + `fleet/`):
+Never drop `main locus` or `claims` just to make unit tests work — **split testable domain seeds from thin `main locus` entrypoints**. For multi-binary repos, prefer a clean `apps/<bin>/` + `lib/<pkg>/` + shared `proto/`, `policy/`, and `fleet/` layout:
 
 | Layer | Seed | What lives here | Verified by |
 |---|---|---|---|
 | **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/` + `policy/` | `proto/`: pure `type`s, units (`ByteCount`, `Fee`), `distinct` IDs, `{ range: ... }`, `x?: T`, `@wire_case` enums, `topic`s (NO publishing loci!). `policy/law.hl`: shared `group`s & `constitution`s (`extends std::law::Standard`) | `hale check --units ./proto && hale doc --sigs ./proto` |
-| **1. Domain (`Σ`)** | `internal/<pkg>/` or `core/` | `@sealed` `@form` loci, `closure` invariants, `api` surface, `tests/*_test.hl` | `hale check ./core && hale test ./core` |
-| **2. Entrypoint (`main locus` `⊥`)** | `cmd/<bin>/` or `app/` | `import "../policy" as policy;`, local role groups (`may_be_empty` if omitted), `main locus App { claims { adopt ...; } params placement }`, whole-literal env injection in `fn main()` | `hale check --matrix . && hale verify ./app && hale build ./app` |
+| **1. Domain (`Σ`)** | `lib/<pkg>/` or `core/` | `@sealed` `@form` loci, `closure` invariants, `api` surface, `tests/*_test.hl` | `hale check ./lib/<pkg> && hale test ./lib/<pkg>` |
+| **2. Entrypoint (`main locus` `⊥`)** | `apps/<bin>/` or `app/` | `import "../../policy" as policy;`, local role groups (`may_be_empty` if omitted), `main locus App { claims { adopt ...; } params placement }`, whole-literal env injection in `fn main()` | `hale check --matrix . && hale verify ./apps/<bin> && hale build ./apps/<bin>` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` *(when >1 binary)* | `fleet locus` composing multiple entrypoints + cross-binary `bindings` & `claims` | `hale fleet check ./fleet` |
 
 *(Only use a single seed with plain `fn main()` for tiny throwaway scripts or when a task spec explicitly requires a single directory.)*

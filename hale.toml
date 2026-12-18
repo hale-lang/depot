@@ -9,7 +9,7 @@ no_base = true
 
 [environments.depot]
 constitution = "DepotBase"
-entrypoints = ["gateway", "node"]
+entrypoints = ["apps/gateway", "apps/node"]
 
 [environments.recipes]
 entrypoints = [

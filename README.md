@@ -9,9 +9,9 @@
    plane and independent storage-node binaries (the same way a unified model gateway wraps heterogeneous LLM
    backends behind one clean contract).
 2. **A long-term training, evaluation, and stress-testing ground for Hale coding models, prompts, and agent
-   harnesses** — a real 12-seed, 2-binary Hale workspace (an 8-seed unit-test matrix: `proto`, `tickets`,
-   `catalog`, `backends`, `placement`, `router`, `nodestore`, `admin`) with compiler-verified `claims`,
-   `hale verify` (`0 findings`), `hale fleet check`, and a 232-assertion live 2-node NATS E2E suite designed
+   harnesses** — a real 12-seed, 2-binary Hale workspace (an 8-seed unit-test matrix: `proto`, `lib/tickets`,
+   `lib/catalog`, `lib/backends`, `lib/placement`, `lib/router`, `lib/nodestore`, `lib/admin`) with compiler-verified `claims`,
+   `hale verify` (`0 findings`), `hale fleet check`, and a live 2-node NATS E2E suite designed
    to benchmark models, harvest language/handbook friction, and stress-test multi-agent workflows.
 
 ---
@@ -24,8 +24,8 @@ unmounted share ever trick a service into filling the host's root disk.
 
 `depot` establishes the Hale-native pattern for infrastructure storage services:
 
-- **Control plane and storage capacity are separate binaries.** The **gateway** (`gateway/`) owns bucket/object
-  metadata, quotas and ticket signing; the **storage node** (`node/`) owns the storage drivers and the blob bytes.
+- **Control plane and storage capacity are separate binaries.** The **gateway** (`apps/gateway/`) owns bucket/object
+  metadata, quotas and ticket signing; the **storage node** (`apps/node/`) owns the storage drivers and the blob bytes.
   The gateway never touches a blob and never dials HTTP outbound (`gateway_domain_never_dials_http`): clients
   upload and download **directly** against the node through one-time presigned URLs the gateway mints.
 - **One typed surface, three storage tiers:** `Local` (hot local disk), `Mount` (warm mounted share with mandatory
@@ -43,7 +43,7 @@ unmounted share ever trick a service into filling the host's root disk.
   direct coupling — and talk over the vendored `hale-lang/pond` `realtime/nats` transport
   (`nats::NatsConn` + `nats::NatsAdapter` bindings). With no `unix` socket, **gateway and nodes boot in any
   order** and nodes join or leave at will. The node subscribes to purge blobs and queue replication work; the
-  former `replicator/` seed is gone, its duties folded into `nodestore/`.
+  former `replicator/` seed is gone, its duties folded into `lib/nodestore/`.
 - **Placement auctions, not static routing:** `POST /api/uploads` scatters a `proto::PlacementBidReq`
   over NATS (`depot.placement.bid`) to every live node and gathers `proto::PlacementBid` replies on a fresh
   reply inbox for a short window; the pure scorer `proto::choose_winning_bid` picks the most available
@@ -53,7 +53,7 @@ unmounted share ever trick a service into filling the host's root disk.
   remembers each winning `node_id -> transfer_url`, so downloads always target the exact node holding the blob.
   With `DEPOT_NATS_URL` unset the auctioneer is disabled and the router keeps its static `node_id` / `node_url`
   fallback, which keeps broker-less unit tests green.
-- **One gateway origin, an operator plane, and a face for `hale habitat`:** the `admin/` seed adds three
+- **One gateway origin, an operator plane, and a face for `hale habitat`:** the `lib/admin/` seed adds three
   focused Layer-1 loci — `OperatorBearer` (exact `Authorization: Bearer <token>` gate), `StaticUi` (pure static
   file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text exposition) — wired into the
   gateway's single front (`GatewayFront`): `/healthz` (always open), `/metrics`, the bearer-gated
@@ -76,31 +76,31 @@ Layer 0 (pure Σ-proto)  proto/        Compile-time units (`ByteCount`), bounded
                         policy/       Shared architectural constitutions (`DepotBase extends std::law::Standard`
                                       -> `DepotGatewayLaw`, `DepotNodeLaw`) + shared `net_g`
 
-Layer 1 (domain Σ)      tickets/      @sealed TicketSigner (HMAC-SHA256 via `std::secret::Signer`),
+Layer 1 (domain Σ)      lib/tickets/  @sealed TicketSigner (HMAC-SHA256 via `std::secret::Signer`),
                                       @sealed TicketGate (signer + single-use UsedTickets LRU), RFC 3986
                                       upload/download URL builders, commit receipts
-                        catalog/      @sealed BucketCatalog (@form(hashmap) buckets & objects, @form(vec)
+                        lib/catalog/  @sealed BucketCatalog (@form(hashmap) buckets & objects, @form(vec)
                                       journal, `ByteCount` conservation closure, atomic save)
-                        backends/     @sealed LocalBackend, @sealed MountBackend (sentinel + .staging/),
+                        lib/backends/ @sealed LocalBackend, @sealed MountBackend (sentinel + .staging/),
                                       @sealed ObjectBackend (AWS SigV4 + `std::secret::Credential`);
                                       string AND binary (`put_bytes`/`get_bytes`) I/O
-                        placement/    @sealed Auctioneer — the NATS scatter-gather placement auction
+                        lib/placement/ @sealed Auctioneer — the NATS scatter-gather placement auction
                                       (`NatsClient` + `new_inbox()`, bounded 32-bid window, `bid_window_ms`),
                                       the ONE publisher of `proto::PlacementAward`
-                        router/       @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
+                        lib/router/   @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
                                       auctioneer, bounded `NodeDirectory` (node_id -> transfer_url),
                                       quota gate before mint, on_failure restart, bus publisher, api DepotApi)
-                        nodestore/    @sealed NodeEngine (three drivers, TicketGate, AuditRing ring buffer,
+                        lib/nodestore/ @sealed NodeEngine (three drivers, TicketGate, AuditRing ring buffer,
                                       ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                       PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
                                       /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
-                        admin/        @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
+                        lib/admin/    @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
                                       resolver, traversal-safe), @sealed DepotMetrics (Prometheus exposition)
 
-Layer 2 (binaries ⊥)    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:,
+Layer 2 (binaries ⊥)    apps/gateway/ main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:,
                                       one `GatewayFront` edge locus, nats::NatsAdapter bindings,
                                       127.0.0.1:8095, ZERO backends import)
-                        node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
+                        apps/node/    main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
                                       NodeHttp on 127.0.0.1:8096, pinned `NatsConn` + `NatsBidder`,
                                       nats::NatsAdapter bindings — boots in any order)
 
@@ -114,22 +114,22 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 |---|---|---|---|
 | `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, ticket + auction wire records, four `topic`s, `choose_winning_bid`, SHA-256 + canonical payloads | `hale check --units` · `hale test` |
 | `policy/` | 0 (`Law`) | `DepotBase extends std::law::Standard`, `DepotGatewayLaw`, `DepotNodeLaw`, shared `net_g` | `hale doc ./policy` · `hale check --matrix .` |
-| `tickets/` | 1 (`Σ`) | `@sealed`, `std::secret::Signer`, `@form(lru_cache)` single-use tickets, RFC 3986 URL builders | `hale check` · `hale test` |
-| `catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)`, `@form(vec)`, `ByteCount` `closure`, atomic JSON save | `hale check` · `hale test` |
-| `backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, binary `put_bytes`/`get_bytes`, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
-| `placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
-| `router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
-| `nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
-| `admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
-| `gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:` (`std::http::SseWriter` / `BodyWriter`, `takeover_raw`), one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
-| `node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, pinned `NatsConn` + `NatsBidder`, `nats::NatsAdapter` bindings | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `lib/tickets/` | 1 (`Σ`) | `@sealed`, `std::secret::Signer`, `@form(lru_cache)` single-use tickets, RFC 3986 URL builders | `hale check` · `hale test` |
+| `lib/catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)`, `@form(vec)`, `ByteCount` `closure`, atomic JSON save | `hale check` · `hale test` |
+| `lib/backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, binary `put_bytes`/`get_bytes`, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
+| `lib/placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
+| `lib/router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
+| `lib/nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
+| `lib/admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
+| `apps/gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:` (`std::http::SseWriter` / `BodyWriter`, `takeover_raw`), one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `apps/node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, pinned `NatsConn` + `NatsBidder`, `nats::NatsAdapter` bindings | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `nats::NatsAdapter` bindings, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
 ### Compiler-Proven Shared Constitution (`policy/law.hl`)
 
 Architectural laws are defined **once** in [`policy/law.hl`](./policy/law.hl) and bound to every binary entrypoint
 in [`hale.toml`](./hale.toml) (`[environments.depot]` enforces `DepotBase`, which extends `std::law::Standard`).
-Neither `gateway/main.hl` nor `node/main.hl` duplicates inline claims; inspect the rendered constitution straight
+Neither `apps/gateway/main.hl` nor `apps/node/main.hl` duplicates inline claims; inspect the rendered constitution straight
 from source with:
 
 ```sh
@@ -160,7 +160,7 @@ person = "read"
 ```
 
 `[dna.ui.admin]` points Habitat at the gateway's single origin (`/`), and `[dna.secrets.operator-token]` names the
-`gateway` as the one reader of the vault slot `HALE_SECRET_OPERATOR_TOKEN` — which `gateway/main.hl` reads
+`gateway` as the one reader of the vault slot `HALE_SECRET_OPERATOR_TOKEN` — which `apps/gateway/main.hl` reads
 directly into the `std::secret::Credential` that `admin::OperatorBearer` holds. With neither a standalone
 `DEPOT_OPERATOR_TOKEN` nor a Habitat vault secret configured, the admin plane stays in standalone dev mode
 (`auth_required: false`); once either is set, `/admin/v1/*` is bearer-gated.
@@ -168,7 +168,7 @@ directly into the `std::secret::Credential` that `admin::OperatorBearer` holds. 
 ### Vendored NATS Transport (`[deps] pond`)
 
 The cross-binary bus is **not** hand-rolled: `hale.toml` pins `pond` (`hale-lang/pond`, `realtime/nats`) and
-`hale fetch` writes `hale.lock` plus `vendor/pond/` (git-ignored). `placement/`, `gateway/`, `node/` and `fleet/`
+`hale fetch` writes `hale.lock` plus `vendor/pond/` (git-ignored). `lib/placement/`, `apps/gateway/`, `apps/node/` and `fleet/`
 import `vendor/pond/realtime/nats` for `nats::NatsClient` (the auctioneer's scatter-gather with `new_inbox()`),
 `nats::NatsConn` (the pinned connection that drains `NatsOutbound` and dispatches inbound subjects back onto the
 local bus) and `nats::NatsAdapter` (the transport binding in each `bindings { }` block). Unit tests use
@@ -190,26 +190,26 @@ hale check --units ./proto
 
 # 2. Typecheck & unit-test all Layer 0/1 seeds (silent stdout on pass; no broker needed)
 hale test ./proto
-hale test ./tickets
-hale test ./catalog
-hale test ./backends
-hale test ./placement
-hale test ./router
-hale test ./nodestore
-hale test ./admin
+hale test ./lib/tickets
+hale test ./lib/catalog
+hale test ./lib/backends
+hale test ./lib/placement
+hale test ./lib/router
+hale test ./lib/nodestore
+hale test ./lib/admin
 
 # 3. Strict architecture & law verification (MUST report 0 findings)
-hale verify ./gateway
-hale verify ./node
+hale verify ./apps/gateway
+hale verify ./apps/node
 
 # 4. Build native binaries
-hale build ./gateway
-hale build ./node
+hale build ./apps/gateway
+hale build ./apps/node
 
 # 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> nd-0, nd-1 over NATS)
 hale fleet check ./fleet
 
-# 6. Verify the Hale Agent Handbook (v3.6) recipes, units, matrix & hat token budgets
+# 6. Verify the Hale Agent Handbook (v3.7) recipes, units, matrix & hat token budgets
 sh handbook/verify_handbook.sh
 ```
 
@@ -234,7 +234,7 @@ DEPOT_NODE_ID=node-1 \
 DEPOT_NODE_URL=http://127.0.0.1:8096 \
 DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
 DEPOT_UI_DIR=/path/to/ui/dist \
-./gateway/gateway &
+./apps/gateway/gateway &
 
 # 4. Start a storage node (it bids in the placement auction and holds reservations)
 DEPOT_TICKET_SECRET="$SECRET" \
@@ -246,7 +246,7 @@ DEPOT_NODE_CAPACITY_BYTES=1073741824 \
 DEPOT_GATEWAY_URL=http://127.0.0.1:8095 \
 DEPOT_LOCAL_ROOT=/tmp/depot-local \
 DEPOT_MOUNT_DIR=/tmp/depot-mount \
-./node/node &
+./apps/node/node &
 ```
 
 Both binaries read `DEPOT_TICKET_SECRET` through `std::secret::Signer` — the same key signs and verifies the
@@ -336,7 +336,7 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 | `PUT /u/:ticket_id` | Redeem a one-time upload ticket (`403` bad sig, `410` expired/spent, `400` size/sha256 mismatch, `503` backend down, `200` committed `ObjectMeta`) |
 | `GET /d/:ticket_id` | Redeem a one-time download ticket (`403` bad sig, `410` expired/spent, `404` missing, `503` backend down, `500` sha mismatch, `200` raw bytes + `ETag: "<sha256>"`) |
 
-### Binary Backend API (`backends/`)
+### Binary Backend API (`lib/backends/`)
 
 Every driver exposes both a string API and a **binary-safe** pair for the node's transfer routes:
 
@@ -389,10 +389,10 @@ that stresses every hard dimension of autonomous software engineering at once:
 `depot` supports three repeatable benchmark tiers against the same objective oracle (`hale test` + `hale verify`
 `0 findings` + `hale fleet check` + `smoke_e2e.sh`):
 
-1. **Single-seed slice (10–25 min):** Keep `proto/` and `SEAMS.md` fixed; wipe `catalog/` (stateful `@form` +
-   `closure` + persistence) or `backends/` (FS + Mount + SigV4 crypto + secrets) and benchmark a single model/prompt.
-2. **Integration & law-proving slice (10–15 min):** Keep Layers 0–1 fixed; wipe `placement/`, `router/`,
-   `nodestore/`, `gateway/`, `node/`, and `fleet/` and measure how cleanly a model composes `main locus`,
+1. **Single-seed slice (10–25 min):** Keep `proto/` and `SEAMS.md` fixed; wipe `lib/catalog/` (stateful `@form` +
+   `closure` + persistence) or `lib/backends/` (FS + Mount + SigV4 crypto + secrets) and benchmark a single model/prompt.
+2. **Integration & law-proving slice (10–15 min):** Keep Layers 0–1 fixed; wipe `lib/placement/`, `lib/router/`,
+   `lib/nodestore/`, `apps/gateway/`, `apps/node/`, and `fleet/` and measure how cleanly a model composes `main locus`,
    `claims`, `placement`, and `fleet locus`.
 3. **Full clean-room team run (4 stages):** Start from [`SPEC.md`](./SPEC.md) alone in a fresh worktree and score
    wall time, total rounds, compile errors, `Toolchain::doc` lookups, seam defects, `hale verify` findings, and

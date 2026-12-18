@@ -37,8 +37,8 @@ set -u
 
 BIND="127.0.0.1:8095"
 BASE="http://$BIND"
-GW_BIN="./gateway/gateway"
-NODE_BIN="./node/node"
+GW_BIN="./apps/gateway/gateway"
+NODE_BIN="./apps/node/node"
 SECRET="depot-smoke-ticket-secret-0123456789"
 OP_TOKEN="depot-smoke-operator-token-012345"
 
@@ -166,7 +166,7 @@ printf 'Depot v2.2 live E2E smoke test (gateway + 2 nodes, NATS placement auctio
 
 for b in "$GW_BIN" "$NODE_BIN"; do
   if [ ! -x "$b" ]; then
-    printf 'FATAL: %s missing — run `hale build ./gateway` / `hale build ./node` first\n' "$b"
+    printf 'FATAL: %s missing — run `hale build ./apps/gateway` / `hale build ./apps/node` first\n' "$b"
     exit 2
   fi
 done

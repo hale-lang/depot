@@ -1,0 +1,317 @@
+// tickets/tests/tickets_test.hl — shared TicketSigner tests: round-trip, tamper
+// rejection on every signed field, bad-hex rejection, expiry helper, RFC 3986 URL
+// encoding, and unconfigured fail-closed behavior. Silent stdout on pass.
+
+import ".." as tickets;
+import "../../../proto" as proto;
+
+locus KeyGuard {
+    params {
+        file: String = "";
+    }
+
+    dissolve() {
+        std::io::fs::unlink(self.file) or discard;
+    }
+}
+
+fn main() {
+    let pid = std::process::pid();
+    let key_file = f"/tmp/depot-tickets-key-{pid}.txt";
+    std::io::fs::write_file(key_file, "depot-test-ticket-key-0123456789") or raise;
+    let _guard = KeyGuard { file: key_file };
+
+    let signer = tickets::TicketSigner {
+        signer: std::secret::Signer { key_file: key_file },
+    };
+    std::test::assert(signer.ready(), "key_file signer is ready");
+
+    let sha = proto::sha256_hex("hello");
+    std::test::assert(proto::validate_sha256_hex(sha), "valid sha256 hex accepted");
+
+    // ── Upload ticket round-trip ─────────────────────────────────────────────
+    let tid = "t-upload-1";
+    let bucket = "media";
+    let key = "docs/report.txt";
+    let size: proto::ByteCount = 5B;
+    let ctype = "text/plain";
+    let backend = proto::BackendKind::Local;
+    let node_id = "node-1";
+    let exp = std::time::unix(std::time::current()) + 300;
+
+    let sig = signer.sign_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp);
+    std::test::assert_eq_int(len(sig), 64, "upload signature is 64 hex chars");
+    std::test::assert(
+        signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, sig),
+        "upload ticket round-trips",
+    );
+
+    // Tamper EVERY signed field: verification must reject each one.
+    std::test::assert(
+        !signer.verify_upload("t-other", bucket, key, size, sha, ctype, backend, node_id, exp, sig),
+        "tampered ticket_id rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, "other", key, size, sha, ctype, backend, node_id, exp, sig),
+        "tampered bucket rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(
+            tid,
+            bucket,
+            "docs/other.txt",
+            size,
+            sha,
+            ctype,
+            backend,
+            node_id,
+            exp,
+            sig,
+        ),
+        "tampered key rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, 6B, sha, ctype, backend, node_id, exp, sig),
+        "tampered size rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(
+            tid, bucket, key, size, proto::sha256_hex("hellp"), ctype, backend, node_id, exp, sig,
+        ),
+        "tampered sha256 rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, "text/html", backend, node_id, exp, sig),
+        "tampered content_type rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(
+            tid,
+            bucket,
+            key,
+            size,
+            sha,
+            ctype,
+            proto::BackendKind::Mount,
+            node_id,
+            exp,
+            sig,
+        ),
+        "tampered backend rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, "node-2", exp, sig),
+        "tampered node_id rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp + 1, sig),
+        "tampered exp rejected",
+    );
+
+    // Bad-hex rejection: wrong length, non-hex digits, empty.
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, ""),
+        "empty sig rejected",
+    );
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, sig + "0"),
+        "over-long sig rejected",
+    );
+    let bad_hex = std::str::repeat("z", 64);
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, bad_hex),
+        "non-hex 64-char sig rejected",
+    );
+    let mut flipped = sig[0..63];
+    flipped += if sig[63..64] == "0" { "1" } else { "0" };
+    std::test::assert(
+        !signer.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, flipped),
+        "one-nibble-flipped sig rejected",
+    );
+
+    // ── Download ticket round-trip + tamper ──────────────────────────────────
+    let dtid = "t-download-1";
+    let dsig = signer.sign_download(dtid, bucket, key, sha, backend, node_id, exp);
+    std::test::assert_eq_int(len(dsig), 64, "download signature is 64 hex chars");
+    std::test::assert(
+        signer.verify_download(dtid, bucket, key, sha, backend, node_id, exp, dsig),
+        "download ticket round-trips",
+    );
+    std::test::assert(
+        !signer.verify_download(dtid, bucket, "docs/report.txt2", sha, backend, node_id, exp, dsig),
+        "download tampered key rejected",
+    );
+    std::test::assert(
+        !signer.verify_download(dtid, bucket, key, sha, backend, "node-2", exp, dsig),
+        "download tampered node rejected",
+    );
+    std::test::assert(
+        !signer.verify_download(dtid, bucket, key, sha, backend, node_id, exp + 5, dsig),
+        "download tampered exp rejected",
+    );
+
+    // ── Commit receipt round-trip + tamper ───────────────────────────────────
+    let csig = signer.sign_commit(tid, bucket, key, size, sha, ctype, backend, node_id, exp);
+    let notice = proto::CommitNotice {
+        ticket_id: tid,
+        bucket: bucket,
+        key: key,
+        size: size,
+        sha256: sha,
+        content_type: ctype,
+        backend: backend,
+        node_id: node_id,
+        exp_unix: exp,
+        sig: csig,
+    };
+    std::test::assert(signer.verify_commit(notice), "commit receipt verifies");
+    let mut bad_notice = notice;
+    bad_notice.sig = dsig;
+    std::test::assert(!signer.verify_commit(bad_notice), "commit with download sig rejected");
+    let mut bad_notice2 = notice;
+    bad_notice2.size = 6B;
+    std::test::assert(!signer.verify_commit(bad_notice2), "tampered commit size rejected");
+
+    // ── Expiry helper ────────────────────────────────────────────────────────
+    let now_unix = std::time::unix(std::time::current());
+    std::test::assert(tickets::expired(now_unix - 1), "past exp is expired");
+    std::test::assert(!tickets::expired(now_unix + 300), "future exp is not expired");
+
+    // ── RFC 3986 URL encoding + URL builders ─────────────────────────────────
+    std::test::assert_eq_str(
+        proto::url_encode_query("docs/report.txt"),
+        "docs%2Freport.txt",
+        "slash encodes to %2F",
+    );
+    std::test::assert_eq_str(
+        proto::url_encode_query("a b+c&d=e"),
+        "a%20b%2Bc%26d%3De",
+        "space/plus/ampersand/equals encode",
+    );
+    std::test::assert_eq_str(
+        proto::url_encode_query("AZaz09-._~"),
+        "AZaz09-._~",
+        "unreserved set is unchanged",
+    );
+
+    let url = signer.upload_url(
+        "http://127.0.0.1:8096/",
+        tid,
+        bucket,
+        key,
+        size,
+        sha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        sig,
+    );
+    std::test::assert(
+        url.starts_with("http://127.0.0.1:8096/u/" + tid + "?"),
+        "upload URL uses /u/<ticket_id>",
+    );
+    std::test::assert(
+        std::str::contains(url, "&key=docs%2Freport.txt"),
+        "upload URL query-encodes the key",
+    );
+    std::test::assert(std::str::contains(url, "&sig=" + sig), "upload URL carries sig");
+
+    let durl = signer.download_url(
+        "http://127.0.0.1:8096",
+        dtid,
+        bucket,
+        key,
+        sha,
+        backend,
+        node_id,
+        exp,
+        dsig,
+    );
+    std::test::assert(
+        durl.starts_with("http://127.0.0.1:8096/d/" + dtid + "?"),
+        "download URL uses /d/<ticket_id>",
+    );
+
+    // ── TicketGate: accept, expiry reject, double-redemption reject ─────────
+    let gate = tickets::TicketGate {
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+    };
+    let fresh_exp = std::time::unix(std::time::current()) + 300;
+    let fresh_sig = signer.sign_upload(
+        "t-fresh", bucket, key, size, sha, ctype, backend, node_id, fresh_exp,
+    );
+    let v1 = gate.check_upload(
+        "t-fresh", bucket, key, size, sha, ctype, backend, node_id, fresh_exp, fresh_sig,
+    );
+    let v1_name = match v1 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(v1_name, "accepted", "fresh ticket accepted");
+    std::test::assert(gate.consume("t-fresh"), "first consume succeeds");
+    std::test::assert_eq_int(Int(gate.spent_count()), 1, "spent cache grew by one");
+    let v2 = gate.check_upload(
+        "t-fresh", bucket, key, size, sha, ctype, backend, node_id, fresh_exp, fresh_sig,
+    );
+    let v2_name = match v2 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(v2_name, "already_spent", "replayed ticket refused");
+    std::test::assert(!gate.consume("t-fresh"), "second consume returns false");
+
+    // Expired ticket: valid HMAC but past its expiry instant.
+    let old_exp = std::time::unix(std::time::current()) - 5;
+    let old_sig = signer.sign_upload(
+        "t-old", bucket, key, size, sha, ctype, backend, node_id, old_exp,
+    );
+    let v3 = gate.check_upload(
+        "t-old", bucket, key, size, sha, ctype, backend, node_id, old_exp, old_sig,
+    );
+    let v3_name = match v3 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(v3_name, "expired", "expired ticket refused");
+    std::test::assert(gate.consume("t-old"), "unused expired ticket never consumed by check");
+
+    // Download ticket through the gate: accept, then replay refused.
+    let dg_exp = std::time::unix(std::time::current()) + 300;
+    let dg_sig = signer.sign_download("t-dl", bucket, key, sha, backend, node_id, dg_exp);
+    let d1 = gate.check_download("t-dl", bucket, key, sha, backend, node_id, dg_exp, dg_sig);
+    let d1_name = match d1 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(d1_name, "accepted", "fresh download ticket accepted");
+    std::test::assert(gate.consume("t-dl"), "download consume succeeds");
+    let d2 = gate.check_download("t-dl", bucket, key, sha, backend, node_id, dg_exp, dg_sig);
+    let d2_name = match d2 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(d2_name, "already_spent", "download replay refused");
+
+    // ── Unconfigured fail-closed ─────────────────────────────────────────────
+    let unset = tickets::TicketSigner {
+        signer: std::secret::Signer { env_var: "DEPOT_TICKET_SECRET_DEFINITELY_UNSET" },
+    };
+    std::test::assert(!unset.ready(), "unset env signer is not ready");
+    std::test::assert_eq_str(unset.sign_hex("anything"), "", "unset signer signs nothing");
+    std::test::assert(!unset.verify_hex("anything", sig), "unset signer verifies nothing");
+    std::test::assert(
+        !unset.verify_upload(tid, bucket, key, size, sha, ctype, backend, node_id, exp, sig),
+        "unset signer rejects upload ticket",
+    );
+}

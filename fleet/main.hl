@@ -5,8 +5,8 @@
 // exactly one ObjectChanged publisher fleet-wide, exactly one PlacementAward
 // publisher (the gateway's auctioneer), and every storage node consumes both.
 
-import "../gateway" as gateway;
-import "../node" as node;
+import "../apps/gateway" as gateway;
+import "../apps/node" as node;
 import "../proto" as proto;
 import "../vendor/pond/realtime/nats" as nats;
 

@@ -1,8 +1,8 @@
 .wand/
 vendor/
 *.log
-gateway/gateway
-node/node
+apps/gateway/gateway
+apps/node/node
 .hale/
 bench/pinned/
 bench/work/
