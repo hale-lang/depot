@@ -36,6 +36,25 @@ hale doc --stdlib --json split     # structured JSON output for tools/scripts
 - One `hale doc --stdlib` query gives you every exact function name, parameter type, return type, fallibility, and effect class in <100ms.
 - You can also run `hale doc ./server` to inspect docs for any local seed.
 
+## 1.5 Writing Idiomatic `///` Docs & Self-Documenting Schemas
+
+Treat `///` doc comments as part of the public contract — `hale doc`, `hale doc --sigs`, `hale api export`, and `hale describe` read them directly from source so humans, downstream consumers, and agents never have to guess field meanings or read prose README tables that drift:
+
+- **Document public surfaces with `///`:** Attach `///` comments to every public `type`, record field, `enum` + variant, `locus`, `params` field, `fn`, `api` surface, `topic`, `group`, and `constitution`.
+- **Isolate config & wire schemas in a pure seed:** For JSON `--config` records, protocol types, or public data models, keep the `type`/`enum` definitions in a dedicated pure seed (e.g., `proto/` or `config/`), document every field and default with `///`, and use typed `@wire_case(snake)` enums instead of undocumented bare `String`s. Then `hale doc ./config` (full prose) and `hale doc --sigs ./config` (compact signature header) serve as the single, compiler-checked reference.
+  ```hale
+  /// How a query's output is delivered before a turn.
+  @wire_case(snake)
+  type QueryInto = enum {
+      /// Interpolate output into `{name}` in the hat prompt.
+      Prompt,
+      /// Stage files in the workspace at `dest`; `{name}` gets only a short receipt.
+      Workspace,
+  };
+  ```
+- **Keep internal helpers off the public outline (`__`):** Because Hale has no `pub`/`private` keyword, prefix package-internal helpers or types with `__` when you want `hale doc --sigs` to omit them and keep the public header tight.
+- **No orphaned `///` comments:** `hale verify` fails on any `///` not immediately attached to a declaration — use plain `//` for file headers, section banners, and inline implementation notes.
+
 ## 2. Toolchain Hands (Always Prefer Typed Hands Over Shell!)
 
 | Goal | Typed Hand | Notes |

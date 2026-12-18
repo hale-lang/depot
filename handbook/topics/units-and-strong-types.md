@@ -47,7 +47,7 @@ fn example(data: String) {
 ```
 
 ### Critical Unit & Quantity Rules (Compiler-Verified on Hale 0.45)
-1. **The `0B` / `0b` lexer trap:** Hale's lexer parses `0B` and `0b...` as binary integer prefixes (`lex error: empty digits in numeric literal`). **Spell zero bytes as `0KiB`** (or `0 * 1B`), never `0B` or `0byte`! Non-zero literals (`1B`, `10B`, `4KiB`, `100MiB`) and `-7B` all lex cleanly.
+1. **Zero unit literals (`0B` / `0byte`):** Since Hale `0.50.0`, `0b`/`0B` starts a binary integer literal only when followed by `0`, `1`, or `_`, so **`0B`** and **`0byte`** lex cleanly as zero bytes (alongside `0KiB`, `1B`, `100MiB`, and `-7B`).
 2. **No space in expression literals:** Write `4KiB`, `100MiB`, `250ms` with no space in expressions; whitespace is optional only in declarations (`unit KiB = 1024 B;`).
 3. **Never shadow builtin type names:** `Bytes` is the binary buffer primitive, so name your byte quantity `ByteCount` (not `Bytes`).
 4. **Cross-seed unit literals:** When Layer-0 `proto/` declares `unit B; unit KiB = 1024 B; unit MiB = 1024 KiB;`, any importing seed can write `0KiB`, `10B`, `100MiB`, and `len(data) * 1B` directly without qualifying the unit suffix. Use `proto::WholeKiB(sz) or floor` to cast through an imported boundary/redenominated type.
@@ -79,7 +79,7 @@ type SeqNo         = distinct Int { range: 0..65536; } // distinct + bounded!
 - **Collections & HTTP compatibility (Hale 0.45):**
   - `@form(hashmap)` `indexed_by id` accepts `distinct Int` (`CardId`, `JobId`) directly.
   - `http::Rest` route params (`GET /api/cards/{id}`) bind `distinct Int` fields directly.
-  - **`@form(heap)` `ordered_by` limitation:** Currently accepts only `Int`, `Float`, `String`, `Time`, or `Duration` (not a `range` or `distinct Int`). Use native **`Duration`** (e.g. `target_delay: Duration` — `100ms` hot vs `10s` cold) or **`Time`** for priority/deadline heaps!
+  - **`@form(heap)` `ordered_by` keys (`0.50.0+`):** Accepts `Int`, refined `Int` (`Int { range: ... }`, `distinct Int`, `quantity Int in ...`), `Float`, `String`, `Time`, or `Duration` (signed comparison; `U64`-based keys are not orderable).
 
 ## 4. Auditing Every Unit & Narrowing in CI (`hale check --units`)
 

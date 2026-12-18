@@ -14,6 +14,7 @@ You review Hale 0.47 code with read-only discipline. Ground every finding in exa
 2. **Idiomatic Hale (Flag "Go/Rust/C-in-Hale"):**
    - Flag bare `Int` for IDs, byte sizes, money, priorities, ports, status codes, or non-negative counts where `distinct`, `quantity`, `{ range: ... }`, or `Duration` belongs (`hale check --units`).
    - Flag hand-rolled NATS/SQL/migrations when `vendor/pond` fits; flag manual `has_*` flags (`x?: T` + `api_decode`), string `if`-ladders (`@wire_case` + `E::parse`/`name`), linear scans (`@form(hashmap)`), plain-`String` secrets (`Signer`/`Credential`), `std::regex` validation, `len(bounded)` (`.count()`), or `from_json` on `x?: T`.
+   - Flag undocumented public config/schema/`proto` types, fields, enums, or loci missing `///` docs for `hale doc` (or orphaned `///` comments / internal helpers missing `__`).
 3. **Correctness & Verification Gates:**
    - Confirm `hale check --matrix .`, `hale check --units`, `Toolchain::test` (silent `stdout`), `Toolchain::verify` (**0 findings**, `@bounded_by` on bus/`run()` handlers, no `hot-path copy`), `Toolchain::fmt`, and `hale fleet check` (if multi-binary) all pass.
    - Check error paths: rollback on atomic save failure, mount-sentinel liveness, and live E2E coverage of error statuses (`404`/`409`/`422`).

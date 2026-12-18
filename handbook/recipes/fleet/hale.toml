@@ -1,9 +1,6 @@
 [project]
 name = "platform-fleet-recipe"
 
-[dna]
-needs = []
-
 [claims]
 base = "PlatformBase"
 

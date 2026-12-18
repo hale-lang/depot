@@ -8,7 +8,7 @@ unit B;
 unit KiB = 1024 B;
 unit MiB = 1024 KiB;
 
-/// Exact payload byte count (`quantity Int in B`; note `0KiB` for zero since `0B` is binary prefix).
+/// Exact payload byte count (`quantity Int in B`).
 type ByteCount = quantity Int in B;
 
 /// Standard HTTP response status code (`fits in: u16`).

@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.6 · Hale 0.47.0)
+# Hale Agent Handbook (v3.7 · Hale 0.51.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -42,7 +42,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 | If you're about to write… | Reach for this in Hale instead | Read node |
 |---|---|---|
 | One monolithic `fn main()` or laws in `.md` prose | **`policy/law.hl` shared `constitution` + `hale.toml` `--matrix` + `@sealed` + `claims { adopt ...; }`** | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
-| Bare `Int` for IDs, sizes, money, priorities, counts, ports | **`distinct Int`/`U64`**, **`quantity Int in B`** (`100MiB`, `0KiB`), **`Int { range: 1..=10; }`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
+| Bare `Int` for IDs, sizes, money, priorities, counts, ports | **`distinct Int`/`U64`**, **`quantity Int in B`** (`100MiB`, `0B`), **`Int { range: 1..=10; }`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
 | Manual `is_route` + 405 + JSON error escaping | **`api` surface + `http::Rest`** (`at "PATCH /api/x/{id}"`, `status:`, `@not_found`, `fallback:`) | [topics/http-and-api.md](topics/http-and-api.md) |
 | Custom WebSocket / SSE / MCP / Unix-RPC / DB repo glue | **`@repo(T)`**, mounted **`ws::Hub`**, **`std::http::SseWriter`**, **`mcp::Rpc`**, **`unix::Rpc`** | [topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md) |
 | Sibling components calling each other directly | **`topic` + `bus { publish; subscribe; }`** (`Topic <- ev;`) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
@@ -57,12 +57,13 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 | Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
 | `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
 | Shell `for`-loops or grepping `proto/` / `vendor/pond/*` | **`hale doc --sigs <dir>`** (`0.47.0+`) & **`Toolchain::doc`** (`hale doc --sigs --stdlib std::<ns>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
+| Hand-maintained README config/API tables that drift | **Pure schema seed + `///` on `type`/`enum`/fields/`locus`/`api`** (`__` for internal helpers) → live **`hale doc`** / **`hale api export`** | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
 
 ---
 
 ## 3. Top 16 Instant-Fail Gotchas
 
-1. **Field defaults BEFORE tags & `0B` lexer trap:** `max_bytes: ByteCount = 100MiB \`json:"max_bytes"\`;` — never tag before default. Never write `0B` or `0byte` (lexes as binary prefix `0b`/`0B`!) — spell zero bytes as **`0KiB`** (or `0 * 1B`).
+1. **Field defaults BEFORE tags:** `max_bytes: ByteCount = 100MiB \`json:"max_bytes"\`;` — never tag before default. (`0B`/`0byte` lex cleanly since Hale `0.50.0`.)
 2. **`bounded[T; N]` takes NO default** (starts empty) and uses **`xs.count()`** (NOT `len(xs)`), **`xs.at(i) or ...`**, **`xs.set(i, v) or ...`** (NOT `xs[i]`).
 3. **Optional fields (`x?: T`) codec:** Use **`Type::api_decode` / `Type::api_encode`** (or `api` surfaces) so `has_x` flags are populated/omitted! Guard all-optional raw bodies with **`std::json::valid_object(req.body)`** before `api_decode`.
 4. **`or` is mandatory on `fallible(E)` calls and forbidden on infallible calls:** NEVER bind a `() fallible(E)` call (`remove`, `write_file`, `rename`) with `let _ = ...;` — write it as a statement (`self.table.remove(id) or fail ...;`), and **always end `or { ... };` with a trailing semicolon**.
@@ -84,7 +85,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 ## 4. Knowledge Graph Index (Read On Demand · Machine Manifest: [index.json](index.json))
 
 - **[topics/architecture-and-laws.md](topics/architecture-and-laws.md)** `[%DESIGN v1, main locus, configured main, policy/law.hl, constitution, extends std::law::Standard, may_be_empty, program, hale.toml --matrix, @sealed, bus, topic, placement, fleet locus, unix boot order]`
-- **[topics/units-and-strong-types.md](topics/units-and-strong-types.md)** `[unit, quantity, ByteCount, 0KiB vs 0B trap, distinct Int/U64, { range: low..=high }, or clamp/wrap, boundary { round: }, point, Duration, hale check --units]`
+- **[topics/units-and-strong-types.md](topics/units-and-strong-types.md)** `[unit, quantity, ByteCount, 0B, distinct Int/U64, { range: low..=high }, or clamp/wrap, boundary { round: }, point, Duration, hale check --units]`
 - **[topics/systems-and-secrets.md](topics/systems-and-secrets.md)** `[std::secret::Credential/Signer, reveal_text taint, SigV4, std::crypto, std::hex, base64, std::http::request, ClientRequest, Bytes, BytesBuilder, std::io::fs, mount sentinel]`
 - **[topics/data-and-codecs.md](topics/data-and-codecs.md)** `[type, x?: T, has_x, clearable, api_decode/api_encode, valid_object, JsonError, @wire_case, E::parse/name, Time microsecond RFC3339, distinct, @display]`
 - **[topics/collections-and-state.md](topics/collections-and-state.md)** `[@form(hashmap|vec|set|lru_cache|heap|ring_buffer), indexed_by, wrapper records, lru no-iteration, hot-path copy, bounded[T; N], [T; N]]`
@@ -94,7 +95,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 - **[topics/strings-and-json.md](topics/strings-and-json.md)** `[s.trim/lower/cp_count/cut/cut_last/parse_int, s[lo..hi], b'/', r#"..."#, escapes, ByteView, std::regex warning, std::json::*]`
 - **[topics/errors-and-control.md](topics/errors-and-control.md)** `[fallible(E), fail, or { }; semicolon, testing errors, () fallible, named union errors, @raise, match ->, .Variant, if let, no trailing fn comma]`
 - **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, hale verify]`
-- **[topics/testing-and-tools.md](topics/testing-and-tools.md)** `[*_test.hl, std::test::*, test sandbox limits, no rmdir, dissolve() cleanup, Ops::exec shell hygiene, Toolchain::*, hale doc, hale api export/describe/call/watch/admin/iris/replay/bench]`
+- **[topics/testing-and-tools.md](topics/testing-and-tools.md)** `[*_test.hl, std::test::*, test sandbox limits, no rmdir, dissolve() cleanup, Ops::exec shell hygiene, Toolchain::*, hale doc, /// doc comments, __ internal prefix, self-documenting schemas, hale api export/describe/call/watch/admin/iris/replay/bench]`
 - **[topics/language-and-ops-stdlib.md](topics/language-and-ops-stdlib.md)** `[interface, U8..U64, std::math, std::decimal, Drain<T> batch shm_ring, @ffi("c"), hale.toml [ffi], std::log, std::cli::Resolver, std::metrics, std::io::tls]`
 - **[topics/dna-and-habitat.md](topics/dna-and-habitat.md)** `[dna::Dna, organism anatomy, thoughts layer (goals/concerns/initiatives), hale dna key delegate, hale habitat up/graft/upgrade/status, TLS CA]`
 - **[topics/web-ui-and-habitat-face.md](topics/web-ui-and-habitat-face.md)** `[[dna.ui.admin], operator-token, single-origin SPA fallback, binary font takeover_raw, SSE via fetch, @hale/tokens, @hale/components, dna/face zero-build CSS]`

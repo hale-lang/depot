@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.6.0",
-  "hale_version": "0.47.0",
+  "handbook_version": "3.7.0",
+  "hale_version": "0.51.0",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -50,8 +50,8 @@
       "id": "units-and-strong-types",
       "path": "topics/units-and-strong-types.md",
       "title": "Strong Types: Units, Quantities, Bounded Ranges & distinct IDs",
-      "summary": "Compile-time units & quantities (ByteCount, Fee, basis points), 0KiB vs 0B lexer trap, distinct Int/U64 IDs, bounded { range: ... } with auto JSON validation & narrowing policies, Duration/Time, closure compatibility, @form(heap) limits, and hale check --units.",
-      "keywords": ["unit", "quantity", "ByteCount", "0KiB", "0B trap", "distinct", "range", "or clamp", "or wrap", "round", "point", "U64", "Duration", "hale check --units"],
+      "summary": "Compile-time units & quantities (ByteCount, Fee, basis points), distinct Int/U64 IDs, bounded { range: ... } with auto JSON validation & narrowing policies, Duration/Time, closure compatibility, @form(heap) ordered_by refined Ints, and hale check --units.",
+      "keywords": ["unit", "quantity", "ByteCount", "0B", "distinct", "range", "or clamp", "or wrap", "round", "point", "U64", "Duration", "hale check --units"],
       "links": ["data-and-codecs", "collections-and-state", "architecture-and-laws"]
     },
     {
@@ -130,8 +130,8 @@
       "id": "testing-and-tools",
       "path": "topics/testing-and-tools.md",
       "title": "Testing, Toolchain & Operational CLI",
-      "summary": "hale doc std::<ns> / --stdlib --json, Toolchain::* hands, *_test.hl silent stdout, test sandbox limits, dissolve() cleanup, Ops::exec shell hygiene, and operational CLI (hale api export, describe, call, watch, admin, iris, replay, bench, deploy render).",
-      "keywords": ["hale doc", "Toolchain::doc", "std::test", "*_test.hl", "sandbox", "dissolve", "Ops::exec", "hale api export", "hale describe", "hale call", "hale watch", "hale admin", "hale iris", "hale replay", "hale bench"],
+      "summary": "hale doc std::<ns> / --sigs / --json, idiomatic /// doc comments & self-documenting schema seeds (__ internal prefix), Toolchain::* hands, *_test.hl silent stdout, test sandbox limits, dissolve() cleanup, Ops::exec shell hygiene, and operational CLI (hale api export, describe, call, watch, admin, iris, replay, bench, deploy render).",
+      "keywords": ["hale doc", "hale doc --sigs", "///", "doc comments", "__ internal", "schema seed", "Toolchain::doc", "std::test", "*_test.hl", "sandbox", "dissolve", "Ops::exec", "hale api export", "hale describe", "hale call", "hale watch", "hale admin", "hale iris", "hale replay", "hale bench"],
       "links": ["loci-and-packages", "language-and-ops-stdlib"]
     },
     {
