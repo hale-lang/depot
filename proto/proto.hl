@@ -558,122 +558,6 @@ fn canonical_commit_payload(
         + "\n" + to_string(exp_unix);
 }
 
-// ── RFC 9110 single byte-range parsing & conditional GET helpers ──────────────
-// Pure, no state: the gateway/node download path parses `Range` / `If-None-Match`
-// with these, then formats `Content-Range` back out.
-
-/// Inclusive byte offsets of one satisfied range: `0 <= start <= end < total`.
-type ByteRange {
-    start: Int `json:"start"`;
-    end: Int `json:"end"`;
-}
-
-/// Outcome of parsing a `Range` header against a known entity length.
-/// `Absent` = no header (serve the whole representation); `Ok` = one satisfied
-/// range (`206 Partial Content`); `Unsatisfiable` = syntactically valid but no
-/// overlap (`416 Range Not Satisfiable`); `Invalid` = malformed (ignore header).
-type RangeParse = enum { Absent, Ok(ByteRange), Unsatisfiable, Invalid };
-
-/// Non-empty all-digit decimal Int, or `-1` when `s` is not one (empty, a sign,
-/// a space, a letter, ...).
-fn parse_uint_digits(s: String) -> Int {
-    let bv = std::str::bytes_view(s);
-    if bv.n == 0 {
-        return -1;
-    }
-    let mut v: Int = 0;
-    for i in 0..bv.n {
-        let c = bv.byte_at(i);
-        if c < 48 || c > 57 {
-            return -1;
-        }
-        v = v * 10 + (c - 48);
-    }
-    return v;
-}
-
-/// Parse an RFC 9110 single-range `Range` header (`bytes=start-end`,
-/// `bytes=start-`, `bytes=-suffix`) against a representation of `total` bytes.
-/// Whitespace around the header is trimmed; the range unit is matched
-/// case-insensitively. Multi-range specs (`a-b,c-d`), other units and any
-/// non-digit inside a bound are `Invalid`.
-fn parse_byte_range(header: String, total: Int) -> RangeParse {
-    let t = header.trim();
-    if len(t) == 0 {
-        return RangeParse::Absent;
-    }
-    let tv = std::str::bytes_view(t);
-    if tv.n < 6 {
-        return RangeParse::Invalid;
-    }
-    if tv.byte_at(5) != 61 || !std::str::eq_ignore_case(tv.slice(0, 5), "bytes") {
-        return RangeParse::Invalid;
-    }
-    let spec = tv.slice(6, tv.n);
-    if len(spec) == 0 || std::str::contains(spec, ",") {
-        return RangeParse::Invalid;
-    }
-    let dash = std::str::index_of(spec, "-");
-    if dash < 0 || std::str::index_of_from(spec, "-", dash + 1) >= 0 {
-        return RangeParse::Invalid;
-    }
-    let sv = std::str::bytes_view(spec);
-    let start_s = sv.slice(0, dash);
-    let end_s = sv.slice(dash + 1, sv.n);
-    let start_empty = len(start_s) == 0;
-    let end_empty = len(end_s) == 0;
-    if start_empty && end_empty {
-        return RangeParse::Invalid;
-    }
-    if start_empty {
-        // Case C: `bytes=-suffix` — the final `suffix` bytes.
-        let suffix = parse_uint_digits(end_s);
-        if suffix < 0 {
-            return RangeParse::Invalid;
-        }
-        if suffix == 0 || total <= 0 {
-            return RangeParse::Unsatisfiable;
-        }
-        let s = if suffix >= total { 0 } else { total - suffix };
-        return RangeParse::Ok(ByteRange { start: s, end: total - 1 });
-    }
-    let start = parse_uint_digits(start_s);
-    if start < 0 {
-        return RangeParse::Invalid;
-    }
-    if end_empty {
-        // Case B: `bytes=start-` — from `start` to the end.
-        if total <= 0 || start >= total {
-            return RangeParse::Unsatisfiable;
-        }
-        return RangeParse::Ok(ByteRange { start: start, end: total - 1 });
-    }
-    // Case A: `bytes=start-end` — both bounds inclusive, `end` clamped to `total - 1`.
-    let end = parse_uint_digits(end_s);
-    if end < 0 || start > end {
-        return RangeParse::Invalid;
-    }
-    if total <= 0 || start >= total {
-        return RangeParse::Unsatisfiable;
-    }
-    let clamped = if end >= total { total - 1 } else { end };
-    return RangeParse::Ok(ByteRange { start: start, end: clamped });
-}
-
-/// `Content-Range` value for a satisfied range: `bytes <start>-<end>/<total>`.
-fn content_range_header(start: Int, end: Int, total: Int) -> String {
-    return "bytes " + to_string(start) + "-" + to_string(end) + "/" + to_string(total);
-}
-
-/// `Content-Range` value for a `416 Range Not Satisfiable`: `bytes */<total>`.
-fn content_range_unsatisfiable(total: Int) -> String {
-    return "bytes */" + to_string(total);
-}
-
-/// True when a conditional `If-None-Match` header matches the object's strong
-/// ETag `sha256` (the bare hex digest, quoted or not on the wire). `*` matches
-/// any representation; each comma-separated item may carry a `W/` weak prefix
-/// and surrounding double quotes.
 // ── Multipart upload sessions (DIRECTION.md §1) ───────────────────────────────
 // A multipart session lets a client upload a large object in bounded parts.
 // The gateway mints a session (`upload_id`), then per-part and per-complete
@@ -816,6 +700,122 @@ fn canonical_mp_abort_payload(
         + BackendKind::name(backend) + "\n" + node_id + "\n" + to_string(exp_unix);
 }
 
+// ── RFC 9110 single byte-range parsing & conditional GET helpers ──────────────
+// Pure, no state: the gateway/node download path parses `Range` / `If-None-Match`
+// with these, then formats `Content-Range` back out.
+
+/// Inclusive byte offsets of one satisfied range: `0 <= start <= end < total`.
+type ByteRange {
+    start: Int `json:"start"`;
+    end: Int `json:"end"`;
+}
+
+/// Outcome of parsing a `Range` header against a known entity length.
+/// `Absent` = no header (serve the whole representation); `Ok` = one satisfied
+/// range (`206 Partial Content`); `Unsatisfiable` = syntactically valid but no
+/// overlap (`416 Range Not Satisfiable`); `Invalid` = malformed (ignore header).
+type RangeParse = enum { Absent, Ok(ByteRange), Unsatisfiable, Invalid };
+
+/// Non-empty all-digit decimal Int, or `-1` when `s` is not one (empty, a sign,
+/// a space, a letter, ...).
+fn parse_uint_digits(s: String) -> Int {
+    let bv = std::str::bytes_view(s);
+    if bv.n == 0 {
+        return -1;
+    }
+    let mut v: Int = 0;
+    for i in 0..bv.n {
+        let c = bv.byte_at(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+    }
+    return v;
+}
+
+/// Parse an RFC 9110 single-range `Range` header (`bytes=start-end`,
+/// `bytes=start-`, `bytes=-suffix`) against a representation of `total` bytes.
+/// Whitespace around the header is trimmed; the range unit is matched
+/// case-insensitively. Multi-range specs (`a-b,c-d`), other units and any
+/// non-digit inside a bound are `Invalid`.
+fn parse_byte_range(header: String, total: Int) -> RangeParse {
+    let t = header.trim();
+    if len(t) == 0 {
+        return RangeParse::Absent;
+    }
+    let tv = std::str::bytes_view(t);
+    if tv.n < 6 {
+        return RangeParse::Invalid;
+    }
+    if tv.byte_at(5) != 61 || !std::str::eq_ignore_case(tv.slice(0, 5), "bytes") {
+        return RangeParse::Invalid;
+    }
+    let spec = tv.slice(6, tv.n);
+    if len(spec) == 0 || std::str::contains(spec, ",") {
+        return RangeParse::Invalid;
+    }
+    let dash = std::str::index_of(spec, "-");
+    if dash < 0 || std::str::index_of_from(spec, "-", dash + 1) >= 0 {
+        return RangeParse::Invalid;
+    }
+    let sv = std::str::bytes_view(spec);
+    let start_s = sv.slice(0, dash);
+    let end_s = sv.slice(dash + 1, sv.n);
+    let start_empty = len(start_s) == 0;
+    let end_empty = len(end_s) == 0;
+    if start_empty && end_empty {
+        return RangeParse::Invalid;
+    }
+    if start_empty {
+        // Case C: `bytes=-suffix` — the final `suffix` bytes.
+        let suffix = parse_uint_digits(end_s);
+        if suffix < 0 {
+            return RangeParse::Invalid;
+        }
+        if suffix == 0 || total <= 0 {
+            return RangeParse::Unsatisfiable;
+        }
+        let s = if suffix >= total { 0 } else { total - suffix };
+        return RangeParse::Ok(ByteRange { start: s, end: total - 1 });
+    }
+    let start = parse_uint_digits(start_s);
+    if start < 0 {
+        return RangeParse::Invalid;
+    }
+    if end_empty {
+        // Case B: `bytes=start-` — from `start` to the end.
+        if total <= 0 || start >= total {
+            return RangeParse::Unsatisfiable;
+        }
+        return RangeParse::Ok(ByteRange { start: start, end: total - 1 });
+    }
+    // Case A: `bytes=start-end` — both bounds inclusive, `end` clamped to `total - 1`.
+    let end = parse_uint_digits(end_s);
+    if end < 0 || start > end {
+        return RangeParse::Invalid;
+    }
+    if total <= 0 || start >= total {
+        return RangeParse::Unsatisfiable;
+    }
+    let clamped = if end >= total { total - 1 } else { end };
+    return RangeParse::Ok(ByteRange { start: start, end: clamped });
+}
+
+/// `Content-Range` value for a satisfied range: `bytes <start>-<end>/<total>`.
+fn content_range_header(start: Int, end: Int, total: Int) -> String {
+    return "bytes " + to_string(start) + "-" + to_string(end) + "/" + to_string(total);
+}
+
+/// `Content-Range` value for a `416 Range Not Satisfiable`: `bytes */<total>`.
+fn content_range_unsatisfiable(total: Int) -> String {
+    return "bytes */" + to_string(total);
+}
+
+/// True when a conditional `If-None-Match` header matches the object's strong
+/// ETag `sha256` (the bare hex digest, quoted or not on the wire). `*` matches
+/// any representation; each comma-separated item may carry a `W/` weak prefix
+/// and surrounding double quotes.
 fn etag_matches(if_none_match: String, sha256: String) -> Bool {
     let t = if_none_match.trim();
     if len(t) == 0 {
