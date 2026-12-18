@@ -31,6 +31,18 @@
 #     caching, exact binary .woff2 bytes incl. NUL, 404 on missing assets,
 #     path traversal rejected)
 #
+# PLUS the v2.3 multipart upload session contract (DIRECTION.md §1):
+#   • POST /api/multipart opens a session on the winning node; part tickets
+#     sign a presigned PUT /mp/<upload_id>/<part_number> URL, the complete
+#     ticket signs POST /mp/<upload_id>/complete, the abort ticket signs
+#     DELETE /mp/<upload_id>
+#   • 3 binary parts carrying NUL bytes assemble into the exact object, which
+#     the gateway catalog lists and GET downloads byte-exact
+#   • a tampered part signature is 403, a wrong part sha256 400, a spent
+#     ticket replay 410
+#   • the node purges its staged parts on both complete and abort, and a
+#     later complete is refused
+#
 # Usage: sh smoke_e2e.sh          (from the repo root; exits 0 = all green)
 
 set -u
@@ -157,6 +169,11 @@ cleanup() {
   [ -n "${TMP_HDR:-}" ] && rm -f "$TMP_HDR"
   [ -n "${EXPECT_FILE:-}" ] && rm -f "$EXPECT_FILE"
   [ -n "${BIN_FILE:-}" ] && rm -f "$BIN_FILE"
+  [ -n "${MP1:-}" ] && rm -f "$MP1"
+  [ -n "${MP2:-}" ] && rm -f "$MP2"
+  [ -n "${MP3:-}" ] && rm -f "$MP3"
+  [ -n "${MP3_WRONG:-}" ] && rm -f "$MP3_WRONG"
+  [ -n "${MP_CAT:-}" ] && rm -f "$MP_CAT"
   [ -n "${UI_DIR:-}" ] && rm -rf "$UI_DIR"
 }
 trap cleanup EXIT INT TERM
@@ -1158,6 +1175,220 @@ if body_has '"bucket":"fo"'; then
 else
   bad "activity ring entries missing bucket fo"
 fi
+
+# ── 11d. v2.3 Multipart upload sessions (DIRECTION.md §1) ───────────────────
+# Live end-to-end multipart contract: the gateway mints the session, part,
+# complete and abort tickets; the winning storage node stages the parts
+# atomically, assembles them NUL-safely, verifies size + sha256, commits the
+# blob and purges the staged parts on BOTH complete and abort.
+#
+# node-2 was stopped in section 11, so every session here routes to node-1
+# (:8096, local backend, 1KiB capacity) — keep the payloads small.
+
+# abs_call <method> <absolute-url> -> sets CODE and BODY (node URL, no prefix)
+abs_call() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$2" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+# put_file <absolute-url> <file> -> sets CODE and BODY (binary body from disk)
+put_file() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X PUT --data-binary "@$2" "$1" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+# tamper_sig <signed-url> — flip the final hex digit of the trailing sig value
+tamper_sig() {
+  case "$1" in
+    *0) printf '%s' "$1" | sed 's/0$/1/' ;;
+    *)  printf '%s' "$1" | sed 's/.$/0/' ;;
+  esac
+}
+
+# 3 binary parts carrying embedded NUL bytes (3 + 3 + 4 = 10 bytes assembled).
+MP1=$(mktemp /tmp/depot-smoke-mp1.XXXXXX)
+MP2=$(mktemp /tmp/depot-smoke-mp2.XXXXXX)
+MP3=$(mktemp /tmp/depot-smoke-mp3.XXXXXX)
+MP3_WRONG=$(mktemp /tmp/depot-smoke-mp3w.XXXXXX)
+MP_CAT=$(mktemp /tmp/depot-smoke-mpcat.XXXXXX)
+printf 'A\000B'   > "$MP1"
+printf '\000\000\000' > "$MP2"
+printf 'X\000Y!'  > "$MP3"
+printf 'X\000Y?'  > "$MP3_WRONG"
+cat "$MP1" "$MP2" "$MP3" > "$MP_CAT"
+MP1_LEN=$(wc -c < "$MP1" | tr -d ' ')
+MP2_LEN=$(wc -c < "$MP2" | tr -d ' ')
+MP3_LEN=$(wc -c < "$MP3" | tr -d ' ')
+MP_TOTAL=$(wc -c < "$MP_CAT" | tr -d ' ')
+MP1_SHA=$(shasum -a 256 "$MP1" | cut -d' ' -f1)
+MP2_SHA=$(shasum -a 256 "$MP2" | cut -d' ' -f1)
+MP3_SHA=$(shasum -a 256 "$MP3" | cut -d' ' -f1)
+MP3_WRONG_SHA=$(shasum -a 256 "$MP3_WRONG" | cut -d' ' -f1)
+MP_SHA=$(shasum -a 256 "$MP_CAT" | cut -d' ' -f1)
+
+# 11d-1. Create the session: POST /api/multipart -> 201 with an upload_id.
+http POST /api/multipart "{\"bucket\":\"fo\",\"key\":\"mp.bin\",\"content_type\":\"application/octet-stream\",\"expected_size\":$MP_TOTAL}"
+expect_code "POST /api/multipart -> 201" 201
+MP_UID=$(url_field "$BODY" upload_id)
+if [ -n "$MP_UID" ]; then
+  ok "multipart session carries an upload_id ($MP_UID)"
+else
+  bad "POST /api/multipart returned no upload_id"
+fi
+check "multipart session routes to the surviving node-1" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+check "multipart session reports its backend" '"backend":"local"' "$BODY"
+check "multipart session reports the node base URL" "\"node_url\":\"$NODE1_BASE\"" "$BODY"
+
+# 11d-2. Part 1: mint the ticket, PUT the NUL-bearing body, then replay it.
+http POST "/api/multipart/$MP_UID/parts" "{\"part_number\":1,\"size\":$MP1_LEN,\"sha256\":\"$MP1_SHA\"}"
+expect_code "POST /api/multipart/$MP_UID/parts (part 1) -> 200" 200
+MP_P1_URL=$(url_field "$BODY" upload_url)
+check "part 1 ticket is a PUT" '"method":"PUT"' "$BODY"
+check "part 1 upload_url targets the node's /mp/<id>/1" "$NODE1_BASE/mp/$MP_UID/1?" "$MP_P1_URL"
+check "part 1 upload_url carries the signed ticket" 'ticket_id=' "$MP_P1_URL"
+
+put_file "$MP_P1_URL" "$MP1"
+expect_code "PUT part 1 (3 bytes with an embedded NUL) -> 200" 200
+check "part 1 stage reports the upload_id" "\"upload_id\":\"$MP_UID\"" "$BODY"
+check "part 1 stage reports the part number" '"part_number":1' "$BODY"
+
+if [ -f "$LOCAL_ROOT1/.multipart/$MP_UID/part-1" ]; then
+  ok "part 1 staged atomically at \$LOCAL_ROOT1/.multipart/$MP_UID/part-1"
+else
+  bad "staged part 1 missing at $LOCAL_ROOT1/.multipart/$MP_UID/part-1"
+fi
+if [ ! -f "$LOCAL_ROOT1/.multipart/$MP_UID/part-1.tmp" ]; then
+  ok "no .tmp remnant left behind by the atomic part stage"
+else
+  bad "staged part 1 .tmp remnant still present"
+fi
+
+# 11d-3. Replay of the spent part ticket -> 410 Gone.
+put_file "$MP_P1_URL" "$MP1"
+expect_code "replay of the spent part-1 ticket -> 410" 410
+
+# 11d-4. Tampered part signature -> 403 (and the ticket stays live).
+http POST "/api/multipart/$MP_UID/parts" "{\"part_number\":2,\"size\":$MP2_LEN,\"sha256\":\"$MP2_SHA\"}"
+expect_code "POST /api/multipart/$MP_UID/parts (part 2) -> 200" 200
+MP_P2_URL=$(url_field "$BODY" upload_url)
+MP_P2_BAD=$(tamper_sig "$MP_P2_URL")
+put_file "$MP_P2_BAD" "$MP2"
+expect_code "PUT part 2 with a tampered ticket signature -> 403" 403
+put_file "$MP_P2_URL" "$MP2"
+expect_code "PUT part 2 (3 NUL bytes) with the genuine ticket -> 200" 200
+
+# 11d-5. Wrong part sha256 -> 400 (size matches, digest does not).
+http POST "/api/multipart/$MP_UID/parts" "{\"part_number\":3,\"size\":$MP3_LEN,\"sha256\":\"$MP3_WRONG_SHA\"}"
+expect_code "POST /api/multipart/$MP_UID/parts (part 3, wrong sha) -> 200" 200
+MP_P3_WRONG_URL=$(url_field "$BODY" upload_url)
+put_file "$MP_P3_WRONG_URL" "$MP3"
+expect_code "PUT part 3 whose body sha256 disagrees with the ticket -> 400" 400
+
+# 11d-6. Part 3 with the real sha256.
+http POST "/api/multipart/$MP_UID/parts" "{\"part_number\":3,\"size\":$MP3_LEN,\"sha256\":\"$MP3_SHA\"}"
+expect_code "POST /api/multipart/$MP_UID/parts (part 3) -> 200" 200
+MP_P3_URL=$(url_field "$BODY" upload_url)
+put_file "$MP_P3_URL" "$MP3"
+expect_code "PUT part 3 (4 bytes with an embedded NUL) -> 200" 200
+
+# 11d-7. Complete: mint the ticket, then POST it to assemble and commit.
+http POST "/api/multipart/$MP_UID/complete" "{\"part_count\":3,\"total_size\":$MP_TOTAL,\"sha256\":\"$MP_SHA\"}"
+expect_code "POST /api/multipart/$MP_UID/complete -> 200" 200
+MPC_URL=$(url_field "$BODY" complete_url)
+check "complete ticket is a POST" '"method":"POST"' "$BODY"
+check "complete_url targets the node's /mp/<id>/complete" "$NODE1_BASE/mp/$MP_UID/complete?" "$MPC_URL"
+
+abs_call POST "$MPC_URL"
+expect_code "POST complete_url assembles 3 parts and commits -> 200" 200
+check "complete commit reports the object key" '"key":"mp.bin"' "$BODY"
+check "complete commit reports the assembled size" "\"size\":$MP_TOTAL" "$BODY"
+check "complete commit reports the assembled sha256" "\"sha256\":\"$MP_SHA\"" "$BODY"
+check "complete commit reports node-1" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+
+# replay of the spent complete ticket -> 410
+abs_call POST "$MPC_URL"
+expect_code "replay of the spent complete ticket -> 410" 410
+
+# 11d-8. The gateway catalog now lists the assembled object.
+http GET /api/buckets/fo/objects
+expect_code "GET /api/buckets/fo/objects after multipart complete -> 200" 200
+check "catalog lists the multipart object" '"key":"mp.bin"' "$BODY"
+check "catalog records the multipart sha256" "\"sha256\":\"$MP_SHA\"" "$BODY"
+
+# 11d-9. Download the object: byte-exact concatenation of the 3 parts.
+http GET /api/objects/fo/mp.bin
+expect_code "GET /api/objects/fo/mp.bin ticket -> 200" 200
+MP_DL=$(url_field "$BODY" download_url)
+dl_get "$MP_DL"
+expect_code "GET multipart download_url -> 200" 200
+if cmp -s "$TMP_BODY" "$MP_CAT"; then
+  ok "multipart download is byte-exact (3 parts, embedded NULs survive)"
+else
+  bad "multipart download bytes differ from part1||part2||part3"
+fi
+DL_SHA=$(shasum -a 256 "$TMP_BODY" | cut -d' ' -f1)
+check "multipart download sha256 matches the assembled payload" "$MP_SHA" "$DL_SHA"
+
+# 11d-10. The node purged every staged part after the complete.
+MP_DIR1="$LOCAL_ROOT1/.multipart/$MP_UID"
+if [ -d "$MP_DIR1" ]; then
+  MP_LEFT=$(ls -A "$MP_DIR1" 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$MP_LEFT" = "0" ]; then
+    ok "staged parts purged after complete (0 files remain)"
+  else
+    bad "staged parts remain after complete ($MP_LEFT files)"
+  fi
+else
+  bad "multipart session staging dir missing at $MP_DIR1"
+fi
+
+# 11d-11. Abort flow: create a session, stage one part, abort it, and prove
+# the staged part is purged and a later complete is refused.
+http POST /api/multipart "{\"bucket\":\"fo\",\"key\":\"mp-abort.bin\",\"expected_size\":$MP1_LEN}"
+expect_code "POST /api/multipart (abort session) -> 201" 201
+MPA_UID=$(url_field "$BODY" upload_id)
+http POST "/api/multipart/$MPA_UID/parts" "{\"part_number\":1,\"size\":$MP1_LEN,\"sha256\":\"$MP1_SHA\"}"
+expect_code "POST /api/multipart/$MPA_UID/parts (abort session) -> 200" 200
+MPA_P1_URL=$(url_field "$BODY" upload_url)
+put_file "$MPA_P1_URL" "$MP1"
+expect_code "PUT abort-session part 1 -> 200" 200
+if [ -f "$LOCAL_ROOT1/.multipart/$MPA_UID/part-1" ]; then
+  ok "abort-session part 1 staged before the abort"
+else
+  bad "abort-session part 1 missing before the abort"
+fi
+
+http DELETE "/api/multipart/$MPA_UID"
+expect_code "DELETE /api/multipart/$MPA_UID -> 200" 200
+check "abort reports aborted:true" '"aborted":true' "$BODY"
+check "abort ticket is a DELETE" '"method":"DELETE"' "$BODY"
+MPA_URL=$(url_field "$BODY" abort_url)
+check "abort_url targets the node's /mp/<id>" "$NODE1_BASE/mp/$MPA_UID?" "$MPA_URL"
+
+abs_call DELETE "$MPA_URL"
+expect_code "DELETE abort_url purges the staged part -> 200" 200
+check "abort reports the staged part removed" '"parts_removed":1' "$BODY"
+MPA_DIR="$LOCAL_ROOT1/.multipart/$MPA_UID"
+if [ -d "$MPA_DIR" ]; then
+  MPA_LEFT=$(ls -A "$MPA_DIR" 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$MPA_LEFT" = "0" ]; then
+    ok "staged parts purged after abort (0 files remain)"
+  else
+    bad "staged parts remain after abort ($MPA_LEFT files)"
+  fi
+else
+  bad "abort session staging dir missing at $MPA_DIR"
+fi
+
+# A second abort replay is 410 (the abort ticket was spent).
+abs_call DELETE "$MPA_URL"
+expect_code "replay of the spent abort ticket -> 410" 410
+
+# A complete on the aborted session is refused: the session is gone (404).
+http POST "/api/multipart/$MPA_UID/complete" "{\"part_count\":1,\"total_size\":$MP1_LEN,\"sha256\":\"$MP1_SHA\"}"
+expect_code "POST complete on an aborted session -> 404" 404
 
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then
