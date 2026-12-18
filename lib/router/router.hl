@@ -910,7 +910,7 @@ locus StorageRouter {
     }
 
     /// Mint a one-time HMAC-signed DELETE URL that asks the node to purge the
-    /// staged parts: `<node_url>/mp/<upload_id>?ticket_id=&node_id=&exp=&sig=`.
+    /// staged parts: `<node_url>/mp/<upload_id>?ticket_id=&backend=&node_id=&exp=&sig=`.
     /// The session is dropped from the table either way — an aborted session
     /// can no longer mint part or complete tickets.
     @bounded_by(multipart)
@@ -938,6 +938,7 @@ locus StorageRouter {
         ));
         let mut url = s.node_url + "/mp/" + proto::url_encode_query(s.upload_id);
         url += "?ticket_id=" + proto::url_encode_query(ticket_id);
+        url += "&backend=" + proto::url_encode_query(proto::BackendKind::name(s.backend));
         url += "&node_id=" + proto::url_encode_query(s.node_id);
         url += "&exp=" + to_string(exp_unix);
         url += "&sig=" + proto::url_encode_query(sig);

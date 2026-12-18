@@ -117,6 +117,10 @@ locus NodeEngine {
         reservations: ReservationTable = ReservationTable { };
         bids_sent: proto::ItemCount = 0;
         auctions_won: proto::ItemCount = 0;
+        // ── Multipart staging area ────────────────────────────────────────────
+        // Staged part bodies land at `<mp_dir>/<upload_id>/part-<n>` (atomic
+        // `.tmp` + rename) and are unlinked once the session completes or aborts.
+        mp_dir: String = "/tmp/depot-multipart";
     }
 
     bus {
@@ -532,6 +536,18 @@ locus NodeEngine {
         );
     }
 
+    /// Verify a multipart ticket against an already-built canonical payload
+    /// (`proto::canonical_mp_part_payload` / `_complete_` / `_abort_`): HMAC,
+    /// expiry and single-use state, without consuming it.
+    fn check_payload_ticket(
+        ticket_id: String,
+        payload: String,
+        exp_unix: Int,
+        sig: String
+    ) -> tickets::TicketVerdict {
+        return self.gate.check_payload(ticket_id, payload, exp_unix, sig);
+    }
+
     /// Mark a ticket spent. Returns false when it had already been redeemed.
     fn consume_ticket(ticket_id: String) -> Bool {
         return self.gate.consume(ticket_id);
@@ -559,6 +575,116 @@ locus NodeEngine {
             node_id,
             exp_unix,
         );
+    }
+
+    // ── Multipart staging, assembly and cleanup ───────────────────────────────
+    //
+    // A multipart session's parts are staged under `<mp_dir>/<upload_id>/` as
+    // `part-<n>` files (written `.tmp` then renamed, so a torn write never
+    // becomes a part), assembled in ascending part order with a NUL-safe
+    // `std::bytes::BytesBuilder`, and unlinked on BOTH complete and abort.
+
+    /// Directory holding one upload session's staged parts.
+    fn mp_session_dir(upload_id: String) -> String {
+        return self.mp_dir + "/" + upload_id;
+    }
+
+    /// Path of one staged part: `<mp_dir>/<upload_id>/part-<n>`.
+    fn mp_part_path(upload_id: String, part_number: proto::PartNumber) -> String {
+        return self.mp_session_dir(upload_id) + "/part-" + to_string(Int(part_number));
+    }
+
+    /// Create the session staging directory (single-level `mkdir` per segment).
+    fn mp_ensure_dir(upload_id: String) -> Bool {
+        if !std::io::fs::file_exists(self.mp_dir) {
+            backends::mkdir_all(self.mp_dir);
+        }
+        let dir = self.mp_session_dir(upload_id);
+        if !std::io::fs::file_exists(dir) {
+            backends::mkdir_all(dir);
+        }
+        return std::io::fs::file_exists(dir);
+    }
+
+    /// Stage one part body atomically: raw `Bytes` into `<dir>/part-<n>.tmp`,
+    /// then `rename` onto `<dir>/part-<n>`. Binary-safe (NULs survive).
+    fn stage_part(
+        upload_id: String,
+        part_number: proto::PartNumber,
+        data: Bytes
+    ) -> Bool fallible(proto::DepotError) {
+        if !self.mp_ensure_dir(upload_id) {
+            fail proto::DepotError::Internal("cannot create multipart staging directory");
+        }
+        let dst = self.mp_part_path(upload_id, part_number);
+        let tmp = dst + ".tmp";
+        std::io::fs::write_bytes(tmp, data) or {
+            fail proto::DepotError::Internal("cannot write staged multipart part");
+        };
+        std::io::fs::rename(tmp, dst) or {
+            fail proto::DepotError::Internal("cannot commit staged multipart part");
+        };
+        return true;
+    }
+
+    /// Whether a part of this session has been staged already.
+    fn part_staged(upload_id: String, part_number: proto::PartNumber) -> Bool {
+        return std::io::fs::file_exists(self.mp_part_path(upload_id, part_number));
+    }
+
+    /// Assemble parts `1..=part_count` in ascending order into one payload.
+    /// Fails `Invalid` when any part is missing. NUL-safe: the builder appends
+    /// raw `Bytes`, never a NUL-terminated String view.
+    fn assemble_parts(
+        upload_id: String,
+        part_count: proto::ItemCount
+    ) -> Bytes fallible(proto::DepotError) {
+        let builder = std::bytes::BytesBuilder { initial_cap: 4096 };
+        let n = Int(part_count);
+        if n < 1 {
+            fail proto::DepotError::Invalid("multipart session has no parts");
+        }
+        for i in 0..n {
+            let pn: proto::PartNumber = proto::PartNumber(i + 1) or clamp;
+            let path = self.mp_part_path(upload_id, pn);
+            if !std::io::fs::file_exists(path) {
+                fail proto::DepotError::Invalid(f"missing multipart part {to_string(i + 1)}");
+            }
+            let chunk = std::io::fs::read_bytes(path) or {
+                fail proto::DepotError::Internal("cannot read staged multipart part");
+            };
+            builder.append(chunk);
+        }
+        let out = builder.finish() or {
+            fail proto::DepotError::Internal("multipart assembly failed");
+        };
+        return out;
+    }
+
+    /// Unlink every staged part file of a session (already-gone files are
+    /// discarded). Returns how many staged parts were removed.
+    ///
+    /// The directory listing shifts as entries are unlinked, so each pass takes
+    /// entry 0 and the loop re-reads the count — draining the directory exactly
+    /// however many parts a session staged. The entry count is externally bounded
+    /// by the session's parts, so the drain loop acknowledges its own shape.
+    @unbounded
+    fn cleanup_parts(upload_id: String) -> Int {
+        let dir = self.mp_session_dir(upload_id);
+        let mut removed = 0;
+        while true {
+            let n = std::io::fs::list_dir_count(dir) or 0;
+            if n == 0 {
+                break;
+            }
+            let name = std::io::fs::list_dir_at(dir, 0) or "";
+            if len(name) == 0 {
+                break;
+            }
+            std::io::fs::unlink(dir + "/" + name) or { break; };
+            removed = removed + 1;
+        }
+        return removed;
     }
 
     // ── Observability ─────────────────────────────────────────────────────────
@@ -701,6 +827,15 @@ locus NodeHttp {
             || std::http::is_route(ctx, "HEAD", "/d/:ticket_id") {
                 return self.handle_download(req, ctx);
             }
+        if std::http::is_route(ctx, "PUT", "/mp/:upload_id/:part_number") {
+            return self.handle_mp_part(req, ctx);
+        }
+        if std::http::is_route(ctx, "POST", "/mp/:upload_id/complete") {
+            return self.handle_mp_complete(req, ctx);
+        }
+        if std::http::is_route(ctx, "DELETE", "/mp/:upload_id") {
+            return self.handle_mp_abort(req, ctx);
+        }
         return json_error(404, "not found");
     }
 
@@ -879,6 +1014,225 @@ locus NodeHttp {
         self.engine.note_download();
         let part = std::bytes::slice(body, lo, hi);
         return self.raw_transfer(req, status, content_type, len(part), sha256, crange, part);
+    }
+
+    // ── Multipart transfer routes (DIRECTION.md §1) ───────────────────────────
+
+    /// `PUT /mp/:upload_id/:part_number` — stage one part of a multipart session.
+    /// The ticket is verified against `proto::canonical_mp_part_payload`
+    /// (`403` bad signature, `410` expired, `410` already spent), the body must
+    /// match the ticket's `size` and `sha256` (`400`), then the bytes are
+    /// staged atomically and the ticket is consumed.
+    fn handle_mp_part(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
+        let upload_id = std::http::path_param(ctx.params, "upload_id");
+        let part_raw = std::http::path_param(ctx.params, "part_number").parse_int() or 0;
+        if !proto::validate_upload_id(upload_id) {
+            return json_error(400, "invalid upload_id");
+        }
+        if part_raw < 1 || part_raw > 10000 {
+            return json_error(400, "part_number must be 1..=10000");
+        }
+        let part_number: proto::PartNumber = proto::PartNumber(part_raw) or clamp;
+        let ticket_id = std::http::query_param(ctx.params, "ticket_id");
+        let bucket = std::http::query_param(ctx.params, "bucket");
+        let size_raw = std::http::query_param(ctx.params, "size").parse_int() or - 1;
+        let size: proto::ByteCount = size_raw * 1B;
+        let sha256 = std::http::query_param(ctx.params, "sha256");
+        let backend = proto::BackendKind::parse(std::http::query_param(ctx.params, "backend"));
+        let node_id = std::http::query_param(ctx.params, "node_id");
+        let exp_unix = std::http::query_param(ctx.params, "exp").parse_int() or - 1;
+        let sig = std::http::query_param(ctx.params, "sig");
+
+        if !self.engine.ticket_ready() {
+            return json_error(503, "ticket signer is not configured");
+        }
+        let payload = proto::canonical_mp_part_payload(
+            ticket_id,
+            upload_id,
+            part_number,
+            size,
+            sha256,
+            backend,
+            node_id,
+            exp_unix,
+        );
+        let verdict = self.engine.check_payload_ticket(ticket_id, payload, exp_unix, sig);
+        let (vstatus, vmsg) = verdict_status(verdict);
+        if vstatus != 0 {
+            return json_error(vstatus, vmsg);
+        }
+        if !self.engine.backend_servable(backend) {
+            return json_error(503, "unsupported backend");
+        }
+        let body = req.body_bytes;
+        if len(body) * 1B != size {
+            return json_error(400, "body size does not match the ticket");
+        }
+        if proto::sha256_bytes_hex(body) != sha256 {
+            return json_error(400, "body sha256 does not match the ticket");
+        }
+        self.engine.stage_part(upload_id, part_number, body) or {
+            return depot_error_response(err);
+        };
+        if !self.engine.consume_ticket(ticket_id) {
+            return json_error(410, "ticket already spent");
+        }
+        return json_response(
+            200,
+            "{\"upload_id\":\"" + std::json::escape_string(upload_id) + "\",\"part_number\":"
+                + to_string(Int(part_number)) + ",\"size\":" + to_string(size_raw)
+                + ",\"sha256\":\"" + std::json::escape_string(sha256) + "\"}",
+        );
+    }
+
+    /// `POST /mp/:upload_id/complete` — assemble parts `1..=part_count`, verify
+    /// the exact total size and SHA-256, write the blob, consume the ticket,
+    /// purge the staged parts, then sign and POST the `CommitNotice` to the
+    /// gateway. Answers `200` with the committed `proto::ObjectMeta` JSON.
+    fn handle_mp_complete(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
+        let upload_id = std::http::path_param(ctx.params, "upload_id");
+        if !proto::validate_upload_id(upload_id) {
+            return json_error(400, "invalid upload_id");
+        }
+        let ticket_id = std::http::query_param(ctx.params, "ticket_id");
+        let part_count_raw = std::http::query_param(ctx.params, "part_count").parse_int() or 0;
+        let bucket = std::http::query_param(ctx.params, "bucket");
+        let key = std::http::query_param(ctx.params, "key");
+        let total_raw = std::http::query_param(ctx.params, "total_size").parse_int() or - 1;
+        let total_size: proto::ByteCount = total_raw * 1B;
+        let sha256 = std::http::query_param(ctx.params, "sha256");
+        let content_type = std::http::query_param(ctx.params, "content_type");
+        let backend = proto::BackendKind::parse(std::http::query_param(ctx.params, "backend"));
+        let node_id = std::http::query_param(ctx.params, "node_id");
+        let exp_unix = std::http::query_param(ctx.params, "exp").parse_int() or - 1;
+        let sig = std::http::query_param(ctx.params, "sig");
+
+        if !self.engine.ticket_ready() {
+            return json_error(503, "ticket signer is not configured");
+        }
+        if part_count_raw < 1 {
+            return json_error(400, "part_count must be at least 1");
+        }
+        let part_count: proto::ItemCount = proto::ItemCount(part_count_raw) or clamp;
+        let payload = proto::canonical_mp_complete_payload(
+            ticket_id,
+            upload_id,
+            part_count,
+            total_size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+        );
+        let verdict = self.engine.check_payload_ticket(ticket_id, payload, exp_unix, sig);
+        let (vstatus, vmsg) = verdict_status(verdict);
+        if vstatus != 0 {
+            return json_error(vstatus, vmsg);
+        }
+        if !self.engine.backend_servable(backend) {
+            return json_error(503, "unsupported backend");
+        }
+        let assembled = self.engine.assemble_parts(upload_id, part_count) or {
+            return depot_error_response(err);
+        };
+        if len(assembled) * 1B != total_size {
+            return json_error(400, "assembled size does not match the ticket");
+        }
+        if proto::sha256_bytes_hex(assembled) != sha256 {
+            return json_error(400, "assembled sha256 does not match the ticket");
+        }
+        self.engine.write_blob(backend, bucket, key, assembled, content_type) or {
+            return depot_error_response(err);
+        };
+        if !self.engine.consume_ticket(ticket_id) {
+            return json_error(410, "ticket already spent");
+        }
+        let now = std::time::current();
+        let meta = proto::ObjectMeta {
+            id: proto::object_id(bucket, key),
+            bucket: bucket,
+            key: key,
+            size: total_size,
+            sha256: sha256,
+            content_type: content_type,
+            backend: backend,
+            node_id: node_id,
+            node_url: self.engine.public_base(),
+            created_at: now,
+            updated_at: now,
+        };
+        let commit_sig = self.engine.sign_commit(
+            ticket_id,
+            bucket,
+            key,
+            total_size,
+            sha256,
+            content_type,
+            backend,
+            node_id,
+            exp_unix,
+        );
+        let notice = proto::CommitNotice {
+            ticket_id: ticket_id,
+            bucket: bucket,
+            key: key,
+            size: total_size,
+            sha256: sha256,
+            content_type: content_type,
+            backend: backend,
+            node_id: node_id,
+            exp_unix: exp_unix,
+            sig: commit_sig,
+        };
+        if len(self.engine.gateway_base()) > 0 {
+            if !self.post_commit(notice) {
+                let _ = self.engine.remove_blob(backend, bucket, key);
+                return json_error(502, "gateway rejected the commit receipt");
+            }
+        }
+        let _ = self.engine.cleanup_parts(upload_id);
+        self.engine.note_upload();
+        return json_response(200, proto::ObjectMeta::api_encode(meta));
+    }
+
+    /// `DELETE /mp/:upload_id` — abort a multipart session: verify the abort
+    /// ticket, consume it, and unlink every staged part.
+    fn handle_mp_abort(req: std::http::Request, ctx: std::http::Context) -> std::http::Response {
+        let upload_id = std::http::path_param(ctx.params, "upload_id");
+        if !proto::validate_upload_id(upload_id) {
+            return json_error(400, "invalid upload_id");
+        }
+        let ticket_id = std::http::query_param(ctx.params, "ticket_id");
+        let backend = proto::BackendKind::parse(std::http::query_param(ctx.params, "backend"));
+        let node_id = std::http::query_param(ctx.params, "node_id");
+        let exp_unix = std::http::query_param(ctx.params, "exp").parse_int() or - 1;
+        let sig = std::http::query_param(ctx.params, "sig");
+
+        if !self.engine.ticket_ready() {
+            return json_error(503, "ticket signer is not configured");
+        }
+        let payload = proto::canonical_mp_abort_payload(
+            ticket_id,
+            upload_id,
+            backend,
+            node_id,
+            exp_unix,
+        );
+        let verdict = self.engine.check_payload_ticket(ticket_id, payload, exp_unix, sig);
+        let (vstatus, vmsg) = verdict_status(verdict);
+        if vstatus != 0 {
+            return json_error(vstatus, vmsg);
+        }
+        if !self.engine.consume_ticket(ticket_id) {
+            return json_error(410, "ticket already spent");
+        }
+        let removed = self.engine.cleanup_parts(upload_id);
+        return json_response(
+            200,
+            "{\"upload_id\":\"" + std::json::escape_string(upload_id)
+                + "\",\"aborted\":true,\"parts_removed\":" + to_string(removed) + "}",
+        );
     }
 
     /// Write one transfer answer. On a live connection (`req.conn_fd >= 0`) the

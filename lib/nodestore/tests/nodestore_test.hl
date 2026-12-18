@@ -129,6 +129,87 @@ fn get_req(path: String) -> std::http::Request {
     return std::http::Request { method: "GET", path: path };
 }
 
+fn post_req(path: String) -> std::http::Request {
+    return std::http::Request { method: "POST", path: path };
+}
+
+fn delete_req(path: String) -> std::http::Request {
+    return std::http::Request { method: "DELETE", path: path };
+}
+
+/// The signed `PUT /mp/<upload_id>/<part_number>` path for a multipart part ticket.
+fn mp_part_path(
+    ticket_id: String,
+    upload_id: String,
+    part_number: Int,
+    bucket: String,
+    size: proto::ByteCount,
+    sha256: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp: Int,
+    sig: String
+) -> String {
+    let mut p = "/mp/" + upload_id + "/" + to_string(part_number);
+    p += "?ticket_id=" + proto::url_encode_query(ticket_id);
+    p += "&bucket=" + proto::url_encode_query(bucket);
+    p += "&size=" + to_string(size / 1B);
+    p += "&sha256=" + proto::url_encode_query(sha256);
+    p += "&backend=" + proto::url_encode_query(proto::BackendKind::name(backend));
+    p += "&node_id=" + proto::url_encode_query(node_id);
+    p += "&exp=" + to_string(exp);
+    p += "&sig=" + proto::url_encode_query(sig);
+    return p;
+}
+
+/// The signed `POST /mp/<upload_id>/complete` path for a multipart complete ticket.
+fn mp_complete_path(
+    ticket_id: String,
+    upload_id: String,
+    part_count: Int,
+    bucket: String,
+    key: String,
+    total_size: proto::ByteCount,
+    sha256: String,
+    content_type: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp: Int,
+    sig: String
+) -> String {
+    let mut p = "/mp/" + upload_id + "/complete";
+    p += "?ticket_id=" + proto::url_encode_query(ticket_id);
+    p += "&part_count=" + to_string(part_count);
+    p += "&bucket=" + proto::url_encode_query(bucket);
+    p += "&key=" + proto::url_encode_query(key);
+    p += "&total_size=" + to_string(total_size / 1B);
+    p += "&sha256=" + proto::url_encode_query(sha256);
+    p += "&content_type=" + proto::url_encode_query(content_type);
+    p += "&backend=" + proto::url_encode_query(proto::BackendKind::name(backend));
+    p += "&node_id=" + proto::url_encode_query(node_id);
+    p += "&exp=" + to_string(exp);
+    p += "&sig=" + proto::url_encode_query(sig);
+    return p;
+}
+
+/// The signed `DELETE /mp/<upload_id>` path for a multipart abort ticket.
+fn mp_abort_path(
+    ticket_id: String,
+    upload_id: String,
+    backend: proto::BackendKind,
+    node_id: String,
+    exp: Int,
+    sig: String
+) -> String {
+    let mut p = "/mp/" + upload_id;
+    p += "?ticket_id=" + proto::url_encode_query(ticket_id);
+    p += "&backend=" + proto::url_encode_query(proto::BackendKind::name(backend));
+    p += "&node_id=" + proto::url_encode_query(node_id);
+    p += "&exp=" + to_string(exp);
+    p += "&sig=" + proto::url_encode_query(sig);
+    return p;
+}
+
 /// A GET/HEAD request for `path` carrying `headers` (CRLF-joined, as the server
 /// hands them to a handler).
 fn req_with(path: String, method: String, headers: String) -> std::http::Request {
@@ -531,6 +612,347 @@ fn reservation_checks(root: String, node_id: String) {
         "backend_down",
         "an over-committed node refuses to bid",
     );
+}
+
+// ── Multipart upload session checks (DIRECTION.md §1) ────────────────────────
+
+/// Build a binary part payload from three literal fragments.
+fn part_bytes(a: String, b: String, c: String) -> Bytes {
+    return std::bytes::concat(
+        std::bytes::concat(std::bytes::from_string(a), std::bytes::from_int(0)),
+        std::bytes::concat(std::bytes::from_string(b), std::bytes::from_string(c)),
+    );
+}
+
+/// Cover multipart staging, assembly, ticket verification and cleanup: a
+/// 3-part binary-NUL payload assembled through `POST /mp/:id/complete`, plus
+/// `403` bad signature, `410` replay, `400` bad sha, `400` missing part and the
+/// `DELETE /mp/:id` abort path purging the staged parts.
+fn multipart_checks(root: String, key_file: String, node_id: String) {
+    let local_root = root + "/mp-local";
+    let mount_root = root + "/mp-mount";
+    let mp_dir = root + "/mp-staging";
+    mkdir_chain(local_root);
+    mkdir_chain(mount_root);
+    std::io::fs::write_file(mount_root + "/.depot-mounted", "1") or discard;
+
+    let signer = tickets::TicketSigner {
+        signer: std::secret::Signer { key_file: key_file },
+    };
+    let http = nodestore::NodeHttp {
+        engine: nodestore::NodeEngine {
+            local: backends::LocalBackend { root_dir: local_root },
+            mount: backends::MountBackend { mount_dir: mount_root },
+            gate: tickets::TicketGate {
+                signer: tickets::TicketSigner {
+                    signer: std::secret::Signer { key_file: key_file },
+                },
+            },
+            node_id: node_id,
+            gateway_url: "",
+            mp_dir: mp_dir,
+        },
+    };
+
+    let bucket = "media";
+    let key = "video/clip.bin";
+    let backend = proto::BackendKind::Local;
+    let ctype = "application/octet-stream";
+    let exp = std::time::unix(std::time::current()) + 300;
+    let upload_id = "mp-upload-0001";
+
+    // Three binary parts, each carrying NUL bytes (a String view would truncate).
+    let p1 = part_bytes("ab", "cd", "ef");
+    let p2 = part_bytes("gh", "ij", "kl");
+    let p3 = part_bytes("mn", "op", "qr");
+    let s1 = proto::sha256_bytes_hex(p1);
+    let s2 = proto::sha256_bytes_hex(p2);
+    let s3 = proto::sha256_bytes_hex(p3);
+    let assembled = std::bytes::concat(std::bytes::concat(p1, p2), p3);
+    let asha = proto::sha256_bytes_hex(assembled);
+    let total: proto::ByteCount = len(assembled) * 1B;
+
+    // ── part ticket verification: tampered sig -> 403 ────────────────────────
+    let t1 = "mp-part-t1";
+    let sig1 = signer.sign_hex(proto::canonical_mp_part_payload(
+        t1,
+        upload_id,
+        1,
+        len(p1) * 1B,
+        s1,
+        backend,
+        node_id,
+        exp,
+    ));
+    let bad_sig_path = mp_part_path(
+        t1,
+        upload_id,
+        1,
+        bucket,
+        len(p1) * 1B,
+        s1,
+        backend,
+        node_id,
+        exp,
+        flip_sig(sig1),
+    );
+    let bad_sig_resp = http.handle(put_req(bad_sig_path, p1));
+    std::test::assert_eq_int(bad_sig_resp.status, 403, "tampered part sig -> 403");
+
+    // ── bad sha -> 400 (ticket intact) ───────────────────────────────────────
+    let good1 = mp_part_path(
+        t1,
+        upload_id,
+        1,
+        bucket,
+        len(p1) * 1B,
+        s1,
+        backend,
+        node_id,
+        exp,
+        sig1,
+    );
+    let bad_sha = http.handle(put_req(good1, p2));
+    std::test::assert_eq_int(bad_sha.status, 400, "wrong part sha256 -> 400");
+
+    // ── part 1 stages (NUL-safe) ─────────────────────────────────────────────
+    let ok1 = http.handle(put_req(good1, p1));
+    std::test::assert_eq_int(ok1.status, 200, "part 1 upload -> 200");
+    std::test::assert(
+        std::io::fs::file_exists(mp_dir + "/" + upload_id + "/part-1"),
+        "staged part-1 exists after upload",
+    );
+    let staged1 = std::io::fs::read_bytes(mp_dir + "/" + upload_id + "/part-1") or raise;
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(staged1),
+        s1,
+        "staged part-1 carries the exact binary bytes",
+    );
+
+    // ── replay of the same part ticket -> 410 ────────────────────────────────
+    let replay = http.handle(put_req(good1, p1));
+    std::test::assert_eq_int(replay.status, 410, "part ticket replay -> 410");
+
+    // ── parts 2 and 3 ────────────────────────────────────────────────────────
+    let t2 = "mp-part-t2";
+    let sig2 = signer.sign_hex(proto::canonical_mp_part_payload(
+        t2,
+        upload_id,
+        2,
+        len(p2) * 1B,
+        s2,
+        backend,
+        node_id,
+        exp,
+    ));
+    let ok2 = http.handle(put_req(
+        mp_part_path(t2, upload_id, 2, bucket, len(p2) * 1B, s2, backend, node_id, exp, sig2),
+        p2,
+    ));
+    std::test::assert_eq_int(ok2.status, 200, "part 2 upload -> 200");
+
+    let t3 = "mp-part-t3";
+    let sig3 = signer.sign_hex(proto::canonical_mp_part_payload(
+        t3,
+        upload_id,
+        3,
+        len(p3) * 1B,
+        s3,
+        backend,
+        node_id,
+        exp,
+    ));
+    let ok3 = http.handle(put_req(
+        mp_part_path(t3, upload_id, 3, bucket, len(p3) * 1B, s3, backend, node_id, exp, sig3),
+        p3,
+    ));
+    std::test::assert_eq_int(ok3.status, 200, "part 3 upload -> 200");
+
+    // ── complete: a missing part is a 400 (ask for 4 parts) ──────────────────
+    let tc_missing = "mp-complete-tm";
+    let sigc_missing = signer.sign_hex(proto::canonical_mp_complete_payload(
+        tc_missing,
+        upload_id,
+        4,
+        total,
+        asha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+    ));
+    let missing_resp = http.handle(post_req(mp_complete_path(
+        tc_missing,
+        upload_id,
+        4,
+        bucket,
+        key,
+        total,
+        asha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        sigc_missing,
+    )));
+    std::test::assert_eq_int(missing_resp.status, 400, "missing part -> 400");
+    std::test::assert(
+        !std::io::fs::file_exists(local_root + "/" + bucket + "/" + key),
+        "a rejected complete writes no blob",
+    );
+
+    // ── complete: tampered complete sig -> 403 ───────────────────────────────
+    let tc = "mp-complete-t1";
+    let sigc = signer.sign_hex(proto::canonical_mp_complete_payload(
+        tc,
+        upload_id,
+        3,
+        total,
+        asha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+    ));
+    let bad_complete = http.handle(post_req(mp_complete_path(
+        tc,
+        upload_id,
+        3,
+        bucket,
+        key,
+        total,
+        asha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        flip_sig(sigc),
+    )));
+    std::test::assert_eq_int(bad_complete.status, 403, "tampered complete sig -> 403");
+
+    // ── complete: the real assembly + commit ─────────────────────────────────
+    let complete_path = mp_complete_path(
+        tc,
+        upload_id,
+        3,
+        bucket,
+        key,
+        total,
+        asha,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        sigc,
+    );
+    let done = http.handle(post_req(complete_path));
+    std::test::assert_eq_int(done.status, 200, "multipart complete -> 200");
+    std::test::assert_eq_str(field_of(done.body, "bucket"), bucket, "meta carries bucket");
+    std::test::assert_eq_str(field_of(done.body, "key"), key, "meta carries key");
+    std::test::assert_eq_str(field_of(done.body, "sha256"), asha, "meta carries sha256");
+    std::test::assert_eq_str(field_of(done.body, "node_id"), node_id, "meta carries node_id");
+
+    // The assembled blob on disk is the byte-exact concatenation of the parts
+    // (NUL bytes intact) — the sha256 of all three parts in order.
+    let stored = std::io::fs::read_bytes(local_root + "/" + bucket + "/" + key) or raise;
+    std::test::assert_eq_int(len(stored), len(assembled), "blob length equals the sum of parts");
+    std::test::assert_eq_str(
+        proto::sha256_bytes_hex(stored),
+        asha,
+        "assembled blob sha256 equals the concatenated-part sha256",
+    );
+    std::test::assert(
+        proto::sha256_bytes_hex(stored) != s1,
+        "the blob is NOT just the first part",
+    );
+
+    // Staged parts are purged on complete.
+    std::test::assert_eq_int(
+        std::io::fs::list_dir_count(mp_dir + "/" + upload_id) or - 1,
+        0,
+        "staged parts purged after complete",
+    );
+
+    // Replaying the complete ticket -> 410.
+    let complete_replay = http.handle(post_req(complete_path));
+    std::test::assert_eq_int(complete_replay.status, 410, "complete replay -> 410");
+
+    // ── abort flow: stage a part, then DELETE /mp/:id purges it ───────────────
+    let upload_id2 = "mp-upload-0002";
+    let ta = "mp-part-ta";
+    let siga = signer.sign_hex(proto::canonical_mp_part_payload(
+        ta,
+        upload_id2,
+        1,
+        len(p1) * 1B,
+        s1,
+        backend,
+        node_id,
+        exp,
+    ));
+    let abort_part = http.handle(put_req(
+        mp_part_path(ta, upload_id2, 1, bucket, len(p1) * 1B, s1, backend, node_id, exp, siga),
+        p1,
+    ));
+    std::test::assert_eq_int(abort_part.status, 200, "abort-flow part 1 upload -> 200");
+    std::test::assert(
+        std::io::fs::file_exists(mp_dir + "/" + upload_id2 + "/part-1"),
+        "abort-flow staged part exists before abort",
+    );
+
+    let tab = "mp-abort-t1";
+    let sigab = signer.sign_hex(proto::canonical_mp_abort_payload(
+        tab,
+        upload_id2,
+        backend,
+        node_id,
+        exp,
+    ));
+    let abort_path = mp_abort_path(tab, upload_id2, backend, node_id, exp, sigab);
+    let aborted = http.handle(delete_req(abort_path));
+    std::test::assert_eq_int(aborted.status, 200, "abort -> 200");
+    std::test::assert_eq_str(field_of(aborted.body, "upload_id"), upload_id2, "abort echoes id");
+    std::test::assert_eq_int(
+        std::io::fs::list_dir_count(mp_dir + "/" + upload_id2) or - 1,
+        0,
+        "staged parts purged after abort",
+    );
+    std::test::assert(
+        !std::io::fs::file_exists(mp_dir + "/" + upload_id2 + "/part-1"),
+        "staged part-1 is gone after abort",
+    );
+    // The abort ticket is single-use too.
+    let abort_replay = http.handle(delete_req(abort_path));
+    std::test::assert_eq_int(abort_replay.status, 410, "abort replay -> 410");
+
+    // A complete ticket for the aborted session is rejected (its part is gone).
+    let tcd = "mp-complete-td";
+    let sigcd = signer.sign_hex(proto::canonical_mp_complete_payload(
+        tcd,
+        upload_id2,
+        1,
+        len(p1) * 1B,
+        s1,
+        ctype,
+        backend,
+        node_id,
+        exp,
+    ));
+    let after_abort = http.handle(post_req(mp_complete_path(
+        tcd,
+        upload_id2,
+        1,
+        bucket,
+        "video/aborted.bin",
+        len(p1) * 1B,
+        s1,
+        ctype,
+        backend,
+        node_id,
+        exp,
+        sigcd,
+    )));
+    std::test::assert_eq_int(after_abort.status, 400, "complete after abort -> 400 (parts gone)");
 }
 
 fn main() {
@@ -1200,6 +1622,9 @@ fn main() {
 
     // ── Placement reservations: holds, headroom, losers, winners, expiry ─────
     reservation_checks(fx.root, node_id);
+
+    // ── Multipart upload sessions: staging, assembly, replay, abort ──────────
+    multipart_checks(fx.root, fx.key_file, node_id);
 
     std::test::assert(std::io::fs::file_exists(fx.root), "fixture root exists before dissolve");
 }
