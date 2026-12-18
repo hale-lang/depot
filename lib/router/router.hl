@@ -108,6 +108,37 @@ fn activity_copy(e: proto::ActivityEntry) -> proto::ActivityEntry {
     };
 }
 
+// ── Multipart upload sessions (DIRECTION.md §1) ───────────────────────────────
+
+/// One live multipart upload session: the control plane's record of a large
+/// object being uploaded in bounded parts. `state` is `"active"` until a
+/// complete ticket is minted (then `"completed"`); an abort removes the record
+/// from the table outright. `node_url` is the winning node's transfer base URL,
+/// so every part/complete/abort URL targets the node that will hold the blob.
+type MultipartSession {
+    upload_id: String;
+    bucket: String;
+    key: String;
+    content_type: String;
+    expected_size: proto::ByteCount;
+    node_id: String;
+    node_url: String;
+    backend: proto::BackendKind;
+    expires_at: Time;
+    state: String;
+}
+
+/// Bounded table of live multipart sessions keyed by `upload_id`. The control
+/// plane mints one record per `POST /api/multipart`, then resolves the same
+/// record for every part ticket, the complete ticket and the abort ticket —
+/// the single source of truth for which node a session belongs to.
+@form(hashmap)
+locus MultipartTable {
+    capacity {
+        pool entries of MultipartSession indexed_by upload_id;
+    }
+}
+
 // ── The router ────────────────────────────────────────────────────────────────
 
 @sealed
@@ -125,6 +156,8 @@ locus StorageRouter {
         directory: NodeDirectory = NodeDirectory { };
         /// Bounded recent-activity ring (newest 64 mutations) for the admin plane.
         activity: ActivityRing = ActivityRing { };
+        /// Live multipart upload sessions keyed by `upload_id` (DIRECTION.md §1).
+        multipart: MultipartTable = MultipartTable { };
         /// Lifetime count of recorded mutations (drives the admin `total` and the
         /// monotonic `seq` stamped onto each `ActivityEntry`).
         activity_seq: proto::ItemCount = 0;
@@ -665,6 +698,266 @@ locus StorageRouter {
         return proto::Empty { };
     }
 
+    // ── Multipart upload sessions (DIRECTION.md §1) ───────────────────────────
+
+    /// Monotonic, validation-clean upload id: `mpu-<unix>-<pid>-<seq>`.
+    fn next_upload_id() -> String {
+        self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
+        let stamp = std::time::unix(std::time::current());
+        return f"mpu-{stamp}-{std::process::pid()}-{Int(self.seq)}";
+    }
+
+    /// A node base URL without a trailing slash, ready for a path suffix.
+    fn base_no_slash(node_url: String) -> String {
+        if node_url.ends_with("/") {
+            return node_url.trim_suffix("/");
+        }
+        return node_url;
+    }
+
+    /// The session that is still open for a part / complete ticket: a missing
+    /// id is NotFound, a session whose complete ticket was already minted is a
+    /// Conflict (nothing may be added after it), anything else is Invalid.
+    fn live_session(upload_id: String) -> MultipartSession fallible(proto::DepotError) {
+        if !proto::validate_upload_id(upload_id) {
+            fail proto::DepotError::Invalid("invalid upload_id");
+        }
+        if !self.multipart.has(upload_id) {
+            fail proto::DepotError::NotFound("multipart session not found");
+        }
+        let s = self.multipart.get(upload_id) or fail proto::DepotError::Internal(
+            "multipart table read failed",
+        );
+        if s.state != "active" {
+            fail proto::DepotError::Conflict("multipart session already completed");
+        }
+        return s;
+    }
+
+    /// Open a multipart upload session: validate bucket/key, gate quota on the
+    /// expected size, pick the winning node (placement auction, else the static
+    /// fallback) and record the session in the bounded MultipartTable.
+    @bounded_by(multipart)
+    fn create_multipart(
+        req: proto::MultipartCreateReq
+    ) -> proto::MultipartCreateResp fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(req.bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_object_key(req.key) {
+            fail proto::DepotError::Invalid("invalid object key");
+        }
+        if req.expected_size < 0KiB {
+            fail proto::DepotError::Invalid("expected_size must be non-negative");
+        }
+        let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
+        self.backend_routable(cfg.backend) or raise;
+        // Quota gate BEFORE minting anything: no session is opened for a doomed
+        // upload and no node wastes a reservation on one.
+        self.catalog.check_quota(req.bucket, req.key, req.expected_size) or raise;
+        let winner = self.pick_node(proto::UploadTicketReq {
+            bucket: req.bucket,
+            key: req.key,
+            size: req.expected_size,
+            sha256: "",
+            content_type: req.content_type,
+        }, cfg) or raise;
+        let upload_id = self.next_upload_id();
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let base = self.base_no_slash(winner.transfer_url);
+        self.multipart.set(MultipartSession {
+            upload_id: upload_id,
+            bucket: req.bucket,
+            key: req.key,
+            content_type: req.content_type,
+            expected_size: req.expected_size,
+            node_id: winner.node_id,
+            node_url: base,
+            backend: cfg.backend,
+            expires_at: expires_at,
+            state: "active",
+        });
+        return proto::MultipartCreateResp {
+            upload_id: upload_id,
+            bucket: req.bucket,
+            key: req.key,
+            node_id: winner.node_id,
+            node_url: base,
+            backend: cfg.backend,
+            expires_at: expires_at,
+        };
+    }
+
+    /// Mint a one-time HMAC-signed PUT URL for one part of a live session:
+    /// `<node_url>/mp/<upload_id>/<part_number>?ticket_id=&bucket=&size=&sha256=
+    /// &backend=&node_id=&exp=&sig=`.
+    fn sign_multipart_part(
+        req: proto::MultipartPartReq
+    ) -> proto::MultipartPartResp fallible(proto::DepotError) {
+        let s = self.live_session(req.upload_id) or raise;
+        if Int(req.part_number) < 1 || Int(req.part_number) > 10000 {
+            fail proto::DepotError::Invalid("part_number must be 1..=10000");
+        }
+        if req.size < 0KiB {
+            fail proto::DepotError::Invalid("part size must be non-negative");
+        }
+        if !proto::validate_sha256_hex(req.sha256) {
+            fail proto::DepotError::Invalid("sha256 must be 64 lowercase hex chars");
+        }
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let exp_unix = std::time::unix(expires_at);
+        let ticket_id = self.next_ticket_id("mpp");
+        let sig = self.signer.sign_hex(proto::canonical_mp_part_payload(
+            ticket_id,
+            s.upload_id,
+            req.part_number,
+            req.size,
+            req.sha256,
+            s.backend,
+            s.node_id,
+            exp_unix,
+        ));
+        let mut url = s.node_url + "/mp/" + proto::url_encode_query(s.upload_id) + "/"
+            + to_string(req.part_number);
+        url += "?ticket_id=" + proto::url_encode_query(ticket_id);
+        url += "&bucket=" + proto::url_encode_query(s.bucket);
+        url += "&size=" + to_string(req.size / 1B);
+        url += "&sha256=" + proto::url_encode_query(req.sha256);
+        url += "&backend=" + proto::url_encode_query(proto::BackendKind::name(s.backend));
+        url += "&node_id=" + proto::url_encode_query(s.node_id);
+        url += "&exp=" + to_string(exp_unix);
+        url += "&sig=" + proto::url_encode_query(sig);
+        self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        return proto::MultipartPartResp {
+            upload_id: s.upload_id,
+            part_number: req.part_number,
+            ticket_id: ticket_id,
+            method: "PUT",
+            upload_url: url,
+            node_id: s.node_id,
+            expires_at: expires_at,
+        };
+    }
+
+    /// Mint a one-time HMAC-signed POST URL that asks the node to assemble the
+    /// staged parts and commit the blob: `<node_url>/mp/<upload_id>/complete`
+    /// with `ticket_id, part_count, bucket, key, total_size, sha256,
+    /// content_type, backend, node_id, exp, sig`. Quota is re-checked against
+    /// the total size before the ticket is minted, and the session is marked
+    /// `completed` so no further part tickets can be minted for it.
+    @bounded_by(multipart)
+    fn complete_multipart(
+        req: proto::MultipartCompleteReq
+    ) -> proto::MultipartCompleteResp fallible(proto::DepotError) {
+        let s = self.live_session(req.upload_id) or raise;
+        if Int(req.part_count) < 1 {
+            fail proto::DepotError::Invalid("part_count must be at least 1");
+        }
+        if req.total_size < 0KiB {
+            fail proto::DepotError::Invalid("total_size must be non-negative");
+        }
+        if !proto::validate_sha256_hex(req.sha256) {
+            fail proto::DepotError::Invalid("sha256 must be 64 lowercase hex chars");
+        }
+        self.catalog.check_quota(s.bucket, s.key, req.total_size) or raise;
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let exp_unix = std::time::unix(expires_at);
+        let ticket_id = self.next_ticket_id("mpc");
+        let sig = self.signer.sign_hex(proto::canonical_mp_complete_payload(
+            ticket_id,
+            s.upload_id,
+            req.part_count,
+            req.total_size,
+            req.sha256,
+            s.content_type,
+            s.backend,
+            s.node_id,
+            exp_unix,
+        ));
+        let mut url = s.node_url + "/mp/" + proto::url_encode_query(s.upload_id) + "/complete";
+        url += "?ticket_id=" + proto::url_encode_query(ticket_id);
+        url += "&part_count=" + to_string(req.part_count);
+        url += "&bucket=" + proto::url_encode_query(s.bucket);
+        url += "&key=" + proto::url_encode_query(s.key);
+        url += "&total_size=" + to_string(req.total_size / 1B);
+        url += "&sha256=" + proto::url_encode_query(req.sha256);
+        url += "&content_type=" + proto::url_encode_query(s.content_type);
+        url += "&backend=" + proto::url_encode_query(proto::BackendKind::name(s.backend));
+        url += "&node_id=" + proto::url_encode_query(s.node_id);
+        url += "&exp=" + to_string(exp_unix);
+        url += "&sig=" + proto::url_encode_query(sig);
+        self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        self.multipart.set(MultipartSession {
+            upload_id: s.upload_id,
+            bucket: s.bucket,
+            key: s.key,
+            content_type: s.content_type,
+            expected_size: s.expected_size,
+            node_id: s.node_id,
+            node_url: s.node_url,
+            backend: s.backend,
+            expires_at: s.expires_at,
+            state: "completed",
+        });
+        return proto::MultipartCompleteResp {
+            upload_id: s.upload_id,
+            ticket_id: ticket_id,
+            method: "POST",
+            complete_url: url,
+            node_id: s.node_id,
+            expires_at: expires_at,
+        };
+    }
+
+    /// Mint a one-time HMAC-signed DELETE URL that asks the node to purge the
+    /// staged parts: `<node_url>/mp/<upload_id>?ticket_id=&node_id=&exp=&sig=`.
+    /// The session is dropped from the table either way — an aborted session
+    /// can no longer mint part or complete tickets.
+    @bounded_by(multipart)
+    fn abort_multipart(
+        req: proto::MultipartAbortReq
+    ) -> proto::MultipartAbortResp fallible(proto::DepotError) {
+        if !proto::validate_upload_id(req.upload_id) {
+            fail proto::DepotError::Invalid("invalid upload_id");
+        }
+        if !self.multipart.has(req.upload_id) {
+            fail proto::DepotError::NotFound("multipart session not found");
+        }
+        let s = self.multipart.get(req.upload_id) or fail proto::DepotError::Internal(
+            "multipart table read failed",
+        );
+        let expires_at = std::time::current() + self.ticket_ttl;
+        let exp_unix = std::time::unix(expires_at);
+        let ticket_id = self.next_ticket_id("mpa");
+        let sig = self.signer.sign_hex(proto::canonical_mp_abort_payload(
+            ticket_id,
+            s.upload_id,
+            s.backend,
+            s.node_id,
+            exp_unix,
+        ));
+        let mut url = s.node_url + "/mp/" + proto::url_encode_query(s.upload_id);
+        url += "?ticket_id=" + proto::url_encode_query(ticket_id);
+        url += "&node_id=" + proto::url_encode_query(s.node_id);
+        url += "&exp=" + to_string(exp_unix);
+        url += "&sig=" + proto::url_encode_query(sig);
+        self.multipart.remove(req.upload_id) or discard;
+        self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        return proto::MultipartAbortResp {
+            upload_id: s.upload_id,
+            aborted: true,
+            ticket_id: ticket_id,
+            method: "DELETE",
+            abort_url: url,
+            node_id: s.node_id,
+        };
+    }
+
+    /// Number of multipart sessions currently held in the bounded table.
+    fn multipart_len() -> proto::ItemCount {
+        return proto::ItemCount(self.multipart.len()) or clamp;
+    }
+
     // ── Cache observability (test seam) ───────────────────────────────────────
 
     fn cache_hit_count() -> proto::ItemCount {
@@ -724,4 +1017,8 @@ api DepotApi {
     rpc StorageRouter::commit_upload at "POST /api/commits";
     rpc StorageRouter::get_object at "GET /api/objects/{bucket}/{key}";
     rpc StorageRouter::delete_object at "DELETE /api/objects/{bucket}/{key}" status: 204;
+    rpc StorageRouter::create_multipart at "POST /api/multipart" status: 201;
+    rpc StorageRouter::sign_multipart_part at "POST /api/multipart/{upload_id}/parts";
+    rpc StorageRouter::complete_multipart at "POST /api/multipart/{upload_id}/complete";
+    rpc StorageRouter::abort_multipart at "DELETE /api/multipart/{upload_id}";
 }

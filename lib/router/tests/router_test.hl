@@ -1028,4 +1028,387 @@ fn main() {
         dummy_activity()
     };
     std::test::assert_eq_str(empty_tag, "empty", "pop on an empty ring fails");
+
+    // ── Multipart upload sessions (DIRECTION.md §1) ───────────────────────────
+    // A dedicated router over the same catalog so the sections above keep their
+    // exact counters; it starts from the persisted catalog snapshot.
+    let mp = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: cat_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096/",
+    };
+    mp.create_bucket(proto::CreateBucket {
+        name: "mp-bucket",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 16B,
+    }) or raise;
+    std::test::assert_eq_int(Int(mp.multipart_len()), 0, "no multipart sessions at birth");
+
+    // create_multipart mints a session, stamped with the winning node and a
+    // trailing slash stripped off the node base URL.
+    let ses = mp.create_multipart(proto::MultipartCreateReq {
+        bucket: "mp-bucket",
+        key: "big.bin",
+        content_type: "application/octet-stream",
+        expected_size: 10B,
+    }) or raise;
+    std::test::assert_eq_str(ses.bucket, "mp-bucket", "session bucket echoed");
+    std::test::assert_eq_str(ses.key, "big.bin", "session key echoed");
+    std::test::assert_eq_str(ses.node_id, "node-1", "session targets the static node");
+    std::test::assert_eq_str(
+        ses.node_url,
+        "http://127.0.0.1:8096",
+        "session node_url has no trailing slash",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(ses.backend),
+        "local",
+        "session carries the bucket backend",
+    );
+    std::test::assert(proto::validate_upload_id(ses.upload_id), "minted upload_id validates");
+    std::test::assert_eq_int(Int(mp.multipart_len()), 1, "one session recorded");
+
+    // An invalid bucket name never opens a session.
+    let mut bad_mp_tag = "ok";
+    let _bad_mp = mp.create_multipart(proto::MultipartCreateReq {
+        bucket: "Not A Bucket",
+        key: "x.bin",
+        content_type: "application/octet-stream",
+        expected_size: 1B,
+    }) or {
+        bad_mp_tag = tag_of(err);
+        proto::MultipartCreateResp {
+            upload_id: "",
+            bucket: "",
+            key: "",
+            node_id: "",
+            node_url: "",
+            backend: proto::BackendKind::Local,
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(bad_mp_tag, "invalid", "invalid bucket name rejected");
+    std::test::assert_eq_int(Int(mp.multipart_len()), 1, "rejected create opened no session");
+
+    // sign_multipart_part: part 1 of the session, sha256 of "hello" (5B).
+    let p1_sha = proto::sha256_hex("hello");
+    let p1 = mp.sign_multipart_part(proto::MultipartPartReq {
+        upload_id: ses.upload_id,
+        part_number: 1,
+        size: 5B,
+        sha256: p1_sha,
+    }) or raise;
+    std::test::assert_eq_str(p1.method, "PUT", "part ticket method is PUT");
+    std::test::assert_eq_str(p1.upload_id, ses.upload_id, "part ticket echoes upload_id");
+    std::test::assert_eq_int(Int(p1.part_number), 1, "part ticket echoes part_number");
+    std::test::assert_eq_str(p1.node_id, "node-1", "part ticket targets the session node");
+    let p1_base = "http://127.0.0.1:8096/mp/" + ses.upload_id + "/1?ticket_id=" + p1.ticket_id;
+    std::test::assert(p1.upload_url.starts_with(p1_base), "part URL points at the node part path");
+    std::test::assert(
+        std::str::contains(p1.upload_url, "&bucket=mp-bucket"),
+        "part URL carries the session bucket",
+    );
+    std::test::assert(std::str::contains(p1.upload_url, "&size=5"), "part URL carries the size");
+    std::test::assert(
+        std::str::contains(p1.upload_url, "&sha256=" + p1_sha),
+        "part URL carries the part sha256",
+    );
+    std::test::assert(
+        std::str::contains(p1.upload_url, "&backend=local"),
+        "part URL carries the backend",
+    );
+    std::test::assert(
+        std::str::contains(p1.upload_url, "&node_id=node-1"),
+        "part URL carries the node id",
+    );
+
+    // The part ticket is verifiable with the shared signer over the canonical
+    // part payload the node will rebuild (the gateway's HMAC is the only proof).
+    let mut part_ticket = "";
+    let mut part_exp = 0;
+    let mut part_sig = "";
+    let mut query = "";
+    for seg in p1.upload_url.split("?") {
+        query = seg;
+    }
+    std::test::assert(len(query) > 0, "part URL carries a query string");
+    let mut qi = 0;
+    for pair in query.split("&") {
+        let (k, v) = pair.cut("=") or(pair, "");
+        if qi == 0 {
+            part_ticket = v;
+        }
+        if k == "exp" {
+            part_exp = v.parse_int() or - 1;
+        }
+        if k == "sig" {
+            part_sig = v;
+        }
+        qi = qi + 1;
+    }
+    let part_payload = proto::canonical_mp_part_payload(
+        part_ticket,
+        ses.upload_id,
+        1,
+        5B,
+        p1_sha,
+        proto::BackendKind::Local,
+        "node-1",
+        part_exp,
+    );
+    std::test::assert(
+        signer.verify_hex(part_payload, part_sig),
+        "part ticket signature verifies over the canonical part payload",
+    );
+    // The tampered payload (a different part number) must not verify.
+    let wrong_payload = proto::canonical_mp_part_payload(
+        part_ticket,
+        ses.upload_id,
+        2,
+        5B,
+        p1_sha,
+        proto::BackendKind::Local,
+        "node-1",
+        part_exp,
+    );
+    std::test::assert(
+        !signer.verify_hex(wrong_payload, part_sig),
+        "part ticket signature rejects a mutated part number",
+    );
+    // A malformed sha256 is refused before minting a ticket.
+    let minted_parts = Int(mp.tickets_minted_count());
+    let mut bad_part_tag = "ok";
+    let _bad_part = mp.sign_multipart_part(proto::MultipartPartReq {
+        upload_id: ses.upload_id,
+        part_number: 1,
+        size: 5B,
+        sha256: "deadbeef",
+    }) or {
+        bad_part_tag = tag_of(err);
+        proto::MultipartPartResp {
+            upload_id: "",
+            part_number: 1,
+            ticket_id: "",
+            method: "",
+            upload_url: "",
+            node_id: "",
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(bad_part_tag, "invalid", "malformed part sha256 rejected");
+    std::test::assert_eq_int(
+        Int(mp.tickets_minted_count()),
+        minted_parts,
+        "rejected part minted no ticket",
+    );
+
+    // An unknown upload_id is a NotFound, never a silent success.
+    let mut unknown_mp_tag = "ok";
+    let _unknown_mp = mp.sign_multipart_part(proto::MultipartPartReq {
+        upload_id: "mpu-does-not-exist",
+        part_number: 1,
+        size: 1B,
+        sha256: p1_sha,
+    }) or {
+        unknown_mp_tag = tag_of(err);
+        proto::MultipartPartResp {
+            upload_id: "",
+            part_number: 1,
+            ticket_id: "",
+            method: "",
+            upload_url: "",
+            node_id: "",
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(unknown_mp_tag, "not_found", "unknown session → NotFound");
+
+    // complete_multipart: quota is re-checked against the total size. The
+    // 16B cap holds nothing yet, so a 20B total is refused before minting.
+    let minted_before_complete = Int(mp.tickets_minted_count());
+    let mut over_mp_tag = "ok";
+    let _over_mp = mp.complete_multipart(proto::MultipartCompleteReq {
+        upload_id: ses.upload_id,
+        part_count: 4,
+        total_size: 20B,
+        sha256: p1_sha,
+    }) or {
+        over_mp_tag = tag_of(err);
+        proto::MultipartCompleteResp {
+            upload_id: "",
+            ticket_id: "",
+            method: "",
+            complete_url: "",
+            node_id: "",
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(
+        over_mp_tag,
+        "quota_exceeded",
+        "multipart complete refuses a total over the bucket cap",
+    );
+    std::test::assert_eq_int(
+        Int(mp.tickets_minted_count()),
+        minted_before_complete,
+        "quota-rejected complete minted no ticket",
+    );
+
+    // A 10B total fits: the complete ticket is minted and the session flips to
+    // completed, so no later part ticket can be minted for it.
+    let comp = mp.complete_multipart(proto::MultipartCompleteReq {
+        upload_id: ses.upload_id,
+        part_count: 2,
+        total_size: 10B,
+        sha256: p1_sha,
+    }) or raise;
+    std::test::assert_eq_str(comp.method, "POST", "complete ticket method is POST");
+    std::test::assert_eq_str(comp.upload_id, ses.upload_id, "complete echoes upload_id");
+    std::test::assert_eq_str(comp.node_id, "node-1", "complete targets the session node");
+    let comp_base = "http://127.0.0.1:8096/mp/" + ses.upload_id + "/complete?ticket_id="
+        + comp.ticket_id;
+    std::test::assert(comp.complete_url.starts_with(comp_base), "complete URL path");
+    std::test::assert(
+        std::str::contains(comp.complete_url, "&part_count=2"),
+        "complete URL carries part_count",
+    );
+    std::test::assert(
+        std::str::contains(comp.complete_url, "&key=big.bin"),
+        "complete URL carries the object key",
+    );
+    std::test::assert(
+        std::str::contains(comp.complete_url, "&total_size=10"),
+        "complete URL carries total_size",
+    );
+    std::test::assert(
+        std::str::contains(comp.complete_url, "&content_type=application%2Foctet-stream")
+            || std::str::contains(comp.complete_url, "&content_type=application/octet-stream"),
+        "complete URL carries content_type",
+    );
+    let mut complete_ticket = "";
+    let mut complete_exp = 0;
+    let mut complete_sig = "";
+    let mut cquery = "";
+    for seg in comp.complete_url.split("?") {
+        cquery = seg;
+    }
+    let mut ci = 0;
+    for pair in cquery.split("&") {
+        let (k, v) = pair.cut("=") or(pair, "");
+        if ci == 0 {
+            complete_ticket = v;
+        }
+        if k == "exp" {
+            complete_exp = v.parse_int() or - 1;
+        }
+        if k == "sig" {
+            complete_sig = v;
+        }
+        ci = ci + 1;
+    }
+    let complete_payload = proto::canonical_mp_complete_payload(
+        complete_ticket,
+        ses.upload_id,
+        2,
+        10B,
+        p1_sha,
+        "application/octet-stream",
+        proto::BackendKind::Local,
+        "node-1",
+        complete_exp,
+    );
+    std::test::assert(
+        signer.verify_hex(complete_payload, complete_sig),
+        "complete ticket signature verifies over the canonical complete payload",
+    );
+
+    // The session is now completed: a further part ticket is a Conflict.
+    let mut completed_part_tag = "ok";
+    let _late_part = mp.sign_multipart_part(proto::MultipartPartReq {
+        upload_id: ses.upload_id,
+        part_number: 3,
+        size: 1B,
+        sha256: p1_sha,
+    }) or {
+        completed_part_tag = tag_of(err);
+        proto::MultipartPartResp {
+            upload_id: "",
+            part_number: 3,
+            ticket_id: "",
+            method: "",
+            upload_url: "",
+            node_id: "",
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(
+        completed_part_tag,
+        "conflict",
+        "part ticket after complete is a Conflict",
+    );
+
+    // abort_multipart: a fresh session is dropped from the table and its abort
+    // ticket verifies over the canonical abort payload.
+    let ses2 = mp.create_multipart(proto::MultipartCreateReq {
+        bucket: "mp-bucket",
+        key: "other.bin",
+        content_type: "application/octet-stream",
+        expected_size: 0KiB,
+    }) or raise;
+    std::test::assert_eq_int(Int(mp.multipart_len()), 2, "second session recorded");
+    let ab = mp.abort_multipart(proto::MultipartAbortReq { upload_id: ses2.upload_id }) or raise;
+    std::test::assert(ab.aborted, "abort response reports aborted");
+    std::test::assert_eq_str(ab.upload_id, ses2.upload_id, "abort echoes upload_id");
+    std::test::assert_eq_str(ab.method, "DELETE", "abort ticket method is DELETE");
+    let ab_base = "http://127.0.0.1:8096/mp/" + ses2.upload_id + "?ticket_id=" + ab.ticket_id;
+    std::test::assert(ab.abort_url.starts_with(ab_base), "abort URL path");
+    std::test::assert_eq_int(Int(mp.multipart_len()), 1, "abort dropped the session");
+    let mut abort_ticket = "";
+    let mut abort_exp = 0;
+    let mut abort_sig = "";
+    let mut aquery = "";
+    for seg in ab.abort_url.split("?") {
+        aquery = seg;
+    }
+    let mut ai = 0;
+    for pair in aquery.split("&") {
+        let (k, v) = pair.cut("=") or(pair, "");
+        if ai == 0 {
+            abort_ticket = v;
+        }
+        if k == "exp" {
+            abort_exp = v.parse_int() or - 1;
+        }
+        if k == "sig" {
+            abort_sig = v;
+        }
+        ai = ai + 1;
+    }
+    let abort_payload = proto::canonical_mp_abort_payload(
+        abort_ticket,
+        ses2.upload_id,
+        proto::BackendKind::Local,
+        "node-1",
+        abort_exp,
+    );
+    std::test::assert(
+        signer.verify_hex(abort_payload, abort_sig),
+        "abort ticket signature verifies over the canonical abort payload",
+    );
+    // Aborting twice is a NotFound (the session is gone).
+    let mut abort_again_tag = "ok";
+    let _ab_again = mp.abort_multipart(proto::MultipartAbortReq { upload_id: ses2.upload_id }) or {
+        abort_again_tag = tag_of(err);
+        proto::MultipartAbortResp {
+            upload_id: "",
+            aborted: false,
+            ticket_id: "",
+            method: "",
+            abort_url: "",
+            node_id: "",
+        }
+    };
+    std::test::assert_eq_str(abort_again_tag, "not_found", "second abort is a NotFound");
 }
