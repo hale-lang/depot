@@ -370,6 +370,28 @@ locus TicketGate {
         return TicketVerdict::Accepted;
     }
 
+    /// Verify a multipart ticket's HMAC over an already-built canonical payload,
+    /// its expiry, and its single-use state (no consume). The payload string is
+    /// built by the caller from `proto::canonical_mp_part_payload`,
+    /// `canonical_mp_complete_payload`, or `canonical_mp_abort_payload`.
+    fn check_payload(
+        ticket_id: String,
+        payload: String,
+        exp_unix: Int,
+        sig: String
+    ) -> TicketVerdict {
+        if !self.signer.verify_hex(payload, sig) {
+            return TicketVerdict::BadSignature;
+        }
+        if expired(exp_unix) {
+            return TicketVerdict::Expired;
+        }
+        if self.used.contains(ticket_id) {
+            return TicketVerdict::AlreadySpent;
+        }
+        return TicketVerdict::Accepted;
+    }
+
     /// Mark `ticket_id` spent. Returns false when it was already spent (a replay).
     fn consume(ticket_id: String) -> Bool {
         if self.used.contains(ticket_id) {

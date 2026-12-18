@@ -674,6 +674,148 @@ fn content_range_unsatisfiable(total: Int) -> String {
 /// ETag `sha256` (the bare hex digest, quoted or not on the wire). `*` matches
 /// any representation; each comma-separated item may carry a `W/` weak prefix
 /// and surrounding double quotes.
+// ── Multipart upload sessions (DIRECTION.md §1) ───────────────────────────────
+// A multipart session lets a client upload a large object in bounded parts.
+// The gateway mints a session (`upload_id`), then per-part and per-complete
+// presigned tickets; the node stages, assembles and commits the blob.
+
+/// Part number within a multipart upload: 1..=10000 (S3-compatible bound).
+type PartNumber = Int { range: 1..=10000; }
+
+/// Request to create a multipart upload session.
+type MultipartCreateReq {
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    content_type: String = "application/octet-stream" `json:"content_type"`;
+    expected_size: ByteCount = 0KiB `json:"expected_size"`;
+}
+
+/// Response after creating a multipart upload session.
+type MultipartCreateResp {
+    upload_id: String `json:"upload_id"`;
+    bucket: String `json:"bucket"`;
+    key: String `json:"key"`;
+    node_id: String `json:"node_id"`;
+    node_url: String `json:"node_url"`;
+    backend: BackendKind `json:"backend"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+/// Request to upload one part of a multipart session.
+type MultipartPartReq {
+    upload_id: String `json:"upload_id"`;
+    part_number: PartNumber `json:"part_number"`;
+    size: ByteCount `json:"size"`;
+    sha256: String `json:"sha256"`;
+}
+
+/// Response after minting a presigned part-upload ticket.
+type MultipartPartResp {
+    upload_id: String `json:"upload_id"`;
+    part_number: PartNumber `json:"part_number"`;
+    ticket_id: String `json:"ticket_id"`;
+    method: String `json:"method"`;
+    upload_url: String `json:"upload_url"`;
+    node_id: String `json:"node_id"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+/// Request to complete a multipart upload session.
+type MultipartCompleteReq {
+    upload_id: String `json:"upload_id"`;
+    part_count: ItemCount `json:"part_count"`;
+    total_size: ByteCount `json:"total_size"`;
+    sha256: String `json:"sha256"`;
+}
+
+/// Response after completing a multipart upload session.
+type MultipartCompleteResp {
+    upload_id: String `json:"upload_id"`;
+    ticket_id: String `json:"ticket_id"`;
+    method: String `json:"method"`;
+    complete_url: String `json:"complete_url"`;
+    node_id: String `json:"node_id"`;
+    expires_at: Time `json:"expires_at"`;
+}
+
+/// Request to abort a multipart upload session.
+type MultipartAbortReq {
+    upload_id: String `json:"upload_id"`;
+}
+
+/// Response after aborting a multipart upload session.
+type MultipartAbortResp {
+    upload_id: String `json:"upload_id"`;
+    aborted: Bool `json:"aborted"`;
+    ticket_id: String `json:"ticket_id"`;
+    method: String `json:"method"`;
+    abort_url: String `json:"abort_url"`;
+    node_id: String `json:"node_id"`;
+}
+
+/// Validate an upload_id: 8..128 chars, alphanumeric, dashes and underscores only.
+fn validate_upload_id(s: String) -> Bool {
+    let n = len(s);
+    if n < 8 || n > 128 {
+        return false;
+    }
+    let bv = std::str::bytes_view(s);
+    for i in 0..n {
+        let c = bv.byte_at(i);
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+            || (c >= 65 && c <= 90) || c == 45 || c == 95;
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Canonical HMAC payload for a multipart part-upload ticket.
+fn canonical_mp_part_payload(
+    ticket_id: String,
+    upload_id: String,
+    part_number: PartNumber,
+    size: ByteCount,
+    sha256: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\nmp-part\n" + ticket_id + "\n" + upload_id + "\n" + to_string(part_number)
+        + "\n" + to_string(size / 1B) + "\n" + sha256 + "\n" + BackendKind::name(backend)
+        + "\n" + node_id + "\n" + to_string(exp_unix);
+}
+
+/// Canonical HMAC payload for a multipart complete ticket.
+fn canonical_mp_complete_payload(
+    ticket_id: String,
+    upload_id: String,
+    part_count: ItemCount,
+    total_size: ByteCount,
+    sha256: String,
+    content_type: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\nmp-complete\n" + ticket_id + "\n" + upload_id + "\n" + to_string(part_count)
+        + "\n" + to_string(total_size / 1B) + "\n" + sha256 + "\n" + content_type + "\n"
+        + BackendKind::name(backend) + "\n" + node_id + "\n" + to_string(exp_unix);
+}
+
+/// Canonical HMAC payload for a multipart abort ticket.
+fn canonical_mp_abort_payload(
+    ticket_id: String,
+    upload_id: String,
+    backend: BackendKind,
+    node_id: String,
+    exp_unix: Int
+) -> String {
+    return "v1\nmp-abort\n" + ticket_id + "\n" + upload_id + "\n"
+        + BackendKind::name(backend) + "\n" + node_id + "\n" + to_string(exp_unix);
+}
+
 fn etag_matches(if_none_match: String, sha256: String) -> Bool {
     let t = if_none_match.trim();
     if len(t) == 0 {

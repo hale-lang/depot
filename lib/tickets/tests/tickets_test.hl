@@ -303,6 +303,72 @@ fn main() {
     };
     std::test::assert_eq_str(d2_name, "already_spent", "download replay refused");
 
+    // ── TicketGate::check_payload: multipart tickets ────────────────────────
+    let mp_payload = proto::canonical_mp_part_payload(
+        "t-mp-1", "upload-abc", 1, 4096B, "deadbeef", backend, node_id, fresh_exp,
+    );
+    let mp_sig = signer.sign_hex(mp_payload);
+    std::test::assert_eq_int(len(mp_sig), 64, "mp part signature is 64 hex chars");
+    let mp1 = gate.check_payload("t-mp-1", mp_payload, fresh_exp, mp_sig);
+    let mp1_name = match mp1 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(mp1_name, "accepted", "fresh mp part ticket accepted");
+    std::test::assert(gate.consume("t-mp-1"), "mp part consume succeeds");
+    let mp2 = gate.check_payload("t-mp-1", mp_payload, fresh_exp, mp_sig);
+    let mp2_name = match mp2 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(mp2_name, "already_spent", "mp part replay refused");
+
+    // Tampered payload rejected.
+    let tampered_payload = proto::canonical_mp_part_payload(
+        "t-mp-1", "upload-abc", 2, 4096B, "deadbeef", backend, node_id, fresh_exp,
+    );
+    let mp3 = gate.check_payload("t-mp-1", tampered_payload, fresh_exp, mp_sig);
+    let mp3_name = match mp3 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(mp3_name, "bad_signature", "tampered mp part payload rejected");
+
+    // Expired mp ticket rejected.
+    let old_mp_exp = std::time::unix(std::time::current()) - 5;
+    let old_mp_payload = proto::canonical_mp_complete_payload(
+        "t-mp-old", "upload-abc", 3, 12288B, "cafe", "video/mp4", backend, node_id, old_mp_exp,
+    );
+    let old_mp_sig = signer.sign_hex(old_mp_payload);
+    let mp4 = gate.check_payload("t-mp-old", old_mp_payload, old_mp_exp, old_mp_sig);
+    let mp4_name = match mp4 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(mp4_name, "expired", "expired mp complete ticket refused");
+
+    // Abort ticket through check_payload.
+    let abort_payload = proto::canonical_mp_abort_payload(
+        "t-mp-abort", "upload-abc", backend, node_id, fresh_exp,
+    );
+    let abort_sig = signer.sign_hex(abort_payload);
+    let mp5 = gate.check_payload("t-mp-abort", abort_payload, fresh_exp, abort_sig);
+    let mp5_name = match mp5 {
+        .Accepted -> "accepted",
+        .BadSignature -> "bad_signature",
+        .Expired -> "expired",
+        .AlreadySpent -> "already_spent",
+    };
+    std::test::assert_eq_str(mp5_name, "accepted", "fresh mp abort ticket accepted");
+
     // ── Unconfigured fail-closed ─────────────────────────────────────────────
     let unset = tickets::TicketSigner {
         signer: std::secret::Signer { env_var: "DEPOT_TICKET_SECRET_DEFINITELY_UNSET" },

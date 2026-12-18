@@ -213,6 +213,9 @@ fn run_checks() fallible(CheckErr) {
     // ── RFC 9110 single byte-range parsing & If-None-Match ETag matching ───────
     run_range_and_etag_checks();
 
+    // ── Multipart upload session helpers ──────────────────────────────────────
+    run_multipart_checks() or raise;
+
     // ── Auction wire records: defaults and round-trip ──────────────────────────
     let req = proto::PlacementBidReq::api_decode(
         r#"{"auction_id":"a-1","bucket":"logs","key":"a","backend":"local","size":1024,"storage_class":"hot","reply_to":"_INBOX.x"}"#,
@@ -798,4 +801,127 @@ fn run_range_and_etag_checks() {
     );
     // The header value may also carry the digest unquoted.
     std::test::assert(proto::etag_matches(sha, sha), "unquoted digest matches");
+}
+
+/// ── Multipart upload session helpers ──────────────────────────────────────────
+fn run_multipart_checks() fallible(CheckErr) {
+    // ── validate_upload_id ─────────────────────────────────────────────────────
+    std::test::assert(proto::validate_upload_id("abcdefgh"), "min length 8 accepted");
+    std::test::assert(
+        proto::validate_upload_id("upload_2026-01"),
+        "dashes and underscores accepted",
+    );
+    std::test::assert(proto::validate_upload_id("ABCdef12"), "uppercase accepted");
+    std::test::assert(!proto::validate_upload_id(""), "empty rejected");
+    std::test::assert(!proto::validate_upload_id("abc"), "too short rejected");
+    std::test::assert(!proto::validate_upload_id(std::str::repeat("z", 129)), "too long rejected");
+    std::test::assert(!proto::validate_upload_id("abc def12"), "space rejected");
+    std::test::assert(!proto::validate_upload_id("abc/def12"), "slash rejected");
+    std::test::assert(!proto::validate_upload_id("abc.def12"), "dot rejected");
+
+    // ── PartNumber range enforcement ───────────────────────────────────────────
+    let mut oob_rejected = false;
+    let _ = proto::MultipartPartReq::api_decode(
+        r#"{"upload_id":"abcdefgh","part_number":0,"size":1024,"sha256":"aa"}"#,
+    ) or {
+        oob_rejected = true;
+        proto::MultipartPartReq {
+            upload_id: "",
+            part_number: 1,
+            size: 0KiB,
+            sha256: "",
+        }
+    };
+    std::test::assert(oob_rejected, "part_number 0 rejected on wire decode");
+
+    let ok_req = proto::MultipartPartReq::api_decode(
+        r#"{"upload_id":"abcdefgh","part_number":1,"size":1024,"sha256":"aa"}"#,
+    ) or raise;
+    std::test::assert_eq_int(Int(ok_req.part_number), 1, "part_number 1 accepted");
+
+    // ── MultipartCreateReq defaults ────────────────────────────────────────────
+    let create_req = proto::MultipartCreateReq::api_decode(
+        r#"{"bucket":"logs","key":"video.mp4"}"#,
+    ) or raise;
+    std::test::assert_eq_str(
+        create_req.content_type,
+        "application/octet-stream",
+        "default content_type",
+    );
+    std::test::assert(create_req.expected_size == 0KiB, "default expected_size is 0KiB");
+
+    let create_req2 = proto::MultipartCreateReq::api_decode(
+        r#"{"bucket":"logs","key":"video.mp4","content_type":"video/mp4","expected_size":1048576}"#,
+    ) or raise;
+    std::test::assert_eq_str(create_req2.content_type, "video/mp4", "explicit content_type");
+    std::test::assert(create_req2.expected_size == 1MiB, "explicit expected_size");
+
+    // ── canonical_mp_part_payload ──────────────────────────────────────────────
+    let part_payload = proto::canonical_mp_part_payload(
+        "t-1", "upload-abc", 2, 4096B, "deadbeef", proto::BackendKind::Local, "node-1", 9999999999,
+    );
+    std::test::assert(
+        std::str::contains(part_payload, "v1\nmp-part\n"),
+        "part payload starts with v1\nmp-part",
+    );
+    std::test::assert(
+        std::str::contains(part_payload, "upload-abc"),
+        "part payload contains upload_id",
+    );
+    std::test::assert(std::str::contains(part_payload, "2"), "part payload contains part_number");
+    std::test::assert(std::str::contains(part_payload, "deadbeef"), "part payload contains sha256");
+    std::test::assert(
+        std::str::contains(part_payload, "9999999999"),
+        "part payload contains exp_unix",
+    );
+
+    // ── canonical_mp_complete_payload ──────────────────────────────────────────
+    let complete_payload = proto::canonical_mp_complete_payload(
+        "t-2",
+        "upload-abc",
+        3,
+        12288B,
+        "cafe",
+        "video/mp4",
+        proto::BackendKind::Local,
+        "node-1",
+        8888888888,
+    );
+    std::test::assert(
+        std::str::contains(complete_payload, "v1\nmp-complete\n"),
+        "complete payload starts with v1\nmp-complete",
+    );
+    std::test::assert(
+        std::str::contains(complete_payload, "upload-abc"),
+        "complete payload contains upload_id",
+    );
+    std::test::assert(
+        std::str::contains(complete_payload, "video/mp4"),
+        "complete payload contains content_type",
+    );
+    std::test::assert(
+        std::str::contains(complete_payload, "8888888888"),
+        "complete payload contains exp_unix",
+    );
+
+    // ── canonical_mp_abort_payload ─────────────────────────────────────────────
+    let abort_payload = proto::canonical_mp_abort_payload(
+        "t-3", "upload-abc", proto::BackendKind::Local, "node-1", 7777777777,
+    );
+    std::test::assert(
+        std::str::contains(abort_payload, "v1\nmp-abort\n"),
+        "abort payload starts with v1\nmp-abort",
+    );
+    std::test::assert(
+        std::str::contains(abort_payload, "upload-abc"),
+        "abort payload contains upload_id",
+    );
+    std::test::assert(
+        std::str::contains(abort_payload, "7777777777"),
+        "abort payload contains exp_unix",
+    );
+    std::test::assert(
+        !std::str::contains(abort_payload, "t-2"),
+        "abort payload does not contain complete ticket_id",
+    );
 }
