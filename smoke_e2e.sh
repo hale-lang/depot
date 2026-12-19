@@ -43,6 +43,17 @@
 #   • the node purges its staged parts on both complete and abort, and a
 #     later complete is refused
 #
+# PLUS the v2.4 live admin plane contract (DIRECTION.md §2, section 11e):
+#   • live ws::Hub at /admin/v1/ws: a missing/wrong token is refused with
+#     kind "unauthenticated", the operator token subscribes to
+#     __lib_proto___proto__AdminActivity, and a live bucket create + object
+#     put on :8095 push event frames over the open socket
+#   • SSE /admin/v1/events emits both `event: ready` and `event: activity`
+#   • the node answers an OPTIONS preflight with 204 + Access-Control-*
+#     allow headers, so browser uploads/downloads go straight at the node
+#   • the real console is served with DEPOT_UI_DIR=./ui (index, SPA route,
+#     Hale UI Kit carbon tokens, /admin/v1/ws client, zero inline scripts)
+#
 # Usage: sh smoke_e2e.sh          (from the repo root; exits 0 = all green)
 
 set -u
