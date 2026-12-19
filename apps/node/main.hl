@@ -163,12 +163,135 @@ main locus StorageNode {
         conn: pinned;
         bidder: pinned;
     }
+
+    // Graceful teardown: a SIGTERM/SIGINT runs this before the process exits, so
+    // no in-flight ticket redemption is cut short by an abrupt kill and the
+    // shutdown is acknowledged on stdout.
+    dissolve() {
+        std::log::StdoutSink { };
+        let log = std::log::Logger { name: "depot-node" };
+        log.info("shutdown complete");
+    }
 }
 
-// Runtime configuration seam for the live E2E smoke test: the node's listen port,
-// public transfer URL, capacity, identity, gateway base URL, NATS broker URL and
-// the two local storage roots are selectable from the environment. Unset/empty
-// keeps the certified defaults.
+// ── CLI flag resolution (pure helpers: argv only, no locus, no side effects) ──
+//
+// Every runtime setting can come from a flag (`--flag value` or `--flag=value`),
+// the matching `DEPOT_*` environment variable, or the certified default, in that
+// precedence order: a flag ALWAYS beats the environment. `-h`/`--help` prints the
+// usage and exits 0 before the locus tower is built, so a mistyped flag never
+// leaves a half-booted node behind.
+
+/// One resolved `--flag`: whether argv carried it and, when it did, its value.
+/// `found` is what lets `--nats ""` mean "disable NATS" rather than "fall back
+/// to the environment or the default".
+type CliOpt {
+    found: Bool = false;
+    value: String = "";
+}
+
+/// The value of `--<name>` from argv, honouring both `--flag value` and
+/// `--flag=value`. A bare flag with no value present resolves to found + "".
+fn cli_opt(flag: String) -> CliOpt {
+    let n = std::env::args_count();
+    let prefix = flag + "=";
+    let mut i = 1;
+    while i < n {
+        let a = std::env::arg(i);
+        if a == flag {
+            if i + 1 < n {
+                return CliOpt { found: true, value: std::env::arg(i + 1) };
+            }
+            return CliOpt { found: true, value: "" };
+        }
+        if std::str::starts_with(a, prefix) {
+            return CliOpt {
+                found: true,
+                value: std::str::substring(a, len(prefix), len(a)),
+            };
+        }
+        i = i + 1;
+    }
+    return CliOpt { found: false, value: "" };
+}
+
+/// Whether argv asks for usage (`-h` or `--help`) anywhere on the line.
+fn cli_help_requested() -> Bool {
+    let n = std::env::args_count();
+    let mut i = 1;
+    while i < n {
+        let a = std::env::arg(i);
+        if a == "--help" || a == "-h" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Resolve one setting: `--flag` beats `DEPOT_*` env beats the default. A flag
+/// that is PRESENT wins even when its value is empty (that is how `--nats ""`
+/// switches NATS off); an unset or empty environment variable falls through to
+/// the default, exactly as before CLI flags existed.
+fn cli_setting(flag: String, env_var: String, fallback: String) -> String {
+    let opt = cli_opt(flag);
+    if opt.found {
+        return opt.value;
+    }
+    let env_val = std::env::var(env_var);
+    if len(env_val) > 0 {
+        return env_val;
+    }
+    return fallback;
+}
+
+/// The listen port: `--port` beats DEPOT_NODE_PORT beats the certified 8096.
+/// An unparseable value falls back to the default rather than refusing to boot.
+fn cli_port() -> Int {
+    let raw = cli_setting("--port", "DEPOT_NODE_PORT", "8096");
+    let trimmed = raw.trim();
+    if !std::str::can_parse_int(trimmed) {
+        return 8096;
+    }
+    let parsed = trimmed.parse_int() or 8096;
+    if parsed <= 0 {
+        return 8096;
+    }
+    return parsed;
+}
+
+/// The usage text `-h`/`--help` prints. Kept to the flags `fn main` actually
+/// reads, so the help and the flag parser can never drift apart.
+fn node_usage() -> String {
+    return "depot-node — Depot storage node: the per-host blob holder that redeems the\n"
+        + "gateway's one-time presigned transfer tickets and bids in its placement\n"
+        + "auction.\n"
+        + "\n"
+        + "Usage: node [OPTIONS]\n"
+        + "\n"
+        + "Options:\n"
+        + "  -h, --help                Print this usage and exit 0.\n"
+        + "  --port <n>                HTTP listen port (env DEPOT_NODE_PORT, default 8096).\n"
+        + "  --nats <url>              NATS broker URL; empty disables NATS (env DEPOT_NATS_URL).\n"
+        + "  --node-id <id>            This node's identity (env DEPOT_NODE_ID, default node-1).\n"
+        + "  --public-url <url>        The URL this node advertises (env DEPOT_NODE_PUBLIC_URL).\n"
+        + "  --gateway-url <url>       The gateway base URL (env DEPOT_GATEWAY_URL).\n"
+        + "  --local-root <dir>        Local storage driver root (env DEPOT_LOCAL_ROOT).\n"
+        + "  --mount-dir <dir>         Mount storage driver directory (env DEPOT_MOUNT_DIR).\n"
+        + "  --capacity-bytes <n>      Advertised capacity in bytes; must be a positive\n"
+        + "                            integer (env DEPOT_NODE_CAPACITY_BYTES, default 1GiB).\n"
+        + "\n"
+        + "A flag takes its value as `--flag value` or `--flag=value`, and beats the\n"
+        + "matching DEPOT_* environment variable, which beats the default. Empty\n"
+        + "DEPOT_* values keep the certified defaults; an empty flag value switches\n"
+        + "the subsystem off. A non-positive or unparseable capacity is refused at\n"
+        + "boot. Secrets are never printed.\n";
+}
+
+// Runtime configuration seam: the node's listen port, public transfer URL,
+// capacity, identity, gateway base URL, NATS broker URL and the two local
+// storage roots are selectable from a CLI flag or the matching environment
+// variable (flag first); unset/empty keeps the certified defaults.
 //
 // The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
@@ -180,38 +303,37 @@ main locus StorageNode {
 // disk usage: `available_bytes` never re-offers space a purge freed.
 
 fn main() {
-    let port = std::env::var("DEPOT_NODE_PORT").parse_int() or 8096;
-    let mut node_id = std::env::var("DEPOT_NODE_ID");
-    if len(node_id) == 0 {
-        node_id = "node-1";
+    if cli_help_requested() {
+        // The logger is the ONLY stdout channel the `logs_structured` constitution
+        // allows: build the sink, log the usage text as INFO, exit 0.
+        std::log::StdoutSink { };
+        let log = std::log::Logger { name: "depot-node" };
+        log.info(node_usage());
+        std::process::exit(0);
     }
-    let mut gateway_url = std::env::var("DEPOT_GATEWAY_URL");
-    if len(gateway_url) == 0 {
-        gateway_url = "http://127.0.0.1:8095";
-    }
-    let mut local_root = std::env::var("DEPOT_LOCAL_ROOT");
-    if len(local_root) == 0 {
-        local_root = "/tmp/depot-local";
-    }
-    let mut mount_dir = std::env::var("DEPOT_MOUNT_DIR");
-    if len(mount_dir) == 0 {
-        mount_dir = "/tmp/depot-mount";
-    }
-    let mut public_url = std::env::var("DEPOT_NODE_PUBLIC_URL");
-    if len(public_url) == 0 {
-        public_url = "http://127.0.0.1:" + to_string(port);
-    }
-    let mut nats_url = std::env::var("DEPOT_NATS_URL");
-    if len(nats_url) == 0 {
-        nats_url = "nats://127.0.0.1:4222";
-    }
+    let port = cli_port();
+    let node_id = cli_setting("--node-id", "DEPOT_NODE_ID", "node-1");
+    let gateway_url = cli_setting("--gateway-url", "DEPOT_GATEWAY_URL", "http://127.0.0.1:8095");
+    let local_root = cli_setting("--local-root", "DEPOT_LOCAL_ROOT", "/tmp/depot-local");
+    let mount_dir = cli_setting("--mount-dir", "DEPOT_MOUNT_DIR", "/tmp/depot-mount");
+    let nats_url = cli_setting("--nats", "DEPOT_NATS_URL", "nats://127.0.0.1:4222");
+    // The advertised public URL defaults to this node's own listen port, so the
+    // port must resolve BEFORE the URL default is computed.
+    let public_url = cli_setting(
+        "--public-url",
+        "DEPOT_NODE_PUBLIC_URL",
+        "http://127.0.0.1:" + to_string(port),
+    );
     // The advertised capacity in bytes (`1GiB` when unset). An unparseable or
     // non-positive value is refused at boot rather than silently falling back
     // to the default: a typo must never quietly advertise 1GiB of headroom.
     let mut capacity_bytes: proto::ByteCount = 1GiB;
-    let capacity_env = std::env::var("DEPOT_NODE_CAPACITY_BYTES");
-    if len(capacity_env) > 0 {
-        let trimmed = capacity_env.trim();
+    let capacity_raw = cli_setting("--capacity-bytes", "DEPOT_NODE_CAPACITY_BYTES", "");
+    // The advertised capacity as it will be logged: the given digits, or the
+    // certified 1GiB default rendered the same way.
+    let mut capacity_log = "1073741824";
+    if len(capacity_raw) > 0 {
+        let trimmed = capacity_raw.trim();
         let parsed = if std::str::can_parse_int(trimmed) {
             trimmed.parse_int() or 0
         } else {
@@ -223,12 +345,26 @@ fn main() {
             std::log::StdoutSink { };
             let log = std::log::Logger { name: "depot-node" };
             let bad = "DEPOT_NODE_CAPACITY_BYTES must be a positive integer number of bytes, got: "
-                + capacity_env;
+                + capacity_raw;
             log.error(bad);
             std::process::exit(2);
         }
         capacity_bytes = parsed * 1B;
+        capacity_log = trimmed;
     }
+    // One non-secret startup line: the port, identity, broker and the three
+    // storage roots, plus the advertised byte capacity. No ticket secret or
+    // operator token ever appears here.
+    std::log::StdoutSink { };
+    let log = std::log::Logger { name: "depot-node" };
+    log.info_kv(
+        "startup",
+        std::log::kv("port", to_string(port)) + " " + std::log::kv("node_id", node_id) + " "
+            + std::log::kv("nats", nats_url) + " " + std::log::kv("public_url", public_url) + " "
+            + std::log::kv("gateway_url", gateway_url) + " "
+            + std::log::kv("local_root", local_root) + " " + std::log::kv("mount_dir", mount_dir)
+            + " " + std::log::kv("capacity_bytes", capacity_log),
+    );
     StorageNode {
         port: port,
         engine: nodestore::NodeEngine {

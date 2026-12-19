@@ -197,6 +197,10 @@ locus GatewayFront {
         };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
+        // The `host:port` the REST listener binds. Injected from the main locus
+        // (`--bind` / DEPOT_BIND, default 127.0.0.1:8095) so the listener, the
+        // startup log line and `--help` all name the same address.
+        bind: String = "127.0.0.1:8095";
         // The mounted live stream hub: NO default — `DepotGateway` injects the
         // single `ws::Hub` (built on `pool = main` against its own fail-closed
         // `OperatorBearer`, same token) that `/admin/v1/ws` serves.
@@ -211,7 +215,7 @@ locus GatewayFront {
         web: api::Exposure = api::serve(
             router::DepotApi,
             http::Rest {
-                bind: "127.0.0.1:8095",
+                bind: self.bind,
                 codec: json,
                 principals: self.bearer,
                 anonymous: "public",
@@ -270,6 +274,8 @@ main locus DepotGateway {
         node_url: String = "http://127.0.0.1:8096";
         op_token: String = "";
         ui_dir: String = "";
+        // The `host:port` the REST listener binds (`--bind` / DEPOT_BIND).
+        bind: String = "127.0.0.1:8095";
         // The operator bearer gate: the ONE credential check for `/admin/v1/*`
         // and — through `hub: ws::Hub { principals: self.op_auth }` below — for
         // the live `/admin/v1/ws` stream. An empty token (and no vault secret)
@@ -310,6 +316,7 @@ main locus DepotGateway {
             op_token: self.op_token,
             hub: self.hub,
             ui: admin::StaticUi { ui_dir: self.ui_dir },
+            bind: self.bind,
         };
         // The pinned NATS connection that carries the bound topics to the server
         // and dispatches inbound messages back onto the local bus.
@@ -336,49 +343,165 @@ main locus DepotGateway {
         front: cooperative(pool = edge) where async_io;
         conn: pinned;
     }
+
+    // Graceful teardown: a SIGTERM/SIGINT runs this before the process exits, so
+    // the mounted live-activity hub is stopped (no console left on a half-open
+    // socket) and the shutdown is acknowledged on stdout.
+    dissolve() {
+        self.hub.stop();
+        std::log::StdoutSink { };
+        let log = std::log::Logger { name: "depot-gateway" };
+        log.info("shutdown complete");
+    }
 }
 
-// Runtime configuration seam for the live E2E smoke test: the catalog snapshot
-// file, the NATS broker URL, the static fallback storage node, the operator
-// bearer token and the static UI directory are selectable from the environment.
-// Unset/empty keeps the certified defaults. The operator token's vault slot is
-// read directly (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into the
+// ── CLI flag resolution (pure helpers: argv only, no locus, no side effects) ──
+//
+// Every runtime setting can come from a flag (`--flag value` or `--flag=value`),
+// the matching `DEPOT_*` environment variable, or the certified default, in that
+// precedence order: a flag ALWAYS beats the environment. `-h`/`--help` prints the
+// usage and exits 0 before the locus tower is built, so a mistyped flag never
+// leaves a half-booted gateway behind.
+
+/// One resolved `--flag`: whether argv carried it and, when it did, its value.
+/// `found` is what lets `--nats ""` mean "disable NATS" rather than "fall back
+/// to the environment or the default".
+type CliOpt {
+    found: Bool = false;
+    value: String = "";
+}
+
+/// The value of `--<name>` from argv, honouring both `--flag value` and
+/// `--flag=value`. A bare flag with no value present resolves to found + "".
+fn cli_opt(flag: String) -> CliOpt {
+    let n = std::env::args_count();
+    let prefix = flag + "=";
+    let mut i = 1;
+    while i < n {
+        let a = std::env::arg(i);
+        if a == flag {
+            if i + 1 < n {
+                return CliOpt { found: true, value: std::env::arg(i + 1) };
+            }
+            return CliOpt { found: true, value: "" };
+        }
+        if std::str::starts_with(a, prefix) {
+            return CliOpt {
+                found: true,
+                value: std::str::substring(a, len(prefix), len(a)),
+            };
+        }
+        i = i + 1;
+    }
+    return CliOpt { found: false, value: "" };
+}
+
+/// Whether argv asks for usage (`-h` or `--help`) anywhere on the line.
+fn cli_help_requested() -> Bool {
+    let n = std::env::args_count();
+    let mut i = 1;
+    while i < n {
+        let a = std::env::arg(i);
+        if a == "--help" || a == "-h" {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Resolve one setting: `--flag` beats `DEPOT_*` env beats the default. A flag
+/// that is PRESENT wins even when its value is empty (that is how `--nats ""`
+/// and `--ui ""` switch a subsystem off); an unset or empty environment variable
+/// falls through to the default, exactly as before CLI flags existed.
+fn cli_setting(flag: String, env_var: String, fallback: String) -> String {
+    let opt = cli_opt(flag);
+    if opt.found {
+        return opt.value;
+    }
+    let env_val = std::env::var(env_var);
+    if len(env_val) > 0 {
+        return env_val;
+    }
+    return fallback;
+}
+
+/// The usage text `-h`/`--help` prints. Kept to the flags `fn main` actually
+/// reads, so the help and the flag parser can never drift apart.
+fn gateway_usage() -> String {
+    return "depot-gateway — Depot control plane: bucket/object metadata, placement\n"
+        + "auction, one-time presigned transfer tickets, admin plane and static UI.\n"
+        + "\n"
+        + "Usage: gateway [OPTIONS]\n"
+        + "\n"
+        + "Options:\n"
+        + "  -h, --help                Print this usage and exit 0.\n"
+        + "  --bind <host:port>        REST listen address (env DEPOT_BIND, default 127.0.0.1:8095).\n"
+        + "  --nats <url>              NATS broker URL; empty disables NATS (env DEPOT_NATS_URL).\n"
+        + "  --catalog <file>          Catalog snapshot file (env DEPOT_CATALOG_FILE).\n"
+        + "  --ui <dir>                Static UI directory; empty disables the UI (env DEPOT_UI_DIR).\n"
+        + "  --node-id <id>            Default storage node id (env DEPOT_NODE_ID, default node-1).\n"
+        + "  --node-url <url>          Default storage node URL (env DEPOT_NODE_URL).\n"
+        + "  --operator-token <token>  Operator bearer token for /admin/v1/* (env DEPOT_OPERATOR_TOKEN).\n"
+        + "\n"
+        + "A flag takes its value as `--flag value` or `--flag=value`, and beats the\n"
+        + "matching DEPOT_* environment variable, which beats the default. Empty\n"
+        + "DEPOT_* values keep the certified defaults; an empty flag value switches\n"
+        + "the subsystem off. Secrets (the operator token, the ticket HMAC key) are\n"
+        + "never printed.\n";
+}
+
+// Runtime configuration seam: every setting is selectable from a CLI flag or the
+// matching environment variable (flag first), and unset/empty keeps the certified
+// defaults. The operator token's vault slot is read directly
+// (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into the
 // `std::secret::Credential` the `admin::OperatorBearer` holds.
 //
 // The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
 
 fn main() {
-    let mut catalog_file = std::env::var("DEPOT_CATALOG_FILE");
-    if len(catalog_file) == 0 {
-        catalog_file = "/tmp/depot-catalog.json";
+    if cli_help_requested() {
+        // The logger is the ONLY stdout channel the `logs_structured` constitution
+        // allows: build the sink, log the usage text as INFO, exit 0.
+        std::log::StdoutSink { };
+        let log = std::log::Logger { name: "depot-gateway" };
+        log.info(gateway_usage());
+        std::process::exit(0);
     }
-    let mut node_id = std::env::var("DEPOT_NODE_ID");
-    if len(node_id) == 0 {
-        node_id = "node-1";
-    }
-    let mut node_url = std::env::var("DEPOT_NODE_URL");
-    if len(node_url) == 0 {
-        node_url = "http://127.0.0.1:8096";
-    }
-    let mut nats_url = std::env::var("DEPOT_NATS_URL");
-    if len(nats_url) == 0 {
-        nats_url = "nats://127.0.0.1:4222";
-    }
-    let mut op_token = std::env::var("DEPOT_OPERATOR_TOKEN");
-    if len(op_token) == 0 {
-        op_token = "";
-    }
+    let bind = cli_setting("--bind", "DEPOT_BIND", "127.0.0.1:8095");
+    let catalog_file = cli_setting("--catalog", "DEPOT_CATALOG_FILE", "/tmp/depot-catalog.json");
+    let node_id = cli_setting("--node-id", "DEPOT_NODE_ID", "node-1");
+    let node_url = cli_setting("--node-url", "DEPOT_NODE_URL", "http://127.0.0.1:8096");
+    let nats_url = cli_setting("--nats", "DEPOT_NATS_URL", "nats://127.0.0.1:4222");
+    let op_token = cli_setting("--operator-token", "DEPOT_OPERATOR_TOKEN", "");
     // Unset/empty disables the single-origin static UI: `StaticUi.enabled()`
     // reports `false` and every non-API path falls through to `404`.
-    let mut ui_dir = std::env::var("DEPOT_UI_DIR");
-    if len(ui_dir) == 0 {
-        ui_dir = "";
-    }
-    // The six scalars alone: the locus tower (`op_auth` -> `hub` -> `front` ->
-    // `conn`) is assembled from them by the `params` defaults above, so there is
-    // exactly ONE place that builds the operator gate, the mounted hub and the
-    // NATS connection literal.
+    let ui_dir = cli_setting("--ui", "DEPOT_UI_DIR", "");
+    // One non-secret startup line, emitted through the structured logger (the `logs_structured`
+    // constitution forbids bare stdio writes): the listener, the broker, the catalog file and two
+    // booleans. It names WHICH subsystems are live without ever revealing the operator token or the
+    // ticket HMAC key — their presence is reported as a boolean, never as a value.
+    let ui_enabled = if len(ui_dir) > 0 { "true" } else { "false" };
+    let auth_required = if len(op_token) > 0
+        || len(std::env::var("HALE_SECRET_OPERATOR_TOKEN")) > 0 {
+            "true"
+        } else {
+            "false"
+        };
+    std::log::StdoutSink { };
+    let log = std::log::Logger { name: "depot-gateway" };
+    log.info_kv(
+        "startup",
+        std::log::kv("bind", bind) + " " + std::log::kv("nats", nats_url) + " "
+            + std::log::kv("catalog", catalog_file) + " "
+            + std::log::kv("ui_enabled", ui_enabled) + " "
+            + std::log::kv("auth_required", auth_required),
+    );
+    // The scalars alone: the locus tower (`op_auth` -> `hub` -> `front` ->
+    // `conn`, `web`) is assembled from them by the `params` defaults above, so
+    // there is exactly ONE place that builds the operator gate, the mounted hub,
+    // the REST listener address and the NATS connection literal.
     DepotGateway {
         catalog_file: catalog_file,
         nats_url: nats_url,
@@ -386,5 +509,6 @@ fn main() {
         node_url: node_url,
         op_token: op_token,
         ui_dir: ui_dir,
+        bind: bind,
     };
 }
