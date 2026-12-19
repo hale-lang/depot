@@ -119,6 +119,14 @@ main locus StorageNode {
     claims {
         // Shared constitution from `policy/law.hl` (extends `DepotBase` -> `std::law::Standard`).
         adopt DepotNodeLaw;
+        // `proto::AdminActivity` is the GATEWAY's live admin-plane feed: the
+        // gateway's `StorageRouter` publishes it to a mounted `ws::Hub` at
+        // `/admin/v1/ws`. Importing `vendor/pond/realtime/nats` turns on dynamic
+        // `std::bus::__local_dispatch`, so `hale verify` treats every topic in
+        // the closure as potentially published; this claim states explicitly
+        // that the storage node has no hub and subscribes to none of it (the
+        // node-local auction handoff topics are claimed in the same idiom).
+        admin_activity_is_gateway_local: count subscribers(topic proto::AdminActivity) == 0;
     }
 
     params {

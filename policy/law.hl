@@ -12,10 +12,26 @@
 import "../proto" as proto;
 
 /// The HTTP surface (`std::http::*`): `request`/`get`/`post`/`Client` plus the
-/// inbound server plumbing an `api::serve` exposure reaches. Claims quantify a
-/// `domain_g` (never `program`) against this group, so the exposure itself is
-/// exempt while the control-plane domain loci are proven to dial nothing.
+/// inbound server plumbing an `api::serve` exposure reaches. Used by
+/// `isolated_never_dials_http`, which quantifies loci that reach no server
+/// plumbing at all.
 group net_g = { std::http::* };
+
+/// The combined INBOUND gate for `gateway_domain_never_dials_http`: the two
+/// modules a control-plane locus may pass through on its way into
+/// `std::http::*`. `avoiding` admits ONE gate group, so the vault helper
+/// (`std::secret::*`) and the mounted hub's inbound frame parser (`std::api::*`)
+/// are named together here. Both are parse-only: the claim keeps targeting the
+/// blanket `net_g` and still proves the gateway makes zero outbound HTTP calls.
+///
+/// Why a second gate is needed at all: the router is the ONE publisher of
+/// `proto::AdminActivity`, and since the gateway mounts a `ws::Hub` at
+/// `/admin/v1/ws` with `bindings { proto::AdminActivity: self.hub ... }`, the
+/// publish reaches the hub's inbound frame parser
+/// (`std::api::ws::Hub` -> `std::api::Exposure` -> `std::api::http::Rest::frame`
+/// -> `std::http::parse_request`). That parses bytes the REST listener already
+/// read; it dials nothing, so it belongs in the gate.
+group inbound_gate_g = { std::secret::*, std::api::* };
 
 /// The standard library's secret vault (`std::secret::*`). Its credential
 /// resolver calls the PURE URL-decomposition helper `std::http::parse_url` when
@@ -63,12 +79,19 @@ constitution DepotGatewayLaw extends DepotBase {
     /// transfer URLs the gateway mints. (`program` is NOT quantified against
     /// `std::http::*` because `http::Rest` itself lives in `std::http::*`.)
     ///
-    /// The only path from the domain to `std::http::*` is the stdlib secret vault's
-    /// credential resolver (`std::secret::*`), whose `__std_secret_vault_http_get`
-    /// calls the pure `std::http::parse_url` to split `HALE_VAULT_ADDR` — a string
-    /// split, never a socket. Naming the vault as the gate proves every other route
-    /// to an HTTP client is absent: the domain dials nothing, it speaks NATS over TCP.
-    gateway_domain_never_dials_http: forbid reaches(domain_g, net_g) avoiding secret_vault_g;
+    /// Exactly two paths from the domain reach `std::http::*`, and neither opens a
+    /// socket:
+    ///   1. the stdlib secret vault's credential resolver (`std::secret::*`), whose
+    ///      `__std_secret_vault_http_get` calls the pure `std::http::parse_url` to
+    ///      split `HALE_VAULT_ADDR` — a string split, never a dial;
+    ///   2. the mounted `ws::Hub` at `/admin/v1/ws` (`std::api::*`), whose inbound
+    ///      frame parser runs `std::http::parse_request` on bytes the REST listener
+    ///      already read — parsing, never dialing. The hub is the subscriber for
+    ///      `proto::AdminActivity`, so the router's publish reaches it.
+    /// Naming both as `avoiding` gates keeps the target a blanket `std::http::*`
+    /// group: every other route to `std::http::*` is forbidden, so the domain
+    /// dials nothing and speaks NATS over TCP.
+    gateway_domain_never_dials_http: forbid reaches(domain_g, net_g) avoiding inbound_gate_g;
     /// Exactly one locus in the gateway publishes `proto::ObjectChanged` (the router).
     one_object_event_publisher: count publishers(topic proto::ObjectChanged) == 1;
 }

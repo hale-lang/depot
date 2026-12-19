@@ -176,6 +176,10 @@ locus StorageRouter {
 
     bus {
         publish proto::ObjectChanged;
+        // Live admin-plane activity: every recorded control-plane mutation is
+        // pushed here so a mounted `ws::Hub` at `/admin/v1/ws` streams it to
+        // connected operator consoles.
+        publish proto::AdminActivity;
     }
 
     // The static fallback node is the directory's first entry, so a download for
@@ -378,7 +382,7 @@ locus StorageRouter {
         if self.activity.is_full() {
             self.activity.pop() or discard;
         }
-        let _ = self.activity.push(proto::ActivityEntry {
+        let entry = proto::ActivityEntry {
             seq: self.activity_seq,
             kind: kind,
             bucket: bucket,
@@ -386,7 +390,11 @@ locus StorageRouter {
             node_id: node_id,
             size: size,
             at: std::time::current(),
-        });
+        };
+        let _ = self.activity.push(activity_copy(entry));
+        // Lateral publication: the router is the ONE publisher of AdminActivity,
+        // so a mounted `ws::Hub` delivers live mutations to operator consoles.
+        proto::AdminActivity <- activity_copy(entry);
     }
 
     /// Snapshot of the bounded recent-activity ring for `GET /admin/v1/activity`:
@@ -457,7 +465,9 @@ locus StorageRouter {
     }
 
     fn patch_bucket(req: proto::PatchBucket) -> proto::BucketConfig fallible(proto::DepotError) {
-        return self.catalog.patch_bucket(req) or raise;
+        let cfg = self.catalog.patch_bucket(req) or raise;
+        self.record_activity("bucket_patched", cfg.name, "", self.node_id, 0KiB);
+        return cfg;
     }
 
     fn delete_bucket(req: proto::BucketKey) -> proto::Empty fallible(proto::DepotError) {
@@ -777,6 +787,13 @@ locus StorageRouter {
             expires_at: expires_at,
             state: "active",
         });
+        self.record_activity(
+            "multipart_created",
+            req.bucket,
+            req.key,
+            winner.node_id,
+            req.expected_size,
+        );
         return proto::MultipartCreateResp {
             upload_id: upload_id,
             bucket: req.bucket,
@@ -944,6 +961,13 @@ locus StorageRouter {
         url += "&sig=" + proto::url_encode_query(sig);
         self.multipart.remove(req.upload_id) or discard;
         self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        self.record_activity(
+            "multipart_aborted",
+            s.bucket,
+            s.key,
+            s.node_id,
+            s.expected_size,
+        );
         return proto::MultipartAbortResp {
             upload_id: s.upload_id,
             aborted: true,

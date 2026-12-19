@@ -30,6 +30,37 @@ locus TempGuard {
     }
 }
 
+/// Observes the `proto::AdminActivity` bus topic the router publishes.
+///
+/// `StorageRouter` is the ONE publisher of `proto::AdminActivity` and a mounted
+/// `ws::Hub` at `/admin/v1/ws` is its only subscriber in the gateway. This test
+/// locus subscribes too, so the publish itself is asserted here (not merely the
+/// ring snapshot): every recorded mutation must reach the bus with the same
+/// fields the ring holds.
+locus AdminActivityMirror {
+    params {
+        seen: Int = 0;
+        seen_bucket_patched: Int = 0;
+        seen_tiny_deleted: Int = 0;
+        last_node: String = "";
+    }
+
+    bus {
+        subscribe proto::AdminActivity as on_activity;
+    }
+
+    fn on_activity(ev: proto::ActivityEntry) {
+        self.seen = self.seen + 1;
+        self.last_node = ev.node_id;
+        if ev.kind == "bucket_patched" {
+            self.seen_bucket_patched = self.seen_bucket_patched + 1;
+        }
+        if ev.kind == "bucket_deleted" && ev.bucket == "tiny" {
+            self.seen_tiny_deleted = self.seen_tiny_deleted + 1;
+        }
+    }
+}
+
 /// Error tag of a DepotError variant (fallible assertions capture with `or { }`).
 fn tag_of(e: proto::DepotError) -> String {
     return match e {
@@ -171,6 +202,10 @@ fn main() {
         node_id: "node-1",
         node_url: "http://127.0.0.1:8096",
     };
+
+    // Subscribes BEFORE the router publishes (subscriber-first): every mutation
+    // below must arrive here on `proto::AdminActivity`.
+    let mirror = AdminActivityMirror { };
 
     // ── Bucket control plane ──────────────────────────────────────────────────
     let media = r.create_bucket(proto::CreateBucket {
@@ -946,8 +981,8 @@ fn main() {
 
     // ── The main router's own ring recorded all four mutation kinds ───────────
     let r_snap = r.recent_activity();
-    std::test::assert_eq_int(Int(r_snap.total), 10, "main router recorded ten mutations");
-    std::test::assert_eq_int(r_snap.entries.count(), 10, "main router ring holds all ten");
+    std::test::assert_eq_int(Int(r_snap.total), 11, "main router recorded eleven mutations");
+    std::test::assert_eq_int(r_snap.entries.count(), 11, "main router ring holds all eleven");
     let mut seen_created = false;
     let mut seen_put = false;
     let mut seen_deleted = false;
@@ -977,6 +1012,33 @@ fn main() {
     std::test::assert(seen_deleted, "router activity recorded deleted");
     std::test::assert(seen_bucket_deleted, "router activity recorded bucket_deleted");
     std::test::assert(seq_order, "router activity seqs are consecutive from 1");
+
+    // ── The same mutations were PUBLISHED on the bus for the ws hub ───────────
+    // `proto::AdminActivity` is the live feed a mounted `ws::Hub` at
+    // `/admin/v1/ws` streams to operator consoles; the ring above is only the
+    // replay half. The subscriber saw every recorded mutation, in order.
+    std::time::sleep(20ms);
+    // The mirror sees every router in this process, so the assertion is on the
+    // kinds reaching the bus (not on a total that depends on test ordering):
+    // the patched-bucket and deleted-bucket mutations must have been pushed out
+    // on the topic the gateway's hub subscribes to.
+    std::test::assert(
+        mirror.seen >= 11,
+        "the router published at least the eleven recorded mutations on proto::AdminActivity",
+    );
+    std::test::assert(
+        mirror.seen_bucket_patched >= 1,
+        "bucket_patched was published on proto::AdminActivity",
+    );
+    std::test::assert(
+        mirror.seen_tiny_deleted >= 1,
+        "bucket_deleted for the deleted bucket was published on proto::AdminActivity",
+    );
+    std::test::assert_eq_str(
+        mirror.last_node,
+        "node-1",
+        "published activity carries the router's node_id",
+    );
 
     // ── The ring itself is a fixed-capacity FIFO (push -> Bool, pop FIFO) ─────
     let ring = router::ActivityRing { };

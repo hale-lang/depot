@@ -1620,6 +1620,51 @@ fn main() {
     let bad_replay = http.handle(get_req(bad_path));
     std::test::assert_eq_int(bad_replay.status, 410, "GET after malformed Range -> 410");
 
+    // ── CORS: preflight 204 + allow headers on every direct-to-node answer ───
+    let pre = http.handle(req_with("/u/test", "OPTIONS", ""));
+    std::test::assert_eq_int(pre.status, 204, "OPTIONS preflight -> 204 No Content");
+    std::test::assert_eq_int(len(pre.body), 0, "preflight carries an empty body");
+    std::test::assert(
+        std::str::contains(pre.headers, "Access-Control-Allow-Origin: *"),
+        "preflight allows any origin",
+    );
+    std::test::assert(
+        std::str::contains(
+            pre.headers,
+            "Access-Control-Allow-Methods: GET, HEAD, PUT, POST, DELETE, OPTIONS",
+        ),
+        "preflight advertises the transfer methods",
+    );
+    std::test::assert(
+        std::str::contains(
+            pre.headers,
+            "Access-Control-Allow-Headers: Content-Type, Authorization, Range, If-None-Match",
+        ),
+        "preflight advertises the request headers a browser upload sends",
+    );
+    std::test::assert(
+        std::str::contains(
+            pre.headers,
+            "Access-Control-Expose-Headers: ETag, Content-Range, Content-Length, Accept-Ranges",
+        ),
+        "preflight exposes the download response headers to script",
+    );
+    // A preflight needs no credentials: it is answered before any route match.
+    std::test::assert(
+        std::str::contains(
+            http.handle(req_with("/any/unknown/path", "OPTIONS", "")).headers,
+            "Access-Control-Allow-Origin: *",
+        ),
+        "an unrouted OPTIONS still gets the CORS allow headers",
+    );
+    // The JSON answers carry them too (an error reply must stay readable to JS).
+    let cors_404 = http.handle(get_req("/node/nope"));
+    std::test::assert_eq_int(cors_404.status, 404, "unknown GET still 404s");
+    std::test::assert(
+        std::str::contains(cors_404.headers, "Access-Control-Allow-Origin: *"),
+        "JSON error replies carry the CORS allow origin",
+    );
+
     // ── Placement reservations: holds, headroom, losers, winners, expiry ─────
     reservation_checks(fx.root, node_id);
 

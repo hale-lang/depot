@@ -103,13 +103,18 @@ locus DepotFallback {
             if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
                 return self.unauthorized();
             }
+            // Enhanced SSE stream: `event: ready` carries the `AdminStatusResp`
+            // snapshot, then `event: activity` carries the `AdminActivityResp`
+            // ring so an operator console can bootstrap from one connection.
             let data = proto::AdminStatusResp::api_encode(self.status_snapshot());
+            let activity = proto::AdminActivityResp::api_encode(self.router.recent_activity());
             if req.conn_fd <= 0 {
                 return std::http::Response {
                     status: 200,
                     content_type: "text/event-stream",
                     headers: "Cache-Control: no-cache",
-                    body: "event: ready\ndata: " + data + "\n\n",
+                    body: "event: ready\ndata: " + data + "\n\nevent: activity\ndata: " + activity
+                        + "\n\n",
                 };
             }
             let bw = std::http::BodyWriter {
@@ -131,6 +136,13 @@ locus DepotFallback {
                 retry: 0ns,
             };
             sse.event(ready) or { return sse.end(); };
+            let live = std::http::SseEvent {
+                data: activity,
+                event: "activity",
+                id: "",
+                retry: 0ns,
+            };
+            sse.event(live) or { return sse.end(); };
             return sse.end();
         }
         if req.method == "GET"
@@ -171,9 +183,24 @@ locus DepotFallback {
 locus GatewayFront {
     params {
         router: router::StorageRouter = router::StorageRouter { };
-        op_auth: admin::OperatorBearer = admin::OperatorBearer { };
+        // The operator bearer gate for `/admin/v1/*` on this edge pool. It is
+        // built HERE from the same scalar token the mounted hub's own gate is
+        // built from: `ws::Hub` runs on `pool = main` while this front runs on
+        // `pool = edge`, and Hale forbids aliasing one locus instance across
+        // pools (F.31) — so each pool holds its own instance of the same gate.
+        op_token: String = "";
+        op_auth: admin::OperatorBearer = admin::OperatorBearer {
+            token: self.op_token,
+            vault_cred: std::secret::Credential {
+                vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
+            },
+        };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
+        // The mounted live stream hub: NO default — `DepotGateway` injects the
+        // single `ws::Hub` (built on `pool = main` against its own fail-closed
+        // `OperatorBearer`, same token) that `/admin/v1/ws` serves.
+        hub: ws::Hub;
         fallback: DepotFallback = DepotFallback {
             router: self.router,
             op_auth: self.op_auth,
@@ -189,6 +216,7 @@ locus GatewayFront {
                 principals: self.bearer,
                 anonymous: "public",
                 fallback: self.fallback,
+                hubs: [("/admin/v1/ws", self.hub)],
             },
             as: "web",
             receivers: { StorageRouter: self.router },
@@ -235,22 +263,76 @@ main locus DepotGateway {
     }
 
     params {
-        front: GatewayFront = GatewayFront { };
+        // ── Scalar runtime configuration (the E2E smoke seam; see `fn main`) ──
+        catalog_file: String = "/tmp/depot-catalog.json";
+        nats_url: String = "nats://127.0.0.1:4222";
+        node_id: String = "node-1";
+        node_url: String = "http://127.0.0.1:8096";
+        op_token: String = "";
+        ui_dir: String = "";
+        // The operator bearer gate: the ONE credential check for `/admin/v1/*`
+        // and — through `hub: ws::Hub { principals: self.op_auth }` below — for
+        // the live `/admin/v1/ws` stream. An empty token (and no vault secret)
+        // leaves the admin plane open in dev mode; otherwise every caller must
+        // present the exact `Authorization: Bearer <token>`.
+        op_auth: admin::OperatorBearer = admin::OperatorBearer {
+            token: self.op_token,
+            vault_cred: std::secret::Credential {
+                vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
+            },
+        };
+        // The live activity hub (`ws::Hub`), mounted at `/admin/v1/ws` by
+        // `GatewayFront`'s `http::Rest` and bound to `proto::AdminActivity` in
+        // `bindings` below: every mutation `StorageRouter` records is pushed to
+        // connected operator consoles as it happens. NO `bind:` — the REST
+        // listener owns the port.
+        //
+        // `ws::Hub` runs on the `main` pool while `GatewayFront`'s REST listener
+        // runs on `edge`, so the hub builds ITS OWN `OperatorBearer` here rather
+        // than aliasing `self.op_auth` across pools: same token, same vault slot,
+        // same fail-closed `principal`/`refused` methods — one instance per pool.
+        hub: ws::Hub = ws::Hub {
+            principals: admin::OperatorBearer {
+                token: self.op_token,
+                vault_cred: std::secret::Credential {
+                    vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
+                },
+            },
+            as: "hub",
+        };
+        front: GatewayFront = GatewayFront {
+            router: router::StorageRouter {
+                catalog: catalog::BucketCatalog { data_file: self.catalog_file },
+                auctioneer: placement::Auctioneer { nats_url: self.nats_url },
+                node_id: self.node_id,
+                node_url: self.node_url,
+            },
+            op_token: self.op_token,
+            hub: self.hub,
+            ui: admin::StaticUi { ui_dir: self.ui_dir },
+        };
         // The pinned NATS connection that carries the bound topics to the server
         // and dispatches inbound messages back onto the local bus.
         conn: nats::NatsConn = nats::NatsConn {
-            url: "nats://127.0.0.1:4222",
+            url: self.nats_url,
             name: "depot-gateway",
             subjects: "depot.placement.awarded",
         };
     }
 
     bindings {
+        // Streams require `bound:` and `on_full: drop_old` (`refuse` is forbidden
+        // on streams): a slow console loses old frames, never a mutation.
+        proto::AdminActivity: self.hub requires: [], bound: 64, on_full: drop_old;
         proto::ObjectChanged: nats::NatsAdapter { };
         proto::PlacementAward: nats::NatsAdapter { };
     }
 
     placement {
+        // `op_auth` and `hub` keep their default `main` pool (F.31 forbids
+        // aliasing one locus instance across pools, and a mounted `ws::Hub`
+        // runs on `main`); `GatewayFront` owns its own identically-configured
+        // `OperatorBearer` on the edge pool it serves `/admin/v1/*` from.
         front: cooperative(pool = edge) where async_io;
         conn: pinned;
     }
@@ -293,31 +375,16 @@ fn main() {
     if len(ui_dir) == 0 {
         ui_dir = "";
     }
+    // The six scalars alone: the locus tower (`op_auth` -> `hub` -> `front` ->
+    // `conn`) is assembled from them by the `params` defaults above, so there is
+    // exactly ONE place that builds the operator gate, the mounted hub and the
+    // NATS connection literal.
     DepotGateway {
-        front: GatewayFront {
-            router: router::StorageRouter {
-                catalog: catalog::BucketCatalog { data_file: catalog_file },
-                auctioneer: placement::Auctioneer { nats_url: nats_url },
-                node_id: node_id,
-                node_url: node_url,
-            },
-            op_auth: admin::OperatorBearer {
-                token: op_token,
-                vault_cred: std::secret::Credential {
-                    vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
-                },
-            },
-            ui: admin::StaticUi { ui_dir: ui_dir },
-        },
-        // The WHOLE literal, not just `url`: a partial child-locus literal takes
-        // the child locus's own defaults for every unmentioned field, so leaving
-        // out `name` and `subjects` would drop every NATS subscription the
-        // gateway's `NatsAdapter` bindings need. Keep this identical to the
-        // `params` default above (and to `node/main.hl`).
-        conn: nats::NatsConn {
-            url: nats_url,
-            name: "depot-gateway",
-            subjects: "depot.placement.awarded",
-        },
+        catalog_file: catalog_file,
+        nats_url: nats_url,
+        node_id: node_id,
+        node_url: node_url,
+        op_token: op_token,
+        ui_dir: ui_dir,
     };
 }

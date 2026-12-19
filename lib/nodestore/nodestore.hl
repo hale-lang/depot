@@ -749,11 +749,41 @@ locus NodeEngine {
 
 // ── HTTP status helpers ───────────────────────────────────────────────────────
 
+/// Browser CORS headers for the node's direct-to-node transfer surface.
+///
+/// Uploads and downloads go BROWSER -> NODE directly (the presigned
+/// `upload_url`/`download_url` the gateway mints point at this listener, never
+/// at the gateway), so every answer — JSON replies, raw transfers and the
+/// preflight — must carry the allow headers or a cross-origin `fetch()` is
+/// blocked before a byte moves. A single fixed CRLF string: no request origin
+/// is echoed (this is a non-credentialed, token-in-URL surface, so `*` is
+/// correct and cannot be poisoned by an attacker-chosen Origin).
+fn cors_headers() -> String {
+    return "Access-Control-Allow-Origin: *\r\n"
+        + "Access-Control-Allow-Methods: GET, HEAD, PUT, POST, DELETE, OPTIONS\r\n"
+        + "Access-Control-Allow-Headers: Content-Type, Authorization, Range, If-None-Match\r\n"
+        + "Access-Control-Expose-Headers: ETag, Content-Range, Content-Length, Accept-Ranges\r\n";
+}
+
 fn json_response(status: Int, body: String) -> std::http::Response {
     return std::http::Response {
         status: status,
         content_type: "application/json",
+        headers: cors_headers(),
         body: body,
+    };
+}
+
+/// The CORS preflight answer: `204 No Content` with the allow headers and an
+/// empty body. A browser sends `OPTIONS` on its own before a cross-origin
+/// `PUT` with a `Range`/`Authorization` header; answering it here keeps the
+/// direct-to-node path usable from a page served by the gateway.
+fn preflight_response() -> std::http::Response {
+    return std::http::Response {
+        status: 204,
+        content_type: "text/plain",
+        headers: cors_headers(),
+        body: "",
     };
 }
 
@@ -810,6 +840,12 @@ locus NodeHttp {
     @unbounded
     fn handle(req: std::http::Request) -> std::http::Response {
         let ctx = std::http::build_context(req);
+        // CORS preflight for the direct-to-node transfer surface: a browser
+        // probes before a cross-origin PUT/GET carrying Range/Authorization.
+        // Answered before auth — a preflight carries no credentials by design.
+        if req.method == "OPTIONS" {
+            return preflight_response();
+        }
         if std::http::is_route(ctx, "GET", "/healthz") {
             return json_response(
                 200,
@@ -1257,7 +1293,7 @@ locus NodeHttp {
             ""
         };
         let headers = "Content-Length: " + to_string(content_length) + "\r\nETag: \"" + sha
-            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr;
+            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr + cors_headers();
         if req.conn_fd < 0 {
             return std::http::Response {
                 status: status,
@@ -1269,7 +1305,8 @@ locus NodeHttp {
         let head = "HTTP/1.1 " + to_string(status) + " " + status_text(status)
             + "\r\nContent-Type: " + content_type + "\r\nContent-Length: "
             + to_string(content_length) + "\r\nETag: \"" + sha
-            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr + "Connection: close\r\n\r\n";
+            + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr + cors_headers()
+            + "Connection: close\r\n\r\n";
         let frame = std::bytes::concat(std::bytes::from_string(head), body);
         std::io::tcp::send_fd(req.conn_fd, frame) or discard;
         let _ = std::io::tcp::close_fd(req.conn_fd);
