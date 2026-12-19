@@ -1,6 +1,7 @@
 .wand/
 vendor/
 *.log
+.env
 apps/gateway/gateway
 apps/node/node
 .hale/
