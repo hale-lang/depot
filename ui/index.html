@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="carbon">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Depot — Operator Console</title>
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+  <nav class="rail" aria-label="Console navigation">
+    <div class="rail-brand"><span class="dot" aria-hidden="true"></span> depot</div>
+    <div class="rail-sub">operator console</div>
+
+    <div class="rail-nav">
+      <a href="/" data-route="/">overview</a>
+      <a href="/buckets" data-route="/buckets">buckets &amp; objects</a>
+      <a href="/nodes" data-route="/nodes">nodes</a>
+      <a href="/activity" data-route="/activity">activity</a>
+    </div>
+
+    <div class="rail-section">
+      <div class="rail-label">theme</div>
+      <select id="theme-select" aria-label="Colour theme">
+        <option value="auto">auto (system)</option>
+        <option value="carbon">carbon</option>
+        <option value="paper">paper</option>
+        <option value="contrast">contrast</option>
+        <option value="contrast-light">contrast-light</option>
+        <option value="blueprint">blueprint</option>
+        <option value="vfd">vfd</option>
+        <option value="ledger">ledger</option>
+      </select>
+    </div>
+
+    <div class="rail-section">
+      <div class="rail-label">operator auth</div>
+      <div class="auth-status" id="auth-status" data-state="unknown">
+        <span class="pip" aria-hidden="true"></span>
+        <span id="auth-status-text">checking…</span>
+      </div>
+      <button type="button" class="ghost tiny" id="auth-open">set token</button>
+      <button type="button" class="ghost tiny" id="auth-clear">clear token</button>
+    </div>
+  </nav>
+
+  <main class="canvas" id="canvas" aria-live="polite">
+    <div class="view-head">
+      <div class="view-title" id="view-title">overview</div>
+      <div class="view-note" id="view-note">loading…</div>
+    </div>
+  </main>
+
+  <footer class="evidence" id="evidence" aria-label="Session evidence">
+    <span class="ev-key">gateway</span>
+    <span class="ev-val" id="ev-gateway">—</span>
+    <span class="ev-key">ws</span>
+    <span class="ws-badge" id="ws-badge" data-state="down">
+      <span class="pip" aria-hidden="true"></span>
+      <span id="ws-badge-text">idle</span>
+    </span>
+    <span class="ev-key">theme</span>
+    <span class="ev-val" id="ev-theme">carbon</span>
+    <span class="ev-key">activity</span>
+    <span class="ev-val" id="ev-activity">0</span>
+    <span class="ev-spacer"></span>
+    <span class="ev-key">build</span>
+    <span class="ev-val">depot 0.3.0-dev</span>
+  </footer>
+
+  <div class="scrim" id="auth-scrim" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <h2 id="auth-title">operator bearer token</h2>
+      <p>The admin plane at <code>/admin/v1/*</code> and the live feed at
+        <code>/admin/v1/ws</code> are fail-closed. Paste the operator token the
+        gateway was started with (<code>DEPOT_OPERATOR_TOKEN</code>). It is kept
+        in this tab's session storage only.</p>
+      <div class="field">
+        <label for="auth-token-input">token</label>
+        <input type="password" id="auth-token-input" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="form-row">
+        <button type="button" id="auth-save">unlock</button>
+        <button type="button" class="ghost" id="auth-cancel">cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</body>
+</html>
