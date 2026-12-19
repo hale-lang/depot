@@ -28,7 +28,7 @@ local = "fleet"
 [dna]
 needs = ["nerves"]
 brings = ["broker"]
-toolchain = "v0.51.0"
+toolchain = "v0.52.0"
 
 [dna.host.node]
 platforms = ["linux", "macos"]

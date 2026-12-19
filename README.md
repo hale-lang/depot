@@ -148,7 +148,7 @@ both standalone and plugged into `hale habitat`:
 [dna]
 needs = ["nerves"]
 brings = ["broker"]
-toolchain = "v0.51.0"
+toolchain = "v0.52.0"
 
 [dna.ui.admin]
 label = "depot admin"
@@ -348,7 +348,7 @@ curl -s http://127.0.0.1:8096/node/stats
 docker compose down -v                  # stop and drop the named volumes
 ```
 
-The image is a multi-stage `Dockerfile` (ubuntu:24.04 builder installs the released Hale `v0.51.0`, runs
+The image is a multi-stage `Dockerfile` (ubuntu:24.04 builder installs the released Hale `v0.52.0`, runs
 `hale fetch` + `hale build ./apps/gateway` / `./apps/node`; a slim non-root runtime copies both binaries, the
 checked-in `ui/`, and creates the storage roots). `docker build -t depot:dev .` builds it.
 
@@ -388,7 +388,7 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   `404` for a missing asset, and rejects `/../etc/passwd` path traversal with `400`.
 - **Live admin plane (§11e):** the suite connects a real RFC 6455 WebSocket client to `/admin/v1/ws` — a
   missing or wrong token is refused with `kind: "unauthenticated"`, the operator `?access_token=` subscribes to
-  `__lib_proto___proto__AdminActivity`, and a live bucket create + object put on `:8095` pushes `bucket_created`
+  `AdminActivity`, and a live bucket create + object put on `:8095` pushes `bucket_created`
   and `put` event frames over the open socket; `GET /admin/v1/events` emits both `event: ready` and
   `event: activity`; the node answers `OPTIONS /u/test` with `204` + `Access-Control-Allow-Origin: *` and
   `Access-Control-Allow-Methods`; and a gateway booted with `DEPOT_UI_DIR=./ui` serves the checked-in console
@@ -413,7 +413,7 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 | `GET /admin/v1/nodes` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
 | `GET /admin/v1/events` | `DepotFallback` + `OperatorBearer` | Bearer-gated SSE stream (`text/event-stream`, `Cache-Control: no-cache`), emitting an `event: ready` frame whose `data:` is the current `AdminStatusResp` JSON followed by an `event: activity` frame carrying the `AdminActivityResp` ring |
 | `GET /admin/v1/activity` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminActivityResp`: the bounded recent-activity ring (`entries` + lifetime `total`) |
-| `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` + `OperatorBearer` | Bearer-gated live admin feed (`ws::Hub` mounted on the `http::Rest` exposure, `bound: 64`, `on_full: drop_old`). A client sends `{"type":"subscribe","topic":"__lib_proto___proto__AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}`. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
+| `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` + `OperatorBearer` | Bearer-gated live admin feed (`ws::Hub` mounted on the `http::Rest` exposure, `bound: 64`, `on_full: drop_old`). A client sends `{"type":"subscribe","topic":"AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}`. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
 | `GET /`, `/buckets/*`, `/styles.css`, `/app.js`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static UI when `DEPOT_UI_DIR` is set (e.g. `DEPOT_UI_DIR=./ui` for the checked-in console): `/` and non-API/non-admin extension-less paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
 | `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded`, `auctions_run` |
 | `GET /api/buckets` | `StorageRouter` | List all configured buckets |

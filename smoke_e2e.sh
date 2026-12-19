@@ -46,7 +46,7 @@
 # PLUS the v2.4 live admin plane contract (DIRECTION.md §2, section 11e):
 #   • live ws::Hub at /admin/v1/ws: a missing/wrong token is refused with
 #     kind "unauthenticated", the operator token subscribes to
-#     __lib_proto___proto__AdminActivity, and a live bucket create + object
+#     AdminActivity, and a live bucket create + object
 #     put on :8095 push event frames over the open socket
 #   • SSE /admin/v1/events emits both `event: ready` and `event: activity`
 #   • the node answers an OPTIONS preflight with 204 + Access-Control-*
@@ -1489,7 +1489,7 @@ cat > "$WS_PY" <<'PYWS'
 import base64, json, os, socket, sys, threading, time, urllib.request
 
 HOST = "127.0.0.1:8095"
-TOPIC = "__lib_proto___proto__AdminActivity"
+TOPIC = "AdminActivity"
 TOKEN = os.environ.get("WS_TOKEN", "")
 
 
@@ -1795,8 +1795,8 @@ if hdr_has 'javascript'; then
 else
   bad "GET /app.js not javascript"
 fi
-if body_has '__lib_proto___proto__AdminActivity'; then
-  ok "GET /app.js subscribes the hub's exact mangled AdminActivity topic"
+if body_has "'AdminActivity'"; then
+  ok "GET /app.js subscribes the hub's clean AdminActivity topic"
 else
   bad "GET /app.js missing the ws subscribe topic string"
 fi

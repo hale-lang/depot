@@ -13,7 +13,7 @@ straight off disk.
 | `GET /admin/v1/nodes` | Nodes view roster; the per-node `/node/stats` probe is a direct browser call to each node's `transfer_url` |
 | `GET /admin/v1/activity` | Activity view initial ring (replay) |
 | `GET /admin/v1/events` | SSE — `event: ready` (`AdminStatusResp`), then `event: activity` (`AdminActivityResp`) |
-| `ws /admin/v1/ws?access_token=…` | Live feed: the mounted `ws::Hub`; the client sends `{"type":"subscribe","topic":"__lib_proto___proto__AdminActivity"}` |
+| `ws /admin/v1/ws?access_token=…` | Live feed: the mounted `ws::Hub`; the client sends `{"type":"subscribe","topic":"AdminActivity"}` |
 | `POST/GET/PATCH/DELETE /api/*` | Bucket and object control plane (`std::api::NoBearer` — **no** bearer header) |
 | direct-to-node `PUT upload_url` / `GET download_url` | Browser uploads and downloads go straight to the storage node (the node answers CORS preflight with `204` + allow headers), so the gateway never carries blob bytes |
 

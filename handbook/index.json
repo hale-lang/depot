@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "handbook_version": "3.7.0",
-  "hale_version": "0.51.0",
+  "hale_version": "0.52.0",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -10,7 +10,7 @@
       "path": "HAT.md",
       "extract_fenced_block": true,
       "max_approx_tokens": 1600,
-      "summary": "Tier-0 always-on Hale 0.51.0 builder hat: %DESIGN v1 worldview, hale doc --sigs, pond ecosystem, strong units & shared constitutions, apps/lib/proto layout, top gotchas, and fast compiler-oracle hygiene."
+      "summary": "Tier-0 always-on Hale 0.52.0 builder hat: %DESIGN v1 worldview, hale doc --sigs, pond ecosystem, strong units & shared constitutions, apps/lib/proto layout, top gotchas, and fast compiler-oracle hygiene."
     },
     {
       "id": "hale-planner",

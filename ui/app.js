@@ -13,10 +13,9 @@
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-// The mounted hub's topic string as `hale check ./apps/gateway --api` reports
-// it: the compiler mangles a namespaced `topic` declaration into this form and
-// that is what a client must send on the subscribe frame.
-const SUBSCRIBE_TOPIC = '__lib_proto___proto__AdminActivity';
+// The mounted hub's declared topic name (`hale 0.52.0`+ exposes imported
+// Layer-0 topics cleanly as `AdminActivity` on the wire and in `/.description`).
+const SUBSCRIBE_TOPIC = 'AdminActivity';
 
 const TOKEN_KEY = 'depot.ui.token';
 const THEME_KEY = 'depot.ui.theme';
