@@ -89,12 +89,39 @@ locus OperatorBearer {
         return false;
     }
 
-    /// The principal a bearer token names.
+    /// The principal a raw bearer `token` names, or an empty name when the
+    /// token is refused — transports that require a named principal (a mounted
+    /// `ws::Hub` in particular) refuse a client whose `name` is `""`.
+    ///
+    /// Open dev mode (no token configured anywhere) names every caller
+    /// `operator`; once auth is enforced the token must match the inline or
+    /// vault-held credential exactly, so an empty or wrong token fails closed.
     fn principal(token: String) -> std::api::Principal {
-        let _named = token;
+        if !self.auth_required() {
+            return std::api::Principal {
+                mode: "bearer",
+                name: "operator",
+                uid: 0,
+                gid: 0,
+                pid: 0,
+                groups: "",
+                via: "operator",
+            };
+        }
+        if self.authorized("Bearer " + token) {
+            return std::api::Principal {
+                mode: "bearer",
+                name: "operator",
+                uid: 0,
+                gid: 0,
+                pid: 0,
+                groups: "",
+                via: "operator",
+            };
+        }
         return std::api::Principal {
             mode: "bearer",
-            name: "operator",
+            name: "",
             uid: 0,
             gid: 0,
             pid: 0,

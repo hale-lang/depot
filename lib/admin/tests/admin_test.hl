@@ -55,9 +55,34 @@ fn main() {
     std::test::assert(!gated.authorized("Bearer "), "empty bearer is refused");
     std::test::assert(!gated.authorized("Bearer depot-op-token-extra"), "extra suffix refused");
 
+    // ── OperatorBearer::principal ────────────────────────────────────────────
+    // Open dev mode (!auth_required) names every caller `operator`, so a mounted
+    // ws::Hub accepts it.
+    let open_p = open.principal("");
+    std::test::assert_eq_str(open_p.name, "operator", "dev mode names the operator");
+    std::test::assert_eq_str(open_p.mode, "bearer", "dev mode principal mode is bearer");
+    let open_p_any = open.principal("whatever");
+    std::test::assert_eq_str(
+        open_p_any.name,
+        "operator",
+        "dev mode names the operator for any token",
+    );
+
+    // A valid token names `operator`; a wrong or empty token fails CLOSED with
+    // an empty name so ws::Hub refuses the client.
     let p = gated.principal("depot-op-token");
     std::test::assert_eq_str(p.name, "operator", "principal names the operator");
     std::test::assert_eq_str(p.mode, "bearer", "principal mode is bearer");
+    let wrong = gated.principal("wrong-token");
+    std::test::assert_eq_str(wrong.name, "", "wrong token has an empty principal name");
+    std::test::assert_eq_str(wrong.mode, "bearer", "wrong token keeps bearer mode");
+    let none_tok = gated.principal("");
+    std::test::assert_eq_str(none_tok.name, "", "empty token has an empty principal name");
+    std::test::assert_eq_str(
+        gated.principal("depot-op-token-extra").name,
+        "",
+        "a suffixed token is refused by principal",
+    );
     std::test::assert(len(gated.refused()) > 0, "refusal message is non-empty");
 
     // ── StaticUi: disabled ───────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 // Layer 0 — PURE Σ-proto: types, units, distinct IDs, @wire_case enums, x?: T PATCH records,
 // presigned-ticket wire records, placement-auction wire records, topics (ObjectChanged,
-// PlacementAward, BidRequested, BidOffered), and pure validation/hashing/encoding/scoring helpers.
+// PlacementAward, BidRequested, BidOffered, AdminActivity), and pure validation/hashing/encoding/scoring helpers.
 // ZERO publishing loci — subscriber binaries (node/) import this seed without
 // pulling publisher declarations into their fleet topology!
 // Shared architectural constitutions live in `policy/law.hl`.
@@ -280,6 +280,15 @@ type ActivityEntry {
 type AdminActivityResp {
     entries: bounded[ActivityEntry; 64] `json:"entries"`;
     total: ItemCount `json:"total"`;
+}
+
+/// The live admin-plane activity topic: every control-plane mutation the
+/// gateway's `StorageRouter` records is published here so connected operator
+/// consoles — a mounted `ws::Hub` at `/admin/v1/ws` — receive it as it happens.
+/// This seed only declares the topic; the publishing locus lives in `lib/router`.
+topic AdminActivity {
+    payload: ActivityEntry;
+    subject: "depot.admin.activity";
 }
 
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
