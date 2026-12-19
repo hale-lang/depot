@@ -759,10 +759,13 @@ locus NodeEngine {
 /// is echoed (this is a non-credentialed, token-in-URL surface, so `*` is
 /// correct and cannot be poisoned by an attacker-chosen Origin).
 fn cors_headers() -> String {
+    // NO trailing CRLF: a `std::http::Response.headers` string is the header
+    // block itself (the Server appends the CRLF framing), so a trailing CRLF
+    // would emit an empty header line and leak into the body.
     return "Access-Control-Allow-Origin: *\r\n"
         + "Access-Control-Allow-Methods: GET, HEAD, PUT, POST, DELETE, OPTIONS\r\n"
         + "Access-Control-Allow-Headers: Content-Type, Authorization, Range, If-None-Match\r\n"
-        + "Access-Control-Expose-Headers: ETag, Content-Range, Content-Length, Accept-Ranges\r\n";
+        + "Access-Control-Expose-Headers: ETag, Content-Range, Content-Length, Accept-Ranges";
 }
 
 fn json_response(status: Int, body: String) -> std::http::Response {
@@ -1306,7 +1309,7 @@ locus NodeHttp {
             + "\r\nContent-Type: " + content_type + "\r\nContent-Length: "
             + to_string(content_length) + "\r\nETag: \"" + sha
             + "\"\r\nAccept-Ranges: bytes\r\n" + range_hdr + cors_headers()
-            + "Connection: close\r\n\r\n";
+            + "\r\nConnection: close\r\n\r\n";
         let frame = std::bytes::concat(std::bytes::from_string(head), body);
         std::io::tcp::send_fd(req.conn_fd, frame) or discard;
         let _ = std::io::tcp::close_fd(req.conn_fd);
