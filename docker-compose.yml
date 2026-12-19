@@ -69,7 +69,9 @@ services:
       - "--node-url"
       - "http://node-1:8096"
     environment:
-      # The only secret in the stack; empty (the default) means no auth.
+      # Shared HMAC key for presigned transfer tickets (required for uploads/downloads).
+      DEPOT_TICKET_SECRET: "${DEPOT_TICKET_SECRET:-}"
+      # Operator bearer token; empty (the default) means open dev posture.
       DEPOT_OPERATOR_TOKEN: "${DEPOT_OPERATOR_TOKEN:-}"
     ports:
       - "${DEPOT_GATEWAY_PORT:-8095}:8095"
@@ -88,6 +90,8 @@ services:
   # ── storage nodes ───────────────────────────────────────────────────────
   node-1:
     <<: *node-base
+    environment:
+      DEPOT_TICKET_SECRET: "${DEPOT_TICKET_SECRET:-}"
     command:
       - "--port"
       - "8096"
@@ -118,6 +122,8 @@ services:
 
   node-2:
     <<: *node-base
+    environment:
+      DEPOT_TICKET_SECRET: "${DEPOT_TICKET_SECRET:-}"
     command:
       - "--port"
       - "8097"
