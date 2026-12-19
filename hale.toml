@@ -28,6 +28,16 @@ local = "fleet"
 [dna]
 needs = ["nerves"]
 brings = ["broker"]
+toolchain = "v0.51.0"
+
+[dna.host.node]
+platforms = ["linux", "macos"]
+root = false
+inputs = ["id", "api_url"]
+api_service = "gateway"
+service = "depot-node-{id}"
+install = ["sh", "apps/node/install.sh", "install", "--id", "{id}", "--gateway", "{api_url}"]
+uninstall = ["sh", "apps/node/install.sh", "uninstall", "--id", "{id}", "--gateway", "{api_url}"]
 
 [dna.ui.admin]
 label = "depot admin"

@@ -1,0 +1,153 @@
+# Depot — standalone cluster: one gateway, two storage nodes, and an
+# optional NATS broker.
+#
+#   cp .env.example .env          # optionally set DEPOT_OPERATOR_TOKEN
+#   docker compose up --build     # gateway :8095, node-1 :8096, node-2 :8097
+#
+# With a broker (the gateway and nodes then rendezvous over NATS instead of
+# the gateway's `--node-url` fallback):
+#
+#   docker compose --profile broker up --build
+#
+# No production secret is hardcoded here: every value comes from `.env` or
+# from the shell environment, and an unset `DEPOT_OPERATOR_TOKEN` leaves
+# `/admin/v1/*` open (the dev posture). The broker carries no credentials;
+# bind it to loopback or put it on a private network in production.
+#
+# Flags are preferred over environment variables for everything non-secret so
+# `docker compose config` / `docker inspect` shows exactly what runs.
+
+name: depot
+
+# Non-secret, shared settings. Kept in one anchor so both node services agree.
+x-node-base: &node-base
+  image: depot:dev
+  build:
+    context: .
+    dockerfile: Dockerfile
+  entrypoint: ["/app/bin/node"]
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  # ── broker (opt-in: `--profile broker`) ─────────────────────────────────
+  nats:
+    image: nats:2.10-alpine
+    profiles: ["broker"]
+    command: ["-p", "4222", "-m", "8222"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4222:4222"
+    volumes:
+      - depot-nats:/data
+    healthcheck:
+      test: ["CMD", "sh", "-c", "nc -z 127.0.0.1 4222 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ── gateway (control plane, admin plane and static UI) ──────────────────
+  gateway:
+    image: depot:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/app/bin/gateway"]
+    command:
+      - "--bind"
+      - "0.0.0.0:8095"
+      - "--ui"
+      - "/app/ui"
+      - "--nats"
+      - "nats://nats:4222"
+      - "--catalog"
+      - "/data/catalog.json"
+      - "--node-id"
+      - "node-1"
+      - "--node-url"
+      - "http://node-1:8096"
+    environment:
+      # The only secret in the stack; empty (the default) means no auth.
+      DEPOT_OPERATOR_TOKEN: "${DEPOT_OPERATOR_TOKEN:-}"
+    ports:
+      - "${DEPOT_GATEWAY_PORT:-8095}:8095"
+    volumes:
+      - depot-catalog:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "2", "http://127.0.0.1:8095/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # ── storage nodes ───────────────────────────────────────────────────────
+  node-1:
+    <<: *node-base
+    command:
+      - "--port"
+      - "8096"
+      - "--node-id"
+      - "node-1"
+      - "--public-url"
+      - "${DEPOT_NODE_1_PUBLIC_URL:-http://127.0.0.1:8096}"
+      - "--gateway-url"
+      - "http://gateway:8095"
+      - "--local-root"
+      - "/data/local"
+      - "--mount-dir"
+      - "/data/mnt"
+      - "--capacity-bytes"
+      - "${DEPOT_NODE_CAPACITY_BYTES:-1073741824}"
+      - "--nats"
+      - "nats://nats:4222"
+    ports:
+      - "${DEPOT_NODE_1_PORT:-8096}:8096"
+    volumes:
+      - depot-node-1:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "2", "http://127.0.0.1:8096/node/stats"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  node-2:
+    <<: *node-base
+    command:
+      - "--port"
+      - "8097"
+      - "--node-id"
+      - "node-2"
+      - "--public-url"
+      - "${DEPOT_NODE_2_PUBLIC_URL:-http://127.0.0.1:8097}"
+      - "--gateway-url"
+      - "http://gateway:8095"
+      - "--local-root"
+      - "/data/local"
+      - "--mount-dir"
+      - "/data/mnt"
+      - "--capacity-bytes"
+      - "${DEPOT_NODE_CAPACITY_BYTES:-1073741824}"
+      - "--nats"
+      - "nats://nats:4222"
+    ports:
+      - "${DEPOT_NODE_2_PORT:-8097}:8097"
+    volumes:
+      - depot-node-2:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "2", "http://127.0.0.1:8097/node/stats"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  depot-nats:
+  depot-catalog:
+  depot-node-1:
+  depot-node-2:

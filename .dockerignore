@@ -1,0 +1,9 @@
+.git
+.hale
+.wand
+vendor
+bench
+apps/gateway/gateway
+apps/node/node
+*.log
+.env
