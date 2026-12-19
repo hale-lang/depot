@@ -239,6 +239,7 @@ install_node() {
   [ "$port" -lt 65536 ] || die "--port must be 1..65535 (got '$port')"
   is_uint "$capacity" || die "--capacity-bytes must be a positive integer (got '$capacity')"
   [ -n "$local_root" ] || local_root="$node_home/data/local"
+  [ -n "$mount_dir" ] || mount_dir="$node_home/data/mnt"
   [ -n "$public_url" ] || public_url="http://127.0.0.1:$port"
 
   for pair in "--id:$node_id" "--gateway:$gateway" "--nats:$nats_url" \
@@ -246,8 +247,6 @@ install_node() {
               "--mount-dir:$mount_dir" "--home:$node_home"; do
     no_single_quote "${pair%%:*}" "${pair#*:}"
   done
-  [ -n "$local_root" ] || local_root="$node_home/data/local"
-  [ -n "$mount_dir" ] || mount_dir="$node_home/data/mnt"
 
   note "depot-node install: id=$node_id port=$port gateway=$gateway nats=${nats_url:-<disabled>} home=$node_home"
   act_mkdir "$node_home"
