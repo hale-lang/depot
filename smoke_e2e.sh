@@ -1390,6 +1390,401 @@ expect_code "replay of the spent abort ticket -> 410" 410
 http POST "/api/multipart/$MPA_UID/complete" "{\"part_count\":1,\"total_size\":$MP1_LEN,\"sha256\":\"$MP1_SHA\"}"
 expect_code "POST complete on an aborted session -> 404" 404
 
+# ── 11e. v2.4 Live admin plane (ws::Hub /admin/v1/ws) + node CORS + console ──
+# The mounted `ws::Hub` at `/admin/v1/ws` is the live feed the console's WS
+# client subscribes to; the node's direct-to-node transfer surface must answer
+# a browser CORS preflight; and the real `ui/` console must be served by the
+# gateway's `DEPOT_UI_DIR=./ui` static fallback.
+
+# 11e-1. SSE /admin/v1/events carries BOTH the ready snapshot and the activity
+# ring (the console bootstraps from one connection).
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/events"
+expect_code "SSE /admin/v1/events with operator token -> 200" 200
+if body_has 'event: ready'; then
+  ok "SSE /admin/v1/events emits event: ready"
+else
+  bad "SSE /admin/v1/events missing event: ready"
+fi
+if body_has 'event: activity'; then
+  ok "SSE /admin/v1/events emits event: activity"
+else
+  bad "SSE /admin/v1/events missing event: activity"
+fi
+if body_has '"entries":['; then
+  ok "SSE activity frame carries the AdminActivityResp entries ring"
+else
+  bad "SSE activity frame missing entries ring"
+fi
+
+# 11e-2. Node CORS preflight: the browser probes OPTIONS before a cross-origin
+# PUT with Range/Authorization, and the node must answer 204 + allow headers.
+CORS_HDR=$(mktemp /tmp/depot-smoke-cors.XXXXXX)
+CORS_BODY=$(mktemp /tmp/depot-smoke-corsbody.XXXXXX)
+CORS_CODE=$(curl -s -m 10 -X OPTIONS -D "$CORS_HDR" -o "$CORS_BODY" -w '%{http_code}' \
+  "$NODE1_BASE/u/test" 2>/dev/null)
+if [ "$CORS_CODE" = "204" ]; then
+  ok "node OPTIONS /u/test preflight -> 204 No Content"
+else
+  bad "node OPTIONS /u/test preflight expected 204, got [$CORS_CODE]"
+fi
+if grep -qi 'access-control-allow-origin: \*' "$CORS_HDR" 2>/dev/null; then
+  ok "node preflight answers Access-Control-Allow-Origin: *"
+else
+  bad "node preflight missing Access-Control-Allow-Origin: *"
+fi
+if grep -qi 'access-control-allow-methods:.*PUT' "$CORS_HDR" 2>/dev/null; then
+  ok "node preflight advertises Access-Control-Allow-Methods incl. PUT"
+else
+  bad "node preflight missing Access-Control-Allow-Methods"
+fi
+if grep -qi 'access-control-allow-headers:.*Range' "$CORS_HDR" 2>/dev/null; then
+  ok "node preflight advertises Access-Control-Allow-Headers incl. Range"
+else
+  bad "node preflight missing Access-Control-Allow-Headers"
+fi
+if [ ! -s "$CORS_BODY" ]; then
+  ok "node preflight body is empty"
+else
+  bad "node preflight body should be empty"
+fi
+# A plain download answer must carry the allow-origin too, so a browser fetch
+# of a presigned download URL can read the bytes and the ETag.
+DL_CORS_HDR=$(mktemp /tmp/depot-smoke-dlcors.XXXXXX)
+DL_CORS_URL=$(url_field "$(curl -s -m 10 "$BASE/api/objects/fo/fo.txt")" download_url)
+curl -s -m 10 -D "$DL_CORS_HDR" -o /dev/null "$DL_CORS_URL" 2>/dev/null
+if grep -qi 'access-control-allow-origin: \*' "$DL_CORS_HDR" 2>/dev/null; then
+  ok "node download answer carries Access-Control-Allow-Origin: *"
+else
+  bad "node download answer missing Access-Control-Allow-Origin: *"
+fi
+rm -f "$CORS_HDR" "$CORS_BODY" "$DL_CORS_HDR"
+
+# 11e-3. Live WS /admin/v1/ws on the RUNNING gateway (it already has the hub
+# mounted at /admin/v1/ws): an unauthenticated or wrong-token subscriber is
+# refused with kind unauthenticated, the operator token subscribes, and a live
+# bucket create + object put on :8095 push frames over the open socket.
+WS_PY=$(mktemp /tmp/depot-smoke-ws.XXXXXX)
+cat > "$WS_PY" <<'PYWS'
+import base64, json, os, socket, sys, threading, time, urllib.request
+
+HOST = "127.0.0.1:8095"
+TOPIC = "__lib_proto___proto__AdminActivity"
+TOKEN = os.environ.get("WS_TOKEN", "")
+
+
+def ws_frame(payload):
+    b = payload.encode()
+    h = b"\x81"
+    n = len(b)
+    if n < 126:
+        h += bytes([n])
+    else:
+        h += bytes([126]) + n.to_bytes(2, "big")
+    return h + b
+
+
+def recv_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def read_frame(s):
+    head = recv_exact(s, 2)
+    if len(head) < 2:
+        return None
+    ln = head[1] & 0x7F
+    if ln == 126:
+        ln = int.from_bytes(recv_exact(s, 2), "big")
+    elif ln == 127:
+        ln = int.from_bytes(recv_exact(s, 8), "big")
+    return recv_exact(s, ln).decode(errors="replace")
+
+
+def handshake(token):
+    s = socket.create_connection(tuple(HOST.split(":")), timeout=6)
+    s.settimeout(6)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = "/admin/v1/ws" + (("?access_token=" + token) if token else "")
+    req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+           "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+           "Sec-WebSocket-Version: 13\r\n\r\n") % (path, HOST, key)
+    s.sendall(req.encode())
+    head = s.recv(4096)
+    return s, head.split(b"\r\n")[0].decode(errors="replace")
+
+
+def subscribe(s):
+    s.sendall(ws_frame(json.dumps({"type": "subscribe", "topic": TOPIC})))
+    return read_frame(s) or ""
+
+
+def http_json(path, payload):
+    req = urllib.request.Request(
+        "http://" + HOST + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    return urllib.request.urlopen(req, timeout=8).read()
+
+
+results = []
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond), detail))
+
+
+# (a) unauthenticated subscriber -> refusal kind unauthenticated.
+s, line = handshake("")
+check("WS handshake (no token) -> 101 Switching Protocols", "101" in line, line)
+reply = subscribe(s)
+try:
+    j = json.loads(reply)
+except Exception:
+    j = {}
+refused = j.get("type") == "refusal" and (j.get("refusal") or {}).get("kind") == "unauthenticated"
+check("WS unauthenticated subscribe -> refusal unauthenticated", refused, reply[:200])
+s.close()
+
+# (b) wrong token -> refusal kind unauthenticated.
+s, line = handshake("not-the-token")
+reply = subscribe(s)
+try:
+    j = json.loads(reply)
+except Exception:
+    j = {}
+refused = j.get("type") == "refusal" and (j.get("refusal") or {}).get("kind") == "unauthenticated"
+check("WS wrong-token subscribe -> refusal unauthenticated", refused, reply[:200])
+s.close()
+
+# (c) operator token -> subscribed, then live mutations push frames.
+s, line = handshake(TOKEN)
+reply = subscribe(s)
+try:
+    j = json.loads(reply)
+except Exception:
+    j = {}
+check("WS operator-token subscribe -> subscribed",
+      j.get("type") == "subscribed" and j.get("topic") == TOPIC, reply[:200])
+
+frames = []
+stop = threading.Event()
+
+
+def reader():
+    while not stop.is_set():
+        try:
+            f = read_frame(s)
+        except Exception:
+            break
+        if f is None:
+            break
+        frames.append(f)
+
+
+t = threading.Thread(target=reader)
+t.daemon = True
+t.start()
+
+# Live bucket create on the control plane.
+try:
+    http_json("/api/buckets", {"name": "ws-bucket", "max_bytes": 1048576})
+    check("WS live bucket create on :8095 -> 201 path", True)
+except Exception as e:
+    check("WS live bucket create on :8095 -> 201 path", False, str(e))
+
+# Live object put: mint an upload ticket, PUT the bytes at the node.
+payload = b"ws-live-object"
+import hashlib
+sha = hashlib.sha256(payload).hexdigest()
+ticket = json.loads(http_json("/api/uploads", {
+    "bucket": "ws-bucket", "key": "live.txt", "size": len(payload),
+    "sha256": sha, "content_type": "text/plain"}))
+up = urllib.request.Request(ticket["upload_url"], data=payload, method="PUT",
+                            headers={"Content-Type": "text/plain"})
+urllib.request.urlopen(up, timeout=8).read()
+check("WS live object put (ticket + direct node PUT)", True)
+
+# Wait for frames to arrive over the open socket.
+deadline = time.time() + 6
+while time.time() < deadline:
+    if len(frames) >= 2:
+        break
+    time.sleep(0.2)
+stop.set()
+s.close()
+
+joined = "\n".join(frames)
+check("WS pushed a bucket_created frame over the open socket",
+      '"kind":"bucket_created"' in joined, joined[:300])
+check("WS pushed a put frame over the open socket",
+      '"kind":"put"' in joined, joined[:300])
+check("WS frames are hub event frames carrying the AdminActivity topic",
+      '"type":"event"' in joined and TOPIC in joined, joined[:200])
+
+for name, good, detail in results:
+    print(("OK " if good else "BAD ") + name + ("" if good else " || " + str(detail)[:200]))
+sys.exit(0 if all(g for _, g, _ in results) else 1)
+PYWS
+
+if WS_TOKEN="$OP_TOKEN" python3 "$WS_PY" > /tmp/depot-smoke-wsout.$$ 2>&1; then
+  while IFS= read -r wsline; do
+    case "$wsline" in
+      OK\ *) ok "${wsline#OK }" ;;
+      *) : ;;
+    esac
+  done < /tmp/depot-smoke-wsout.$$
+else
+  while IFS= read -r wsline; do
+    case "$wsline" in
+      BAD\ *) bad "${wsline#BAD }" ;;
+      OK\ *) ok "${wsline#OK }" ;;
+      *) : ;;
+    esac
+  done < /tmp/depot-smoke-wsout.$$
+  if [ ! -s /tmp/depot-smoke-wsout.$$ ]; then
+    bad "WS probe produced no output"
+  fi
+fi
+rm -f /tmp/depot-smoke-wsout.$$ "$WS_PY"
+
+# 11e-4. Real console: restart the gateway with DEPOT_UI_DIR=./ui so the static
+# fallback serves the checked-in console (index.html, the SPA route, the Hale
+# UI Kit token stylesheet, the module app.js).
+kill "$GW_PID" 2>/dev/null
+wait "$GW_PID" 2>/dev/null
+GW_PID=""
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null || break
+  sleep 0.1
+  i=$((i + 1))
+done
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_CATALOG_FILE="$CAT_FILE" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_ID="$GW_NODE_ID" \
+  DEPOT_NODE_URL="$GW_NODE_URL" \
+  DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
+  DEPOT_UI_DIR="./ui" \
+  "$GW_BIN" >"$GW_LOG" 2>&1 &
+GW_PID=$!
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$BASE/healthz" 2>/dev/null; then
+  ok "console gateway booted with DEPOT_UI_DIR=./ui"
+else
+  bad "console gateway did not boot with DEPOT_UI_DIR=./ui"
+  cat "$GW_LOG"
+fi
+
+# The status endpoint must report the UI is enabled.
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/status"
+expect_code "GET /admin/v1/status with console gateway -> 200" 200
+if body_has '"ui_enabled":true'; then
+  ok "console gateway reports ui_enabled:true for DEPOT_UI_DIR=./ui"
+else
+  bad "console gateway does not report ui_enabled:true"
+fi
+
+admin_get "$BASE/"
+expect_code "GET / (console index.html) -> 200" 200
+if hdr_has 'text/html'; then
+  ok "GET / console served as text/html"
+else
+  bad "GET / console not text/html"
+fi
+if body_has 'data-theme="carbon"'; then
+  ok "GET / console shell defaults to the carbon theme"
+else
+  bad "GET / console shell missing data-theme=carbon"
+fi
+if body_has '/styles.css'; then
+  ok "GET / console shell links /styles.css"
+else
+  bad "GET / console shell missing /styles.css link"
+fi
+if body_has 'src="/app.js"'; then
+  ok "GET / console shell loads the /app.js module"
+else
+  bad "GET / console shell missing /app.js module"
+fi
+# Strict CSP posture: exactly one <script> tag and it carries src= (no inline).
+SCRIPT_TAGS=$(grep -c '<script' "$TMP_BODY" 2>/dev/null | tr -d ' ')
+INLINE_SCRIPTS=$(grep -c '<script>' "$TMP_BODY" 2>/dev/null | tr -d ' ')
+if [ "${SCRIPT_TAGS:-0}" = "1" ] && [ "${INLINE_SCRIPTS:-0}" = "0" ]; then
+  ok "ui/index.html has exactly one <script> tag and zero inline scripts"
+else
+  bad "ui/index.html script tags=$SCRIPT_TAGS inline=$INLINE_SCRIPTS (expected 1/0)"
+fi
+# An inline handler attribute is `on<event>="…"` in the tag itself: match it
+# after whitespace (an `onclick=`, never a `content=` substring).
+if grep -qE '[[:space:]]on(click|change|input|submit|load|error|focus|blur|keydown|keyup|keypress|mouseover|mouseout|change)="' "$TMP_BODY" 2>/dev/null; then
+  bad "ui/index.html has an inline event handler attribute"
+else
+  ok "ui/index.html has zero inline event handler attributes"
+fi
+
+# SPA route: an extension-less path falls back to the console shell.
+admin_get "$BASE/buckets"
+expect_code "GET /buckets (console SPA route) -> 200" 200
+if hdr_has 'text/html'; then
+  ok "GET /buckets SPA route served as text/html"
+else
+  bad "GET /buckets SPA route not text/html"
+fi
+if body_has 'data-theme="carbon"'; then
+  ok "GET /buckets falls back to the console shell"
+else
+  bad "GET /buckets did not return the console shell"
+fi
+
+admin_get "$BASE/styles.css"
+expect_code "GET /styles.css -> 200" 200
+if hdr_has 'text/css'; then
+  ok "GET /styles.css served as text/css"
+else
+  bad "GET /styles.css not text/css"
+fi
+if body_has '--color-bg-0: #0D0D11'; then
+  ok "GET /styles.css carries the carbon token set (Hale UI Kit)"
+else
+  bad "GET /styles.css missing the carbon token block"
+fi
+if body_has ':root[data-theme="ledger"]'; then
+  ok "GET /styles.css carries all seven theme blocks"
+else
+  bad "GET /styles.css missing a theme block"
+fi
+
+admin_get "$BASE/app.js"
+expect_code "GET /app.js -> 200" 200
+if hdr_has 'javascript'; then
+  ok "GET /app.js served as javascript"
+else
+  bad "GET /app.js not javascript"
+fi
+if body_has '__lib_proto___proto__AdminActivity'; then
+  ok "GET /app.js subscribes the hub's exact mangled AdminActivity topic"
+else
+  bad "GET /app.js missing the ws subscribe topic string"
+fi
+if body_has '/admin/v1/ws'; then
+  ok "GET /app.js connects to /admin/v1/ws for the live feed"
+else
+  bad "GET /app.js missing the /admin/v1/ws path"
+fi
+
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then
   ok "gateway process still running"

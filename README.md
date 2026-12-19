@@ -57,9 +57,11 @@ unmounted share ever trick a service into filling the host's root disk.
   focused Layer-1 loci — `OperatorBearer` (exact `Authorization: Bearer <token>` gate), `StaticUi` (pure static
   file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text exposition) — wired into the
   gateway's single front (`GatewayFront`): `/healthz` (always open), `/metrics`, the bearer-gated
-  `/admin/v1/status`, `/admin/v1/nodes` and the SSE `/admin/v1/events` (`text/event-stream`, initial
-  `event: ready` snapshot), plus a single-origin static SPA UI when `DEPOT_UI_DIR` is set. `hale.toml` carries
-  the `[dna]` organism manifest so Depot runs both standalone and inside a Habitat.
+  `/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/activity`, the SSE `/admin/v1/events`
+  (`text/event-stream`, `event: ready` snapshot then `event: activity` ring), the mounted live admin feed
+  `ws::Hub` at `/admin/v1/ws` (fail-closed `OperatorBearer`, `bound: 64`, `on_full: drop_old`, bound to
+  `proto::AdminActivity`), plus a single-origin zero-build operator console (`ui/`) when `DEPOT_UI_DIR=./ui`.
+  `hale.toml` carries the `[dna]` organism manifest so Depot runs both standalone and inside a Habitat.
 
 ---
 
@@ -233,7 +235,7 @@ DEPOT_NATS_URL=nats://127.0.0.1:4222 \
 DEPOT_NODE_ID=node-1 \
 DEPOT_NODE_URL=http://127.0.0.1:8096 \
 DEPOT_OPERATOR_TOKEN="$OP_TOKEN" \
-DEPOT_UI_DIR=/path/to/ui/dist \
+DEPOT_UI_DIR=./ui \
 ./apps/gateway/gateway &
 
 # 4. Start a storage node (it bids in the placement auction and holds reservations)
@@ -264,10 +266,10 @@ one-time transfer tickets and the node's commit receipts.
 | `DEPOT_CATALOG_FILE` / `DEPOT_NODE_URL` | gateway | Catalog snapshot path and the static fallback node URL used when no broker is configured |
 | `DEPOT_OPERATOR_TOKEN` | gateway | Standalone operator bearer token for `/admin/v1/*`; unset/empty means standalone dev mode (`auth_required: false`, admin endpoints answer openly) |
 | `HALE_SECRET_OPERATOR_TOKEN` | gateway | Habitat vault slot holding the operator token; when set, `OperatorBearer` reads it through `std::secret::Credential` and `/admin/v1/*` is bearer-gated |
-| `DEPOT_UI_DIR` | gateway | Directory holding the built SPA (`index.html` + `assets/*`); unset/empty disables the static UI (every non-API path `404`s) |
+| `DEPOT_UI_DIR` | gateway | Directory holding the static SPA. Set `DEPOT_UI_DIR=./ui` to serve the checked-in operator console (`/` -> `index.html`, `/styles.css`, `/app.js`); unset/empty disables the static UI (every non-API path `404`s). `/assets/*` is still served immutable for a built bundle |
 | `DEPOT_TICKET_SECRET` | gateway, node | The shared HMAC key, read directly by `std::secret::Signer` |
 
-### Run the Live End-to-End Smoke Suite (232 Assertions, 2 Nodes)
+### Run the Live End-to-End Smoke Suite (354 Assertions, 2 Nodes)
 
 ```sh
 sh smoke_e2e.sh
@@ -300,7 +302,15 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   `depot_auctions_run` and `depot_known_nodes`; and the single-origin static SPA UI serves `GET /` and the SPA
   route `/buckets/view` as `text/html` (`Cache-Control: no-cache`), `/assets/app.js` and `/assets/font.woff2`
   with `Cache-Control: public, max-age=31536000, immutable` (the `.woff2` byte-exact, embedded NULs surviving),
-  `404` for a missing asset, and rejects `/../etc/passwd` path traversal with `400`. Total: **232 passed,
+  `404` for a missing asset, and rejects `/../etc/passwd` path traversal with `400`.
+- **Live admin plane (§11e):** the suite connects a real RFC 6455 WebSocket client to `/admin/v1/ws` — a
+  missing or wrong token is refused with `kind: "unauthenticated"`, the operator `?access_token=` subscribes to
+  `__lib_proto___proto__AdminActivity`, and a live bucket create + object put on `:8095` pushes `bucket_created`
+  and `put` event frames over the open socket; `GET /admin/v1/events` emits both `event: ready` and
+  `event: activity`; the node answers `OPTIONS /u/test` with `204` + `Access-Control-Allow-Origin: *` and
+  `Access-Control-Allow-Methods`; and a gateway booted with `DEPOT_UI_DIR=./ui` serves the checked-in console
+  (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the expected content types, carbon Hale UI Kit
+  tokens, the `/admin/v1/ws` client, one `<script src>` and zero inline handlers). Total: **354 passed,
   0 failed**.
 
 ### HTTP API Surface
@@ -313,8 +323,10 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 | `GET /metrics` | `DepotFallback` + `DepotMetrics` | `200` `text/plain; version=0.0.4; charset=utf-8` Prometheus exposition: `depot_buckets`, `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` (unauthenticated, for scrapers) |
 | `GET /admin/v1/status` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminStatusResp`: the counters plus `auth_required`, `ui_enabled`, `known_nodes` (`401` `{"error":"unauthorized"}` on a missing/wrong bearer when a token is configured) |
 | `GET /admin/v1/nodes` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
-| `GET /admin/v1/events` | `DepotFallback` + `OperatorBearer` | Bearer-gated SSE stream (`text/event-stream`, `Cache-Control: no-cache`), emitting an initial `event: ready` frame whose `data:` is the current `AdminStatusResp` JSON |
-| `GET /`, `/buckets/*`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static SPA UI when `DEPOT_UI_DIR` is set: `/` and non-API/non-admin/non-asset paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
+| `GET /admin/v1/events` | `DepotFallback` + `OperatorBearer` | Bearer-gated SSE stream (`text/event-stream`, `Cache-Control: no-cache`), emitting an `event: ready` frame whose `data:` is the current `AdminStatusResp` JSON followed by an `event: activity` frame carrying the `AdminActivityResp` ring |
+| `GET /admin/v1/activity` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminActivityResp`: the bounded recent-activity ring (`entries` + lifetime `total`) |
+| `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` + `OperatorBearer` | Bearer-gated live admin feed (`ws::Hub` mounted on the `http::Rest` exposure, `bound: 64`, `on_full: drop_old`). A client sends `{"type":"subscribe","topic":"__lib_proto___proto__AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}`. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
+| `GET /`, `/buckets/*`, `/styles.css`, `/app.js`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static UI when `DEPOT_UI_DIR` is set (e.g. `DEPOT_UI_DIR=./ui` for the checked-in console): `/` and non-API/non-admin extension-less paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
 | `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded`, `auctions_run` |
 | `GET /api/buckets` | `StorageRouter` | List all configured buckets |
 | `POST /api/buckets` | `StorageRouter` | Create bucket (`201`; `backend`: `local \| mount \| object`, `storage_class`: `hot \| warm \| cold`) |
@@ -331,6 +343,7 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 
 | Method & Path | Notes |
 |---|---|
+| `OPTIONS *` | CORS preflight: `204 No Content` with `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`, `Access-Control-Expose-Headers` — so a browser page served by the gateway can PUT/GET straight at the node |
 | `GET /healthz` | `200` `{"ok":true,"service":"depot-node","node_id":"..."}` |
 | `GET /node/stats` | `200` JSON `NodeStats` (driver health, event counters, `used_tickets`, upload/download counts, plus `capacity_bytes`, `used_bytes`, `reserved_bytes`, `active_reservations`, `bids_sent`, `auctions_won`) |
 | `PUT /u/:ticket_id` | Redeem a one-time upload ticket (`403` bad sig, `410` expired/spent, `400` size/sha256 mismatch, `503` backend down, `200` committed `ObjectMeta`) |
