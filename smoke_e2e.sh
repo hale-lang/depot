@@ -186,6 +186,16 @@ cleanup() {
   [ -n "${MP3_WRONG:-}" ] && rm -f "$MP3_WRONG"
   [ -n "${MP_CAT:-}" ] && rm -f "$MP_CAT"
   [ -n "${UI_DIR:-}" ] && rm -rf "$UI_DIR"
+  [ -n "${CLI_GW_PID:-}" ] && kill "$CLI_GW_PID" 2>/dev/null
+  [ -n "${CLI_NODE_PID:-}" ] && kill "$CLI_NODE_PID" 2>/dev/null
+  [ -n "${CLI_OUT:-}" ] && rm -f "$CLI_OUT"
+  [ -n "${CLI_LOG_GW:-}" ] && rm -f "$CLI_LOG_GW"
+  [ -n "${CLI_LOG_NODE:-}" ] && rm -f "$CLI_LOG_NODE"
+  [ -n "${CLI_CAT:-}" ] && rm -f "$CLI_CAT"
+  [ -n "${CLI_LOCAL:-}" ] && rm -rf "$CLI_LOCAL"
+  [ -n "${CLI_MOUNT:-}" ] && rm -rf "$CLI_MOUNT"
+  [ -n "${CLI_HOME:-}" ] && rm -rf "$CLI_HOME"
+  [ -n "${CLI_PLAN:-}" ] && rm -f "$CLI_PLAN"
 }
 trap cleanup EXIT INT TERM
 
@@ -1795,6 +1805,240 @@ if body_has '/admin/v1/ws'; then
 else
   bad "GET /app.js missing the /admin/v1/ws path"
 fi
+
+# ── 11f. v2.5 Depot §3: CLI flags, startup logging, graceful shutdown, packaging ──
+# DIRECTION.md §3 (Operational & Habitat Polish): --help, flag-over-env config,
+# one non-secret startup log line, SIGTERM graceful teardown, plus the
+# shipping install.sh and docker-compose.yml artifacts.
+
+# 11f-1. --help / -h exits 0 and documents every flag the binary accepts.
+CLI_OUT=$(mktemp /tmp/depot-smoke-cliout.XXXXXX)
+"$GW_BIN" --help >"$CLI_OUT" 2>&1
+CLI_RC=$?
+check "gateway --help exits 0" "0" "$CLI_RC"
+CLI_TEXT=$(cat "$CLI_OUT")
+for f in "-h, --help" "--bind" "--nats" "--catalog" "--ui" "--node-id" "--node-url" "--operator-token"; do
+  check "gateway --help documents $f" "$f" "$CLI_TEXT"
+done
+
+"$NODE_BIN" --help >"$CLI_OUT" 2>&1
+CLI_RC=$?
+check "node --help exits 0" "0" "$CLI_RC"
+CLI_TEXT=$(cat "$CLI_OUT")
+for f in "-h, --help" "--port" "--nats" "--node-id" "--public-url" "--gateway-url" "--local-root" "--mount-dir" "--capacity-bytes"; do
+  check "node --help documents $f" "$f" "$CLI_TEXT"
+done
+
+"$GW_BIN" -h >/dev/null 2>&1
+CLI_RC=$?
+check "gateway -h exits 0" "0" "$CLI_RC"
+"$NODE_BIN" -h >/dev/null 2>&1
+CLI_RC=$?
+check "node -h exits 0" "0" "$CLI_RC"
+
+# 11f-2. Boot a standalone gateway and node STRICTLY through CLI flags on
+# scratch ports, with conflicting DEPOT_* env vars set: the flags must win,
+# `--nats ""` must disable NATS, and the startup line must carry no secret.
+CLI_GW_BIND="127.0.0.1:18095"
+CLI_GW_BASE="http://$CLI_GW_BIND"
+CLI_NODE_BIND="127.0.0.1:18096"
+CLI_NODE_BASE="http://$CLI_NODE_BIND"
+for bp in "$CLI_GW_BIND" "$CLI_NODE_BIND"; do
+  if curl -s -m 1 -o /dev/null "http://$bp/healthz" 2>/dev/null; then
+    printf 'FATAL: something is already listening on %s\n' "$bp"
+    exit 2
+  fi
+done
+CLI_LOG_GW=$(mktemp /tmp/depot-smoke-cli-gw.XXXXXX)
+CLI_LOG_NODE=$(mktemp /tmp/depot-smoke-cli-node.XXXXXX)
+CLI_CAT=$(mktemp /tmp/depot-smoke-cli-catalog.XXXXXX)
+rm -f "$CLI_CAT"
+CLI_LOCAL=$(mktemp -d /tmp/depot-smoke-cli-local.XXXXXX)
+CLI_MOUNT=$(mktemp -d /tmp/depot-smoke-cli-mount.XXXXXX)
+touch "$CLI_MOUNT/.depot-mounted"
+
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_BIND="127.0.0.1:19995" \
+  DEPOT_NATS_URL="nats://127.0.0.1:1" \
+  DEPOT_CATALOG_FILE="/tmp/depot-conflict-catalog.json" \
+  DEPOT_UI_DIR="/depot-conflict-ui" \
+  DEPOT_NODE_ID="env-node" \
+  DEPOT_OPERATOR_TOKEN="" \
+  "$GW_BIN" "--bind=$CLI_GW_BIND" --nats "" --catalog "$CLI_CAT" --ui ./ui \
+  >"$CLI_LOG_GW" 2>&1 &
+CLI_GW_PID=$!
+
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_NODE_PORT=19996 \
+  DEPOT_NODE_ID="env-node" \
+  DEPOT_NATS_URL="nats://127.0.0.1:1" \
+  DEPOT_NODE_PUBLIC_URL="http://127.0.0.1:19996" \
+  DEPOT_GATEWAY_URL="http://127.0.0.1:19995" \
+  DEPOT_LOCAL_ROOT="/tmp/depot-conflict-local" \
+  DEPOT_MOUNT_DIR="/tmp/depot-conflict-mnt" \
+  DEPOT_NODE_CAPACITY_BYTES=1 \
+  "$NODE_BIN" --port 18096 --node-id cli-node --public-url "$CLI_NODE_BASE" \
+    --gateway-url "$CLI_GW_BASE" --local-root "$CLI_LOCAL" \
+    --mount-dir "$CLI_MOUNT" --capacity-bytes 65536 --nats "" \
+  >"$CLI_LOG_NODE" 2>&1 &
+CLI_NODE_PID=$!
+
+cli_gw_http() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$CLI_GW_BASE$2" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+cli_node_http() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$1" "$CLI_NODE_BASE$2" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$CLI_GW_BASE/healthz" 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$CLI_GW_BASE/healthz" 2>/dev/null; then
+  ok "CLI-flag gateway serving on $CLI_GW_BIND"
+else
+  bad "CLI-flag gateway never became healthy on $CLI_GW_BIND"
+  cat "$CLI_LOG_GW"
+fi
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$CLI_NODE_BASE/healthz" 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$CLI_NODE_BASE/healthz" 2>/dev/null; then
+  ok "CLI-flag node serving on $CLI_NODE_BIND"
+else
+  bad "CLI-flag node never became healthy on $CLI_NODE_BIND"
+  cat "$CLI_LOG_NODE"
+fi
+
+# 11f-3. The startup line carries the resolved non-secret configuration and no
+# secret ever appears in the log.
+CLI_GW_LOG=$(cat "$CLI_LOG_GW")
+check "CLI gateway startup logs the flag bind" "bind=127.0.0.1:18095" "$CLI_GW_LOG"
+check "CLI gateway startup logs --nats empty (NATS disabled)" "nats= catalog=" "$CLI_GW_LOG"
+check "CLI gateway startup logs the flag catalog" "catalog=$CLI_CAT" "$CLI_GW_LOG"
+check "CLI gateway startup logs ui_enabled" "ui_enabled=true" "$CLI_GW_LOG"
+check "CLI gateway startup logs auth_required=false" "auth_required=false" "$CLI_GW_LOG"
+case "$CLI_GW_LOG" in
+  *"$SECRET"*) bad "gateway startup log leaked the ticket secret" ;;
+  *) ok "gateway startup log omits the ticket secret" ;;
+esac
+case "$CLI_GW_LOG" in
+  *"$OP_TOKEN"*) bad "gateway startup log leaked the operator token" ;;
+  *) ok "gateway startup log omits the operator token" ;;
+esac
+
+CLI_NODE_LOG=$(cat "$CLI_LOG_NODE")
+check "CLI node startup logs the flag port" "port=18096" "$CLI_NODE_LOG"
+check "CLI node startup logs the flag node-id" "node_id=cli-node" "$CLI_NODE_LOG"
+check "CLI node startup logs --nats empty" "nats= public_url=" "$CLI_NODE_LOG"
+check "CLI node startup logs the flag capacity" "capacity_bytes=65536" "$CLI_NODE_LOG"
+case "$CLI_NODE_LOG" in
+  *"$SECRET"*) bad "node startup log leaked the ticket secret" ;;
+  *) ok "node startup log omits the ticket secret" ;;
+esac
+
+# 11f-4. Both servers answer on the CLI-flag ports with the CLI-flag values.
+cli_gw_http GET /healthz
+expect_code "CLI gateway GET /healthz -> 200" 200
+check "CLI gateway healthz ok" '"ok":true' "$BODY"
+check "CLI gateway healthz service" '"service":"depot"' "$BODY"
+
+cli_node_http GET /node/stats
+expect_code "CLI node GET /node/stats -> 200" 200
+check "CLI node stats node_id (flag --node-id)" '"node_id":"cli-node"' "$BODY"
+check "CLI node stats capacity 65536 (flag --capacity-bytes)" '"capacity_bytes":65536' "$BODY"
+check "CLI node stats local_ok (flag --local-root)" '"local_ok":true' "$BODY"
+check "CLI node stats mount_ok (flag --mount-dir + sentinel)" '"mount_ok":true' "$BODY"
+
+# 11f-5. SIGTERM tears both binaries down cleanly within 5s and logs shutdown.
+kill -TERM "$CLI_GW_PID" 2>/dev/null
+kill -TERM "$CLI_NODE_PID" 2>/dev/null
+CLI_T0=$(date +%s)
+( sleep 5; kill -9 "$CLI_GW_PID" 2>/dev/null; kill -9 "$CLI_NODE_PID" 2>/dev/null ) &
+CLI_GUARD=$!
+wait "$CLI_GW_PID" 2>/dev/null
+CLI_GW_RC=$?
+wait "$CLI_NODE_PID" 2>/dev/null
+CLI_NODE_RC=$?
+CLI_T1=$(date +%s)
+kill "$CLI_GUARD" 2>/dev/null
+wait "$CLI_GUARD" 2>/dev/null
+CLI_GW_PID=""
+CLI_NODE_PID=""
+
+check "SIGTERM: CLI gateway exited 0 (graceful)" "0" "$CLI_GW_RC"
+check "SIGTERM: CLI node exited 0 (graceful)" "0" "$CLI_NODE_RC"
+CLI_STOP_ELAPSED=$((CLI_T1 - CLI_T0))
+if [ "$CLI_STOP_ELAPSED" -le 5 ]; then
+  ok "SIGTERM: both binaries exited within ${CLI_STOP_ELAPSED}s (<= 5s)"
+else
+  bad "SIGTERM: teardown took ${CLI_STOP_ELAPSED}s (expected <= 5s)"
+fi
+
+CLI_GW_LOG=$(cat "$CLI_LOG_GW")
+check "gateway shutdown logged" 'shutdown complete' "$CLI_GW_LOG"
+CLI_NODE_LOG=$(cat "$CLI_LOG_NODE")
+check "node shutdown logged" 'shutdown complete' "$CLI_NODE_LOG"
+if curl -s -m 1 -o /dev/null "$CLI_GW_BASE/healthz" 2>/dev/null; then
+  bad "CLI gateway still answering after SIGTERM"
+else
+  ok "CLI gateway stopped listening after SIGTERM"
+fi
+if curl -s -m 1 -o /dev/null "$CLI_NODE_BASE/healthz" 2>/dev/null; then
+  bad "CLI node still answering after SIGTERM"
+else
+  ok "CLI node stopped listening after SIGTERM"
+fi
+
+# 11f-6. Shipping artifacts: install.sh syntax + --plan dry-run, compose config.
+sh -n apps/node/install.sh >/dev/null 2>&1
+CLI_RC=$?
+check "sh -n apps/node/install.sh -> 0" "0" "$CLI_RC"
+
+CLI_HOME=$(mktemp -d /tmp/depot-smoke-home.XXXXXX)
+CLI_PLAN=$(mktemp /tmp/depot-smoke-plan.XXXXXX)
+HOME="$CLI_HOME" sh apps/node/install.sh install --id smoke-1 --gateway http://127.0.0.1:8095 --plan >"$CLI_PLAN" 2>&1
+CLI_RC=$?
+check "install.sh install --id smoke-1 --gateway http://127.0.0.1:8095 --plan exits 0" "0" "$CLI_RC"
+CLI_PLAN_TEXT=$(cat "$CLI_PLAN")
+check "install.sh --plan resolves the node home under HOME" "home=$CLI_HOME/.depot/nodes/smoke-1" "$CLI_PLAN_TEXT"
+check "install.sh --plan prints the directory actions" "plan: mkdir -p" "$CLI_PLAN_TEXT"
+check "install.sh --plan prints the binary install" "plan: install -m 0755" "$CLI_PLAN_TEXT"
+check "install.sh --plan prints the 0600 env write" "plan: write $CLI_HOME/.depot/nodes/smoke-1/depot-node.env (0600)" "$CLI_PLAN_TEXT"
+check "install.sh --plan wires the gateway URL" "DEPOT_GATEWAY_URL='http://127.0.0.1:8095'" "$CLI_PLAN_TEXT"
+if [ ! -d "$CLI_HOME/.depot" ]; then
+  ok "install.sh --plan created nothing on the host (dry-run)"
+else
+  bad "install.sh --plan mutated the host"
+fi
+
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  docker compose -f docker-compose.yml config -q >/dev/null 2>&1
+  CLI_RC=$?
+  check "docker compose -f docker-compose.yml config -q -> 0" "0" "$CLI_RC"
+else
+  ok "docker compose unavailable — docker-compose.yml config validation skipped"
+fi
+
+# 11f-7. Release the scratch files from this section.
+rm -rf "$CLI_OUT" "$CLI_LOG_GW" "$CLI_LOG_NODE" "$CLI_CAT" "$CLI_LOCAL" "$CLI_MOUNT" "$CLI_HOME" "$CLI_PLAN"
+CLI_OUT=""
+CLI_LOG_GW=""
+CLI_LOG_NODE=""
+CLI_CAT=""
+CLI_LOCAL=""
+CLI_MOUNT=""
+CLI_HOME=""
+CLI_PLAN=""
 
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then

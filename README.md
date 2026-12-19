@@ -148,6 +148,7 @@ both standalone and plugged into `hale habitat`:
 [dna]
 needs = ["nerves"]
 brings = ["broker"]
+toolchain = "v0.51.0"
 
 [dna.ui.admin]
 label = "depot admin"
@@ -159,6 +160,30 @@ login = "operator-token"
 kind = "drawn"
 readers = ["gateway"]
 person = "read"
+
+[dna.host.node]
+platforms = ["linux", "macos"]
+root = false
+inputs = ["id", "api_url"]
+api_service = "gateway"
+service = "depot-node-{id}"
+install = ["sh", "apps/node/install.sh", "install", "--id", "{id}", "--gateway", "{api_url}"]
+uninstall = ["sh", "apps/node/install.sh", "uninstall", "--id", "{id}", "--gateway", "{api_url}"]
+```
+
+`[dna.host.node]` is the Habitat per-host node declaration: an operator opens the gateway's admin UI, adds a node
+host (`id`, `api_url`), and Habitat runs the install argv — which delegates to `apps/node/install.sh`. That script
+supports `install` / `uninstall`, `--id`, `--gateway`, `--nats`, `--port`, `--public-url`, `--local-root`,
+`--mount-dir`, `--capacity-bytes`, `--home`, `--keep-data`, and a `--plan` dry-run that prints the exact actions
+and mutates nothing (all flags accept both `--flag value` and `--flag=value`):
+
+```sh
+# Inspect what an install would do — no host mutation, exit 0
+sh apps/node/install.sh install --id smoke-1 --gateway http://127.0.0.1:8095 --plan
+# Apply it: stages <home>/bin/depot-node, a 0600 depot-node.env and a run.sh launcher
+sh apps/node/install.sh install --id smoke-1 --gateway http://127.0.0.1:8095
+# Tear it down (SIGTERM via the pidfile, then remove the home; --keep-data keeps the roots)
+sh apps/node/install.sh uninstall --id smoke-1 --gateway http://127.0.0.1:8095
 ```
 
 `[dna.ui.admin]` points Habitat at the gateway's single origin (`/`), and `[dna.secrets.operator-token]` names the
@@ -254,6 +279,45 @@ DEPOT_MOUNT_DIR=/tmp/depot-mount \
 Both binaries read `DEPOT_TICKET_SECRET` through `std::secret::Signer` — the same key signs and verifies the
 one-time transfer tickets and the node's commit receipts.
 
+**CLI flags (they beat the matching `DEPOT_*` env var, which beats the certified default):**
+
+```sh
+./apps/gateway/gateway --help      # usage, exit 0
+./apps/node/node --help
+
+# Boot strictly from flags; an empty flag value switches the subsystem off
+./apps/gateway/gateway --bind 127.0.0.1:8095 --ui ./ui --catalog /tmp/depot-catalog.json \
+  --nats nats://127.0.0.1:4222 --operator-token "$OP_TOKEN"
+./apps/node/node --port 8096 --node-id node-1 --public-url http://127.0.0.1:8096 \
+  --gateway-url http://127.0.0.1:8095 --local-root /tmp/depot-local --mount-dir /tmp/depot-mount \
+  --capacity-bytes 1073741824 --nats nats://127.0.0.1:4222
+```
+
+Both `--flag value` and `--flag=value` are accepted. Each binary emits exactly one non-secret `msg=startup …`
+log line (gateway: `bind`, `nats`, `catalog`, `ui_enabled`, `auth_required`; node: `port`, `node_id`, `nats`,
+`public_url`, `gateway_url`, `local_root`, `mount_dir`, `capacity_bytes`) — the operator token and the ticket HMAC
+key are never printed. `SIGTERM`/`SIGINT` drains both binaries cleanly (`dissolve()` stops the gateway's `ws::Hub`)
+and logs `shutdown complete` before exiting 0.
+
+| Gateway flag | Env | Default |
+|---|---|---|
+| `--bind` | `DEPOT_BIND` | `127.0.0.1:8095` |
+| `--nats` | `DEPOT_NATS_URL` | `nats://127.0.0.1:4222` (empty disables NATS) |
+| `--catalog` | `DEPOT_CATALOG_FILE` | `/tmp/depot-catalog.json` |
+| `--ui` | `DEPOT_UI_DIR` | unset (empty disables the static UI) |
+| `--node-id` / `--node-url` | `DEPOT_NODE_ID` / `DEPOT_NODE_URL` | `node-1` / `http://127.0.0.1:8096` |
+| `--operator-token` | `DEPOT_OPERATOR_TOKEN` | unset (admin plane stays in open dev mode) |
+
+| Node flag | Env | Default |
+|---|---|---|
+| `--port` | `DEPOT_NODE_PORT` | `8096` |
+| `--nats` | `DEPOT_NATS_URL` | `nats://127.0.0.1:4222` (empty disables NATS) |
+| `--node-id` | `DEPOT_NODE_ID` | `node-1` |
+| `--public-url` | `DEPOT_NODE_PUBLIC_URL` | `http://127.0.0.1:<port>` |
+| `--gateway-url` | `DEPOT_GATEWAY_URL` | `http://127.0.0.1:8095` |
+| `--local-root` / `--mount-dir` | `DEPOT_LOCAL_ROOT` / `DEPOT_MOUNT_DIR` | `/tmp/depot-local` / `/tmp/depot-mount` |
+| `--capacity-bytes` | `DEPOT_NODE_CAPACITY_BYTES` | `1GiB` (a non-positive or unparseable value refuses to boot) |
+
 **Environment variables:**
 
 | Variable | Binary | Meaning |
@@ -269,7 +333,26 @@ one-time transfer tickets and the node's commit receipts.
 | `DEPOT_UI_DIR` | gateway | Directory holding the static SPA. Set `DEPOT_UI_DIR=./ui` to serve the checked-in operator console (`/` -> `index.html`, `/styles.css`, `/app.js`); unset/empty disables the static UI (every non-API path `404`s). `/assets/*` is still served immutable for a built bundle |
 | `DEPOT_TICKET_SECRET` | gateway, node | The shared HMAC key, read directly by `std::secret::Signer` |
 
-### Run the Live End-to-End Smoke Suite (354 Assertions, 2 Nodes)
+### Run the Cluster with Docker Compose (One Command, No Hardcoded Secrets)
+
+`docker-compose.yml` is standalone: gateway `:8095`, `node-1` `:8096` and `node-2` `:8097` with named volumes and
+healthchecks; NATS is opt-in under the `broker` profile; and `.env.example` documents every knob — no production
+secret is committed (the operator token is `${DEPOT_OPERATOR_TOKEN:-}` and unset means dev mode).
+
+```sh
+cp .env.example .env                    # optional; every value has a documented default
+docker compose up -d                    # gateway + node-1 + node-2 (healthchecked)
+docker compose --profile broker up -d   # also boot the nats broker (nats://nats:4222)
+curl -s http://127.0.0.1:8095/healthz   # {"ok":true,"service":"depot"}
+curl -s http://127.0.0.1:8096/node/stats
+docker compose down -v                  # stop and drop the named volumes
+```
+
+The image is a multi-stage `Dockerfile` (ubuntu:24.04 builder installs the released Hale `v0.51.0`, runs
+`hale fetch` + `hale build ./apps/gateway` / `./apps/node`; a slim non-root runtime copies both binaries, the
+checked-in `ui/`, and creates the storage roots). `docker build -t depot:dev .` builds it.
+
+### Run the Live End-to-End Smoke Suite (413 Assertions, 2 Nodes)
 
 ```sh
 sh smoke_e2e.sh
@@ -310,8 +393,13 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   `event: activity`; the node answers `OPTIONS /u/test` with `204` + `Access-Control-Allow-Origin: *` and
   `Access-Control-Allow-Methods`; and a gateway booted with `DEPOT_UI_DIR=./ui` serves the checked-in console
   (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the expected content types, carbon Hale UI Kit
-  tokens, the `/admin/v1/ws` client, one `<script src>` and zero inline handlers). Total: **354 passed,
-  0 failed**.
+  tokens, the `/admin/v1/ws` client, one `<script src>` and zero inline handlers).
+- **Operational & Habitat polish (§11f):** `--help` / `-h` on both binaries exits 0 and documents every flag; a
+  gateway and a node booted strictly through CLI flags on scratch ports (`--nats ""`, conflicting `DEPOT_*` env
+  vars to prove flag precedence) print one non-secret startup line, answer `/healthz` and `/node/stats` with the
+  CLI-named node identity and capacity, and exit 0 within 5s of `SIGTERM` with `shutdown complete` logged; plus
+  `sh -n apps/node/install.sh`, the `install --plan` dry-run (exit 0, no host mutation) and
+  `docker compose -f docker-compose.yml config -q`. Total: **413 passed, 0 failed**.
 
 ### HTTP API Surface
 
@@ -365,17 +453,18 @@ All three also keep `head_size(bucket, key) -> ByteCount`, `remove(bucket, key)`
 
 ## 4. Roadmap to `1.0`
 
-`depot` currently ships a pre-`1.0` vertical slice (control plane, multi-node storage over NATS with placement
-auctions, admin API + Prometheus `/metrics`, and Habitat `[dna]` seam). What remains for a daily-driver **`1.0`**
-(single gateway + NATS + N storage nodes; see [`DIRECTION.md`](./DIRECTION.md)):
+`depot` ships the pre-`1.0` vertical slice (control plane, multi-node storage over NATS with placement auctions,
+admin API + Prometheus `/metrics`, and Habitat `[dna]` seam). The three pre-`1.0` milestones in
+[`DIRECTION.md`](./DIRECTION.md) are all **DONE**:
 
-1. **Live admin events & interactive Admin UI:** keep `GET /admin/v1/events` streaming live object/placement/node
-   events (beyond the initial `ready` snapshot), and build the browser console (`ui/`) on the Hale UI kit
-   (`@hale/tokens` + `@hale/components`) served straight from `DEPOT_UI_DIR`.
-2. **Large-file transfers & `Range` reads:** stream downloads/uploads without buffering whole multi-GB blobs in
-   RAM, and support `Range` / `206 Partial Content` + `HEAD` on node download tickets.
-3. **Operational & Habitat polish:** clean CLI flags/config, graceful shutdown, and per-host node deployment
-   (`[dna.host.node]` / Docker Compose) so a cluster spins up cleanly standalone or inside a Habitat.
+1. **Node transfer completeness — DONE:** `HEAD`, `Range` / `206` / `416`, `If-None-Match` / `304`, and multipart
+   upload sessions (`POST /api/multipart`, presigned part PUTs, complete/abort) with richer node health.
+2. **Live admin plane & browser console — DONE:** the `ws::Hub` feed at `/admin/v1/ws`, SSE `/admin/v1/events`
+   (`event: ready` + `event: activity`), the activity ring, node CORS, and the checked-in Hale UI kit console
+   served straight from `DEPOT_UI_DIR`.
+3. **Operational & Habitat polish — DONE:** CLI flags that beat `DEPOT_*` env vars, non-secret startup logging,
+   graceful `SIGTERM` shutdown, `docker-compose.yml` + `Dockerfile`, and the `[dna.host.node]` Habitat per-host
+   node declaration backed by `apps/node/install.sh`.
 
 Post-`1.0` (explicitly out of scope for `1.0`): active multi-replica tiering/bit-rot scrubbing, multi-gateway HA
 catalog clustering (Postgres/JetStream), and multi-DC sync.
