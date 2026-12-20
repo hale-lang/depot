@@ -233,13 +233,22 @@ const live = {
 
   url() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const tok = auth.get();
+    // `ws::Hub` has no `anonymous:` option and rejects an absent credential
+    // before invoking `OperatorBearer::principal`. When `/admin/v1/status`
+    // reported standalone open dev mode (`auth_required: false`), pass a
+    // non-empty placeholder so `OperatorBearer` admits the dev console; when
+    // auth is enforced, send only the real stored bearer.
+    const tok = auth.get() || (!auth.required ? 'dev' : '');
     const q = tok ? '?access_token=' + encodeURIComponent(tok) : '';
     return `${proto}//${location.host}/admin/v1/ws${q}`;
   },
 
   connect() {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    if (auth.required && !auth.get()) {
+      this.setBadge('down', 'token required');
+      return;
+    }
     this.setBadge('connecting', 'connecting');
     let ws;
     try { ws = new WebSocket(this.url()); }
@@ -270,7 +279,7 @@ const live = {
         // principal that does not hold `admin` (`forbidden`): both clear the
         // stored token and re-open the operator bearer prompt.
         const kind = msg.refusal && msg.refusal.kind;
-        if (kind === 'unauthenticated' || kind === 'forbidden') {
+        if ((kind === 'unauthenticated' || kind === 'forbidden') && auth.required) {
           auth.set('');
           auth.render();
           auth.showPrompt();
