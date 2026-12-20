@@ -1,0 +1,471 @@
+{
+  "x-hale-surface": "DepotApi",
+  "x-hale-digest": "fnv1a64:4a1679c52c4e6e13",
+  "tools": [
+    {
+      "name": "StorageRouter__abort_multipart",
+      "description": "Mint a one-time HMAC-signed DELETE URL that asks the node to purge the\nstaged parts: `<node_url>/mp/<upload_id>?ticket_id=&backend=&node_id=&exp=&sig=`.\nThe session is dropped from the table either way — an aborted session\ncan no longer mint part or complete tickets.\n\nrpc StorageRouter::abort_multipart of DepotApi: returns MultipartAbortResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "upload_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_id"
+        ],
+        "description": "Request to abort a multipart upload session."
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__commit_upload",
+      "description": "Verify the node's HMAC receipt + expiry, re-check quota, record metadata,\nupdate MetaCache and publish `proto::ObjectChanged` (`kind: \"put\"`).\n\nrpc StorageRouter::commit_upload of DepotApi: returns ObjectMeta; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ticket_id": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "local",
+              "mount",
+              "object"
+            ],
+            "x-hale-type": "BackendKind",
+            "x-hale-variants": {
+              "Local": "local",
+              "Mount": "mount",
+              "Object": "object"
+            },
+            "x-hale-other": "Other",
+            "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "exp_unix": {
+            "type": "integer"
+          },
+          "sig": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "bucket",
+          "key",
+          "size",
+          "sha256",
+          "content_type",
+          "backend",
+          "node_id",
+          "exp_unix",
+          "sig"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__complete_multipart",
+      "description": "Mint a one-time HMAC-signed POST URL that asks the node to assemble the\nstaged parts and commit the blob: `<node_url>/mp/<upload_id>/complete`\nwith `ticket_id, part_count, bucket, key, total_size, sha256,\ncontent_type, backend, node_id, exp, sig`. Quota is re-checked against\nthe total size before the ticket is minted, and the session is marked\n`completed` so no further part tickets can be minted for it.\n\nrpc StorageRouter::complete_multipart of DepotApi: returns MultipartCompleteResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "upload_id": {
+            "type": "string"
+          },
+          "part_count": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "total_size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_id",
+          "part_count",
+          "total_size",
+          "sha256"
+        ],
+        "description": "Request to complete a multipart upload session."
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__create_bucket",
+      "description": "rpc StorageRouter::create_bucket of DepotApi: returns BucketConfig; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "storage_class": {
+            "type": "string",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "x-hale-type": "StorageClass",
+            "x-hale-variants": {
+              "Hot": "hot",
+              "Warm": "warm",
+              "Cold": "cold"
+            }
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "local",
+              "mount",
+              "object"
+            ],
+            "x-hale-type": "BackendKind",
+            "x-hale-variants": {
+              "Local": "local",
+              "Mount": "mount",
+              "Object": "object"
+            },
+            "x-hale-other": "Other",
+            "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+          },
+          "max_bytes": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__create_multipart",
+      "description": "Open a multipart upload session: validate bucket/key, gate quota on the\nexpected size, pick the winning node (placement auction, else the static\nfallback) and record the session in the bounded MultipartTable.\n\nrpc StorageRouter::create_multipart of DepotApi: returns MultipartCreateResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "expected_size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          }
+        },
+        "required": [
+          "bucket",
+          "key"
+        ],
+        "description": "Request to create a multipart upload session."
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__delete_bucket",
+      "description": "rpc StorageRouter::delete_bucket of DepotApi: returns Empty; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__delete_object",
+      "description": "rpc StorageRouter::delete_object of DepotApi: returns Empty; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket",
+          "key"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__get_bucket",
+      "description": "rpc StorageRouter::get_bucket of DepotApi: returns BucketConfig; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__get_object",
+      "description": "Read object metadata through MetaCache and mint a one-time signed GET URL\nto the node holding the blob.\n\nrpc StorageRouter::get_object of DepotApi: returns DownloadTicketResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket",
+          "key"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__list_buckets",
+      "description": "rpc StorageRouter::list_buckets of DepotApi: returns BucketList. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__list_objects",
+      "description": "Route keeps `{name}` (locked); the request record must therefore carry a\n`name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key\nignored by the list).\n\nrpc StorageRouter::list_objects of DepotApi: returns ObjectList. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__patch_bucket",
+      "description": "rpc StorageRouter::patch_bucket of DepotApi: returns BucketConfig; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "storage_class": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "hot",
+                  "warm",
+                  "cold"
+                ],
+                "x-hale-type": "StorageClass",
+                "x-hale-variants": {
+                  "Hot": "hot",
+                  "Warm": "warm",
+                  "Cold": "cold"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "mount",
+                  "object"
+                ],
+                "x-hale-type": "BackendKind",
+                "x-hale-variants": {
+                  "Local": "local",
+                  "Mount": "mount",
+                  "Object": "object"
+                },
+                "x-hale-other": "Other",
+                "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+          },
+          "max_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-hale-type": "ByteCount",
+                "x-hale-unit": "q(B)"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__request_upload",
+      "description": "Validate the request, gate quota BEFORE minting, then issue a one-time\nHMAC-signed PUT URL directly to the storage node.\n\nrpc StorageRouter::request_upload of DepotApi: returns UploadTicketResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "bucket",
+          "key",
+          "size",
+          "sha256"
+        ]
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__sign_multipart_part",
+      "description": "Mint a one-time HMAC-signed PUT URL for one part of a live session:\n`<node_url>/mp/<upload_id>/<part_number>?ticket_id=&bucket=&size=&sha256=\n&backend=&node_id=&exp=&sig=`.\n\nrpc StorageRouter::sign_multipart_part of DepotApi: returns MultipartPartResp; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "upload_id": {
+            "type": "string"
+          },
+          "part_number": {
+            "type": "integer",
+            "x-hale-type": "PartNumber",
+            "description": "Part number within a multipart upload: 1..=10000 (S3-compatible bound)."
+          },
+          "size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_id",
+          "part_number",
+          "size",
+          "sha256"
+        ],
+        "description": "Request to upload one part of a multipart session."
+      },
+      "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__stats",
+      "description": "rpc StorageRouter::stats of DepotApi: returns DepotStats. Requires no role; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "x-hale-requires": []
+    }
+  ],
+  "notes": {
+    "authorization": "requires is checked against this exposure's role source at the serve site, before a request is queued: a boundary check, never a proof over the program's internal call paths",
+    "lifecycle": "a request accepted runs to completion: a timeout or a lost connection does not mean it did not run, and ending the wait never rolls it back"
+  }
+}

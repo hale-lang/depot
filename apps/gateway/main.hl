@@ -30,13 +30,39 @@ import "../../lib/router" as router;
 import "../../lib/admin" as admin;
 import "../../vendor/pond/realtime/nats" as nats;
 
+// ── The operator bearer credential (DNA secret confinement) ──────────────────
+//
+// The token is NAMED, never read: a `std::secret::Credential` resolves its
+// source inside `std::secret` and exposes only `ready()` and `matches()`, so no
+// `String` binding anywhere in this binary ever holds the token text.
+//
+// `std::secret::Credential` gives `env_var` strict priority over `vault` (an
+// `env_var` source resolves once at birth and never falls through to a vault
+// slot when the variable is unset), so the CHOICE of source is made here, at
+// the process-entrypoint edge: the standalone `DEPOT_OPERATOR_TOKEN` variable
+// when it carries a value, otherwise the Habitat vault slot named by
+// `HALE_SECRET_OPERATOR_TOKEN` (`HALE_VAULT_DIR` / `HALE_VAULT_ADDR`). With
+// neither, the credential is ready for nothing and the admin plane stays open
+// in standalone dev mode. Nothing here holds the token: only its NAME.
+
+/// The operator bearer credential for the gateway's admin gates, naming
+/// whichever of the two secret sources is live this process.
+fn operator_credential() -> std::secret::Credential {
+    if len(std::env::var("DEPOT_OPERATOR_TOKEN")) > 0 {
+        return std::secret::Credential { env_var: "DEPOT_OPERATOR_TOKEN" };
+    }
+    return std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") };
+}
+
 // ── Static front: health, metrics, admin plane, SSE and the static UI ─────────
 // Never touches the catalog directly — proven by `claims`!
 
 locus DepotFallback {
     params {
         router: router::StorageRouter = router::StorageRouter { };
-        op_auth: admin::OperatorBearer = admin::OperatorBearer { };
+        op_auth: admin::OperatorBearer = admin::OperatorBearer {
+            vault_cred: operator_credential(),
+        };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
     }
@@ -53,7 +79,7 @@ locus DepotFallback {
         return self.router.admin_status(self.op_auth.auth_required(), self.ui.enabled());
     }
 
-    @unbounded
+    @bounded_by(req)
     fn handle(req: std::http::Request) -> std::http::Response {
         if req.method == "GET" && req.path == "/healthz" {
             return std::http::Response {
@@ -184,16 +210,17 @@ locus GatewayFront {
     params {
         router: router::StorageRouter = router::StorageRouter { };
         // The operator bearer gate for `/admin/v1/*` on this edge pool. It is
-        // built HERE from the same scalar token the mounted hub's own gate is
-        // built from: `ws::Hub` runs on `pool = main` while this front runs on
+        // built HERE from the same named secret sources the mounted hub's own
+        // gate names: `ws::Hub` runs on `pool = main` while this front runs on
         // `pool = edge`, and Hale forbids aliasing one locus instance across
         // pools (F.31) — so each pool holds its own instance of the same gate.
-        op_token: String = "";
+        //
+        // NO token text is bound anywhere on this path: the gate names its
+        // source — the `DEPOT_OPERATOR_TOKEN` environment variable or the
+        // Habitat vault slot `HALE_SECRET_OPERATOR_TOKEN` — and `@sealed`
+        // `admin::OperatorBearer` resolves it (DNA secret confinement).
         op_auth: admin::OperatorBearer = admin::OperatorBearer {
-            token: self.op_token,
-            vault_cred: std::secret::Credential {
-                vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
-            },
+            vault_cred: operator_credential(),
         };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
@@ -272,20 +299,20 @@ main locus DepotGateway {
         nats_url: String = "nats://127.0.0.1:4222";
         node_id: String = "node-1";
         node_url: String = "http://127.0.0.1:8096";
-        op_token: String = "";
         ui_dir: String = "";
         // The `host:port` the REST listener binds (`--bind` / DEPOT_BIND).
         bind: String = "127.0.0.1:8095";
         // The operator bearer gate: the ONE credential check for `/admin/v1/*`
         // and — through `hub: ws::Hub { principals: self.op_auth }` below — for
-        // the live `/admin/v1/ws` stream. An empty token (and no vault secret)
-        // leaves the admin plane open in dev mode; otherwise every caller must
-        // present the exact `Authorization: Bearer <token>`.
+        // the live `/admin/v1/ws` stream. It NAMES its source and binds no
+        // token text: `operator_credential()` picks the live one —
+        // `DEPOT_OPERATOR_TOKEN` (the standalone environment variable) or the
+        // Habitat vault slot `HALE_SECRET_OPERATOR_TOKEN` — and the `@sealed`
+        // `admin::OperatorBearer` resolves it. With neither configured the admin
+        // plane stays open in dev mode; otherwise every caller must present
+        // `Authorization: Bearer <token>`.
         op_auth: admin::OperatorBearer = admin::OperatorBearer {
-            token: self.op_token,
-            vault_cred: std::secret::Credential {
-                vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
-            },
+            vault_cred: operator_credential(),
         };
         // The live activity hub (`ws::Hub`), mounted at `/admin/v1/ws` by
         // `GatewayFront`'s `http::Rest` and bound to `proto::AdminActivity` in
@@ -295,14 +322,13 @@ main locus DepotGateway {
         //
         // `ws::Hub` runs on the `main` pool while `GatewayFront`'s REST listener
         // runs on `edge`, so the hub builds ITS OWN `OperatorBearer` here rather
-        // than aliasing `self.op_auth` across pools: same token, same vault slot,
-        // same fail-closed `principal`/`refused` methods — one instance per pool.
+        // than aliasing `self.op_auth` across pools: the same named source
+        // (`operator_credential()`), the same fail-closed
+        // `principal`/`refused` methods — one instance per pool, and NEVER a
+        // token String held on the side.
         hub: ws::Hub = ws::Hub {
             principals: admin::OperatorBearer {
-                token: self.op_token,
-                vault_cred: std::secret::Credential {
-                    vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN"),
-                },
+                vault_cred: operator_credential(),
             },
             as: "hub",
         };
@@ -313,7 +339,6 @@ main locus DepotGateway {
                 node_id: self.node_id,
                 node_url: self.node_url,
             },
-            op_token: self.op_token,
             hub: self.hub,
             ui: admin::StaticUi { ui_dir: self.ui_dir },
             bind: self.bind,
@@ -442,22 +467,29 @@ fn gateway_usage() -> String {
         + "  --ui <dir>                Static UI directory; empty disables the UI (env DEPOT_UI_DIR).\n"
         + "  --node-id <id>            Default storage node id (env DEPOT_NODE_ID, default node-1).\n"
         + "  --node-url <url>          Default storage node URL (env DEPOT_NODE_URL).\n"
-        + "  --operator-token <token>  Operator bearer token for /admin/v1/* (env DEPOT_OPERATOR_TOKEN).\n"
         + "\n"
         + "A flag takes its value as `--flag value` or `--flag=value`, and beats the\n"
         + "matching DEPOT_* environment variable, which beats the default. Empty\n"
         + "DEPOT_* values keep the certified defaults; an empty flag value switches\n"
-        + "the subsystem off. Secrets (the operator token, the ticket HMAC key) are\n"
-        + "never printed.\n";
+        + "the subsystem off.\n"
+        + "\n"
+        + "Secrets have NO flags: they are named, never carried in argv or a String.\n"
+        + "The operator bearer token for /admin/v1/* is read from the\n"
+        + "DEPOT_OPERATOR_TOKEN environment variable or the Habitat vault slot\n"
+        + "HALE_SECRET_OPERATOR_TOKEN (HALE_VAULT_DIR / HALE_VAULT_ADDR); with\n"
+        + "neither set the admin plane stays open in standalone dev mode. The ticket\n"
+        + "HMAC key is read from DEPOT_TICKET_SECRET. Neither value is ever printed.\n";
 }
 
-// Runtime configuration seam: every setting is selectable from a CLI flag or the
-// matching environment variable (flag first), and unset/empty keeps the certified
-// defaults. The operator token's vault slot is read directly
-// (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into the
-// `std::secret::Credential` the `admin::OperatorBearer` holds.
+// Runtime configuration seam: every NON-SECRET setting is selectable from a CLI
+// flag or the matching environment variable (flag first), and unset/empty keeps
+// the certified defaults. The operator bearer token has NO flag and NO `String`
+// binding anywhere: `admin::OperatorBearer.vault_cred` names its two sources —
+// `env_var: "DEPOT_OPERATOR_TOKEN"` and the Habitat vault slot
+// `std::env::var("HALE_SECRET_OPERATOR_TOKEN")` — and the `@sealed` gate resolves
+// them, so the token never enters argv, a String binding, or a log line.
 //
-// The ticket HMAC key is NOT passed through params: `tickets::TicketSigner`
+// The ticket HMAC key is NOT passed through params either: `tickets::TicketSigner`
 // reads `DEPOT_TICKET_SECRET` directly through `std::secret::Signer`.
 
 fn main() {
@@ -474,7 +506,6 @@ fn main() {
     let node_id = cli_setting("--node-id", "DEPOT_NODE_ID", "node-1");
     let node_url = cli_setting("--node-url", "DEPOT_NODE_URL", "http://127.0.0.1:8096");
     let nats_url = cli_setting("--nats", "DEPOT_NATS_URL", "nats://127.0.0.1:4222");
-    let op_token = cli_setting("--operator-token", "DEPOT_OPERATOR_TOKEN", "");
     // Unset/empty disables the single-origin static UI: `StaticUi.enabled()`
     // reports `false` and every non-API path falls through to `404`.
     let ui_dir = cli_setting("--ui", "DEPOT_UI_DIR", "");
@@ -483,12 +514,12 @@ fn main() {
     // booleans. It names WHICH subsystems are live without ever revealing the operator token or the
     // ticket HMAC key — their presence is reported as a boolean, never as a value.
     let ui_enabled = if len(ui_dir) > 0 { "true" } else { "false" };
-    let auth_required = if len(op_token) > 0
-        || len(std::env::var("HALE_SECRET_OPERATOR_TOKEN")) > 0 {
-            "true"
-        } else {
-            "false"
-        };
+    // Computed INLINE from the NAMED secret source — never from bound secret
+    // text: `operator_credential().ready()` answers whether a credential is
+    // actually configured, the SAME question `OperatorBearer.auth_required()`
+    // asks, so the reported boolean can never disagree with what is enforced.
+    // Nothing here holds the token; only the yes/no is bound.
+    let auth_required = if operator_credential().ready() { "true" } else { "false" };
     std::log::StdoutSink { };
     let log = std::log::Logger { name: "depot-gateway" };
     log.info_kv(
@@ -498,16 +529,16 @@ fn main() {
             + std::log::kv("ui_enabled", ui_enabled) + " "
             + std::log::kv("auth_required", auth_required),
     );
-    // The scalars alone: the locus tower (`op_auth` -> `hub` -> `front` ->
-    // `conn`, `web`) is assembled from them by the `params` defaults above, so
-    // there is exactly ONE place that builds the operator gate, the mounted hub,
-    // the REST listener address and the NATS connection literal.
+    // The non-secret scalars alone: the locus tower (`op_auth` -> `hub` ->
+    // `front` -> `conn`, `web`) is assembled from them by the `params` defaults
+    // above, so there is exactly ONE place that builds the operator gate, the
+    // mounted hub, the REST listener address and the NATS connection literal.
+    // No secret is injected here: the gates name their sources themselves.
     DepotGateway {
         catalog_file: catalog_file,
         nats_url: nats_url,
         node_id: node_id,
         node_url: node_url,
-        op_token: op_token,
         ui_dir: ui_dir,
         bind: bind,
     };

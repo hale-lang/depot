@@ -1,5 +1,7 @@
 # Depot — standalone cluster: one gateway, two storage nodes, and an
-# optional NATS broker.
+# optional NATS broker. Also the Habitat-grafted shape: every value a
+# `hale habitat graft` / `hale habitat handover` supplies is honoured, and
+# every value keeps a safe standalone default.
 #
 #   cp .env.example .env          # optionally set DEPOT_OPERATOR_TOKEN
 #   docker compose up --build     # gateway :8095, node-1 :8096, node-2 :8097
@@ -9,10 +11,29 @@
 #
 #   docker compose --profile broker up --build
 #
+# Habitat graft variables (all optional; the standalone defaults hold):
+#   DEPOT_IMAGE              image repository (default `depot`)
+#   HALE_DNA_REVISION        image tag / grafted revision (default `dev`)
+#   HALE_DNA_BROKER_URL      broker URL for `--nats` (default `nats://nats:4222`)
+#   HALE_VAULT_DIR           host vault directory mounted read-only at the
+#                            gateway (default `./deploy/no-vault`, an empty
+#                            directory: no vault secrets -> dev posture).
+#                            Set an ABSOLUTE host path when overriding; the same
+#                            value is the in-container vault root (`/run/depot/no-vault`).
+#   HALE_SECRET_OPERATOR_TOKEN  vault slot name for the operator bearer, read by
+#                            the gateway through `std::secret::Credential`
+#   HALE_DNA_HOST_LISTEN     loopback address the published ports bind to
+#                            (default `127.0.0.1`)
+#   HALE_DNA_HOST_NAME       host name nodes advertise in their public URLs
+#                            (default `127.0.0.1`)
+#
 # No production secret is hardcoded here: every value comes from `.env` or
-# from the shell environment, and an unset `DEPOT_OPERATOR_TOKEN` leaves
-# `/admin/v1/*` open (the dev posture). The broker carries no credentials;
-# bind it to loopback or put it on a private network in production.
+# from the shell environment, and an unset `DEPOT_OPERATOR_TOKEN` (and an empty
+# vault) leaves `/admin/v1/*` open (the dev posture). The operator bearer is
+# NEVER passed on a command line: it is confined to the gateway's `@sealed`
+# `admin::OperatorBearer` (`std::secret::Credential`), resolved from the
+# `DEPOT_OPERATOR_TOKEN` env var or the Habitat vault slot. The broker carries
+# no credentials; bind it to loopback or put it on a private network.
 #
 # Flags are preferred over environment variables for everything non-secret so
 # `docker compose config` / `docker inspect` shows exactly what runs.
@@ -21,7 +42,7 @@ name: depot
 
 # Non-secret, shared settings. Kept in one anchor so both node services agree.
 x-node-base: &node-base
-  image: depot:dev
+  image: ${DEPOT_IMAGE:-depot}:${HALE_DNA_REVISION:-dev}
   build:
     context: .
     dockerfile: Dockerfile
@@ -38,7 +59,7 @@ services:
     command: ["-p", "4222", "-m", "8222"]
     restart: unless-stopped
     ports:
-      - "127.0.0.1:4222:4222"
+      - "${HALE_DNA_HOST_LISTEN:-127.0.0.1}:4222:4222"
     volumes:
       - depot-nats:/data
     healthcheck:
@@ -50,7 +71,7 @@ services:
 
   # ── gateway (control plane, admin plane and static UI) ──────────────────
   gateway:
-    image: depot:dev
+    image: ${DEPOT_IMAGE:-depot}:${HALE_DNA_REVISION:-dev}
     build:
       context: .
       dockerfile: Dockerfile
@@ -61,7 +82,7 @@ services:
       - "--ui"
       - "/app/ui"
       - "--nats"
-      - "nats://nats:4222"
+      - "${HALE_DNA_BROKER_URL:-nats://nats:4222}"
       - "--catalog"
       - "/data/catalog.json"
       - "--node-id"
@@ -71,12 +92,19 @@ services:
     environment:
       # Shared HMAC key for presigned transfer tickets (required for uploads/downloads).
       DEPOT_TICKET_SECRET: "${DEPOT_TICKET_SECRET:-}"
-      # Operator bearer token; empty (the default) means open dev posture.
+      # Operator bearer token env source (`std::secret::Credential.env_var`);
+      # empty (the default) means open dev posture.
       DEPOT_OPERATOR_TOKEN: "${DEPOT_OPERATOR_TOKEN:-}"
+      # Habitat vault: the gateway reads `$HALE_VAULT_DIR/<slot>` where the slot
+      # is named by HALE_SECRET_OPERATOR_TOKEN. `deploy/no-vault/` is an empty
+      # checked-in directory so the mount always resolves.
+      HALE_VAULT_DIR: "${HALE_VAULT_DIR:-/run/depot/no-vault}"
+      HALE_SECRET_OPERATOR_TOKEN: "${HALE_SECRET_OPERATOR_TOKEN:-}"
     ports:
-      - "${DEPOT_GATEWAY_PORT:-8095}:8095"
+      - "${HALE_DNA_HOST_LISTEN:-127.0.0.1}:${DEPOT_GATEWAY_PORT:-8095}:8095"
     volumes:
       - depot-catalog:/data
+      - "${HALE_VAULT_DIR:-./deploy/no-vault}:${HALE_VAULT_DIR:-/run/depot/no-vault}:ro"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -98,7 +126,7 @@ services:
       - "--node-id"
       - "node-1"
       - "--public-url"
-      - "${DEPOT_NODE_1_PUBLIC_URL:-http://127.0.0.1:8096}"
+      - "http://${HALE_DNA_HOST_NAME:-127.0.0.1}:8096"
       - "--gateway-url"
       - "http://gateway:8095"
       - "--local-root"
@@ -108,9 +136,9 @@ services:
       - "--capacity-bytes"
       - "${DEPOT_NODE_CAPACITY_BYTES:-1073741824}"
       - "--nats"
-      - "nats://nats:4222"
+      - "${HALE_DNA_BROKER_URL:-nats://nats:4222}"
     ports:
-      - "${DEPOT_NODE_1_PORT:-8096}:8096"
+      - "${HALE_DNA_HOST_LISTEN:-127.0.0.1}:${DEPOT_NODE_1_PORT:-8096}:8096"
     volumes:
       - depot-node-1:/data
     healthcheck:
@@ -130,7 +158,7 @@ services:
       - "--node-id"
       - "node-2"
       - "--public-url"
-      - "${DEPOT_NODE_2_PUBLIC_URL:-http://127.0.0.1:8097}"
+      - "http://${HALE_DNA_HOST_NAME:-127.0.0.1}:8097"
       - "--gateway-url"
       - "http://gateway:8095"
       - "--local-root"
@@ -140,9 +168,9 @@ services:
       - "--capacity-bytes"
       - "${DEPOT_NODE_CAPACITY_BYTES:-1073741824}"
       - "--nats"
-      - "nats://nats:4222"
+      - "${HALE_DNA_BROKER_URL:-nats://nats:4222}"
     ports:
-      - "${DEPOT_NODE_2_PORT:-8097}:8097"
+      - "${HALE_DNA_HOST_LISTEN:-127.0.0.1}:${DEPOT_NODE_2_PORT:-8097}:8097"
     volumes:
       - depot-node-2:/data
     healthcheck:

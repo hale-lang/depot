@@ -148,7 +148,7 @@ both standalone and plugged into `hale habitat`:
 [dna]
 needs = ["nerves"]
 brings = ["broker"]
-toolchain = "v0.52.0"
+toolchain = "v0.53.0"
 
 [dna.ui.admin]
 label = "depot admin"
@@ -187,10 +187,25 @@ sh apps/node/install.sh uninstall --id smoke-1 --gateway http://127.0.0.1:8095
 ```
 
 `[dna.ui.admin]` points Habitat at the gateway's single origin (`/`), and `[dna.secrets.operator-token]` names the
-`gateway` as the one reader of the vault slot `HALE_SECRET_OPERATOR_TOKEN` — which `apps/gateway/main.hl` reads
-directly into the `std::secret::Credential` that `admin::OperatorBearer` holds. With neither a standalone
-`DEPOT_OPERATOR_TOKEN` nor a Habitat vault secret configured, the admin plane stays in standalone dev mode
-(`auth_required: false`); once either is set, `/admin/v1/*` is bearer-gated.
+`gateway` as the one reader of the vault slot `HALE_SECRET_OPERATOR_TOKEN`. The gateway's `@sealed`
+`admin::OperatorBearer` holds the operator bearer as `std::secret::Credential { env_var: "DEPOT_OPERATOR_TOKEN", vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") }` — the credential is resolved inside the sealed locus and never copied into a `String` binding or passed on a command line (see `docs/dna/standard`, *Secrets*). With neither `DEPOT_OPERATOR_TOKEN` nor a Habitat vault slot configured, the admin plane stays in dev mode (`auth_required: false`); once either is set, `/admin/v1/*` is bearer-gated.
+
+### DNA Architectural Engineering Standard (`spec/` Contracts, Secret Confinement, Bounds)
+
+Depot is held to the DNA Architectural Engineering Standard on Hale `v0.53.0`:
+
+- **Committed contract bundle (`spec/`):** `hale api export --surface DepotApi --out spec ./apps/gateway`
+  generates the gateway's `api` surface as OpenAPI, MCP, JSON Schema, `.proto`, `.description.json` and a
+  `DIGEST`, all committed under [`spec/`](./spec). CI checks it never drifts with
+  `hale api export --surface DepotApi --check spec ./apps/gateway` (run by `smoke_e2e.sh`).
+- **Secret confinement:** the operator bearer is confined to `@sealed` loci via `std::secret::Credential`
+  (`env_var` `DEPOT_OPERATOR_TOKEN`, `vault` `HALE_SECRET_OPERATOR_TOKEN`); there is **no `--operator-token` CLI
+  flag** and no `String` binding that carries secret text — the startup line reports only a boolean
+  `auth_required`.
+- **Zero bare `@unbounded`:** every bounded allocation the analyzer flags is either moved into a per-iteration
+  scratch helper or carries an explicit `@bounded_by(<input>)` proof, so `hale verify` reports `0 findings` on
+  both `apps/gateway` and `apps/node` and no bare `@unbounded` remains anywhere in `apps/`, `lib/`, `proto/`,
+  `policy/` or `fleet/`.
 
 ### Vendored NATS Transport (`[deps] pond`)
 
@@ -236,8 +251,12 @@ hale build ./apps/node
 # 5. Verify multi-binary fleet topology & cross-binary claims (gw-0 -> nd-0, nd-1 over NATS)
 hale fleet check ./fleet
 
-# 6. Verify the Hale Agent Handbook (v3.7) recipes, units, matrix & hat token budgets
+# 6. Verify the Hale Agent Handbook recipes, units, matrix & hat token budgets
 sh handbook/verify_handbook.sh
+
+# 7. Export / check the committed gateway contract bundle (spec/)
+hale api export --surface DepotApi --out spec ./apps/gateway
+hale api export --surface DepotApi --check spec ./apps/gateway
 ```
 
 ### Run the Live Fleet Locally (NATS broker, any boot order)
@@ -287,17 +306,19 @@ one-time transfer tickets and the node's commit receipts.
 
 # Boot strictly from flags; an empty flag value switches the subsystem off
 ./apps/gateway/gateway --bind 127.0.0.1:8095 --ui ./ui --catalog /tmp/depot-catalog.json \
-  --nats nats://127.0.0.1:4222 --operator-token "$OP_TOKEN"
+  --nats nats://127.0.0.1:4222
 ./apps/node/node --port 8096 --node-id node-1 --public-url http://127.0.0.1:8096 \
   --gateway-url http://127.0.0.1:8095 --local-root /tmp/depot-local --mount-dir /tmp/depot-mount \
   --capacity-bytes 1073741824 --nats nats://127.0.0.1:4222
 ```
 
-Both `--flag value` and `--flag=value` are accepted. Each binary emits exactly one non-secret `msg=startup …`
-log line (gateway: `bind`, `nats`, `catalog`, `ui_enabled`, `auth_required`; node: `port`, `node_id`, `nats`,
-`public_url`, `gateway_url`, `local_root`, `mount_dir`, `capacity_bytes`) — the operator token and the ticket HMAC
-key are never printed. `SIGTERM`/`SIGINT` drains both binaries cleanly (`dissolve()` stops the gateway's `ws::Hub`)
-and logs `shutdown complete` before exiting 0.
+Both `--flag value` and `--flag=value` are accepted. **The operator bearer is never a flag**: it is confined to
+the gateway's `@sealed` `admin::OperatorBearer` and read from `DEPOT_OPERATOR_TOKEN` or the Habitat vault slot
+(`HALE_SECRET_OPERATOR_TOKEN` under `HALE_VAULT_DIR`), so no secret enters `argv` or a `String` binding. Each
+binary emits exactly one non-secret `msg=startup …` log line (gateway: `bind`, `nats`, `catalog`, `ui_enabled`,
+`auth_required`; node: `port`, `node_id`, `nats`, `public_url`, `gateway_url`, `local_root`, `mount_dir`,
+`capacity_bytes`) — the operator token and the ticket HMAC key are never printed. `SIGTERM`/`SIGINT` drains both
+binaries cleanly (`dissolve()` stops the gateway's `ws::Hub`) and logs `shutdown complete` before exiting 0.
 
 | Gateway flag | Env | Default |
 |---|---|---|
@@ -306,7 +327,7 @@ and logs `shutdown complete` before exiting 0.
 | `--catalog` | `DEPOT_CATALOG_FILE` | `/tmp/depot-catalog.json` |
 | `--ui` | `DEPOT_UI_DIR` | unset (empty disables the static UI) |
 | `--node-id` / `--node-url` | `DEPOT_NODE_ID` / `DEPOT_NODE_URL` | `node-1` / `http://127.0.0.1:8096` |
-| `--operator-token` | `DEPOT_OPERATOR_TOKEN` | unset (admin plane stays in open dev mode) |
+| *(no flag)* | `DEPOT_OPERATOR_TOKEN` (or vault `HALE_SECRET_OPERATOR_TOKEN`) | unset (admin plane stays in open dev mode) |
 
 | Node flag | Env | Default |
 |---|---|---|
@@ -328,16 +349,19 @@ and logs `shutdown complete` before exiting 0.
 | `DEPOT_NODE_PORT` / `DEPOT_NODE_ID` / `DEPOT_GATEWAY_URL` | node | Listen port (default `8096`), node identity (default `node-1`), commit-receipt target (default `http://127.0.0.1:8095`) |
 | `DEPOT_LOCAL_ROOT` / `DEPOT_MOUNT_DIR` | node | Local disk root and mounted-share root (defaults `/tmp/depot-local`, `/tmp/depot-mount`) |
 | `DEPOT_CATALOG_FILE` / `DEPOT_NODE_URL` | gateway | Catalog snapshot path and the static fallback node URL used when no broker is configured |
-| `DEPOT_OPERATOR_TOKEN` | gateway | Standalone operator bearer token for `/admin/v1/*`; unset/empty means standalone dev mode (`auth_required: false`, admin endpoints answer openly) |
-| `HALE_SECRET_OPERATOR_TOKEN` | gateway | Habitat vault slot holding the operator token; when set, `OperatorBearer` reads it through `std::secret::Credential` and `/admin/v1/*` is bearer-gated |
+| `DEPOT_OPERATOR_TOKEN` | gateway | Env-var source for the operator bearer: read only inside the sealed `admin::OperatorBearer` (`std::secret::Credential { env_var: … }`), never into a `String` binding and never as a CLI flag. Unset/empty means dev mode (`auth_required: false`, admin endpoints answer openly) |
+| `HALE_SECRET_OPERATOR_TOKEN` | gateway | Habitat vault slot name holding the operator token; when set, `OperatorBearer` resolves it through `std::secret::Credential { vault: … }` (`$HALE_VAULT_DIR/<slot>`, default `~/.cache/hale/vault/<slot>`) and `/admin/v1/*` is bearer-gated |
+| `HALE_VAULT_DIR` | gateway | Vault root the credential resolves slots under (default `~/.cache/hale/vault`; in `docker-compose.yml` it is the read-only mount `/run/depot/no-vault` from `./deploy/no-vault`, an empty checked-in directory) |
 | `DEPOT_UI_DIR` | gateway | Directory holding the static SPA. Set `DEPOT_UI_DIR=./ui` to serve the checked-in operator console (`/` -> `index.html`, `/styles.css`, `/app.js`); unset/empty disables the static UI (every non-API path `404`s). `/assets/*` is still served immutable for a built bundle |
 | `DEPOT_TICKET_SECRET` | gateway, node | The shared HMAC key, read directly by `std::secret::Signer` |
 
 ### Run the Cluster with Docker Compose (One Command, No Hardcoded Secrets)
 
-`docker-compose.yml` is standalone: gateway `:8095`, `node-1` `:8096` and `node-2` `:8097` with named volumes and
-healthchecks; NATS is opt-in under the `broker` profile; and `.env.example` documents every knob — no production
-secret is committed (the operator token is `${DEPOT_OPERATOR_TOKEN:-}` and unset means dev mode).
+`docker-compose.yml` is standalone **and** Habitat graft-ready: gateway `:8095`, `node-1` `:8096` and `node-2`
+`:8097` with named volumes and healthchecks; NATS is opt-in under the `broker` profile; and `.env.example`
+documents every knob — no production secret is committed (the operator token is `${DEPOT_OPERATOR_TOKEN:-}` and
+unset means dev mode). The operator bearer is never passed on a command line: it reaches the gateway only as an
+env var or as a vault slot the sealed `admin::OperatorBearer` reads itself.
 
 ```sh
 cp .env.example .env                    # optional; every value has a documented default
@@ -348,11 +372,26 @@ curl -s http://127.0.0.1:8096/node/stats
 docker compose down -v                  # stop and drop the named volumes
 ```
 
-The image is a multi-stage `Dockerfile` (ubuntu:24.04 builder installs the released Hale `v0.52.0`, runs
+Every value a `hale habitat graft` / `hale habitat handover` supplies is honoured, each with a standalone
+default so `docker compose config -q` stays green with nothing set:
+
+| Compose variable | Default | Effect |
+|---|---|---|
+| `DEPOT_IMAGE` | `depot` | Image repository (`${DEPOT_IMAGE:-depot}:${HALE_DNA_REVISION:-dev}`) |
+| `HALE_DNA_REVISION` | `dev` | Image tag / grafted revision |
+| `HALE_DNA_BROKER_URL` | `nats://nats:4222` | `--nats` URL for the gateway, `node-1` and `node-2` |
+| `HALE_VAULT_DIR` | `./deploy/no-vault` on the host, `/run/depot/no-vault` in the container | Vault root mounted read-only into the gateway (`deploy/no-vault/.gitkeep` keeps the empty directory in git). Set an **absolute** host path when overriding |
+| `HALE_SECRET_OPERATOR_TOKEN` | empty | Vault slot name (`$HALE_VAULT_DIR/<slot>`) the gateway's `std::secret::Credential` resolves |
+| `HALE_DNA_HOST_LISTEN` | `127.0.0.1` | Address every published port binds to (`:8095`, `:8096`, `:8097`, broker `:4222`) |
+| `HALE_DNA_HOST_NAME` | `127.0.0.1` | Host name nodes advertise in `--public-url` (`http://${HALE_DNA_HOST_NAME:-127.0.0.1}:8096` / `:8097`) |
+| `DEPOT_GATEWAY_PORT` / `DEPOT_NODE_1_PORT` / `DEPOT_NODE_2_PORT` | `8095` / `8096` / `8097` | Published host ports |
+| `DEPOT_OPERATOR_TOKEN` / `DEPOT_TICKET_SECRET` | empty | Env sources for the sealed secrets (dev posture when unset) |
+
+The image is a multi-stage `Dockerfile` (ubuntu:24.04 builder installs the released Hale `v0.53.0`, runs
 `hale fetch` + `hale build ./apps/gateway` / `./apps/node`; a slim non-root runtime copies both binaries, the
 checked-in `ui/`, and creates the storage roots). `docker build -t depot:dev .` builds it.
 
-### Run the Live End-to-End Smoke Suite (413 Assertions, 2 Nodes)
+### Run the Live End-to-End Smoke Suite (2 Live Nodes + DNA Gates)
 
 ```sh
 sh smoke_e2e.sh
@@ -394,12 +433,18 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   `Access-Control-Allow-Methods`; and a gateway booted with `DEPOT_UI_DIR=./ui` serves the checked-in console
   (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the expected content types, carbon Hale UI Kit
   tokens, the `/admin/v1/ws` client, one `<script src>` and zero inline handlers).
-- **Operational & Habitat polish (§11f):** `--help` / `-h` on both binaries exits 0 and documents every flag; a
+- **Operational & Habitat polish (§11f):** `--help` / `-h` on both binaries exits 0 and documents every flag; the
+  gateway help lists no `--operator-token` (the bearer comes only from the sealed env/vault credential); a
   gateway and a node booted strictly through CLI flags on scratch ports (`--nats ""`, conflicting `DEPOT_*` env
   vars to prove flag precedence) print one non-secret startup line, answer `/healthz` and `/node/stats` with the
   CLI-named node identity and capacity, and exit 0 within 5s of `SIGTERM` with `shutdown complete` logged; plus
   `sh -n apps/node/install.sh`, the `install --plan` dry-run (exit 0, no host mutation) and
-  `docker compose -f docker-compose.yml config -q`. Total: **413 passed, 0 failed**.
+  `docker compose -f docker-compose.yml config -q`.
+- **DNA standard gates:** `smoke_e2e.sh` also checks the committed `spec/` bundle never drifts
+  (`hale api export --surface DepotApi --check spec ./apps/gateway`), asserts zero bare `@unbounded` across
+  `apps/`, `lib/`, `proto/`, `policy/` and `fleet/`, and boots a live Habitat local-vault gateway
+  (`DEPOT_OPERATOR_TOKEN` unset, a temp `HALE_VAULT_DIR` and `HALE_SECRET_OPERATOR_TOKEN=operator-token`) that
+  answers `401` without a bearer and `200` `auth_required: true` with the vault bearer. Total: **passed, 0 failed**.
 
 ### HTTP API Surface
 

@@ -64,7 +64,6 @@ locus NatsBidder {
     /// requester's inbox. The wire reply subject is authoritative (the payload's
     /// own `reply_to` is only a hint), so the request is re-pointed at it and
     /// handed to the engine over the local bus.
-    @unbounded
     fn on_inbound(m: nats::Inbound) {
         let req = proto::PlacementBidReq::api_decode(std::str::from_bytes(m.data)) or {
             self.last_error = "placement bid request did not decode";
@@ -92,7 +91,6 @@ locus NatsBidder {
     /// to the requester's inbox over the node's single NATS connection. The
     /// publish goes onto `NatsOutbound`, which the pinned `NatsConn` drains on its
     /// own thread, so the socket write never happens here.
-    @unbounded
     fn on_bid(r: proto::BidReply) {
         if len(r.reply_to) == 0 {
             return;

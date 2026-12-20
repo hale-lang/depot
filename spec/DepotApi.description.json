@@ -1,0 +1,2095 @@
+{
+  "inventory": 1,
+  "app": "DepotGateway",
+  "surfaces": [
+    {
+      "name": "DepotApi",
+      "digest": "fnv1a64:4a1679c52c4e6e13",
+      "members": [
+        {
+          "name": "StorageRouter::abort_multipart",
+          "digest": "fnv1a64:6d21566c7a58574d",
+          "request": {
+            "$ref": "#/schemas/MultipartAbortReq"
+          },
+          "response": {
+            "$ref": "#/schemas/MultipartAbortResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Mint a one-time HMAC-signed DELETE URL that asks the node to purge the\nstaged parts: `<node_url>/mp/<upload_id>?ticket_id=&backend=&node_id=&exp=&sig=`.\nThe session is dropped from the table either way — an aborted session\ncan no longer mint part or complete tickets."
+        },
+        {
+          "name": "StorageRouter::commit_upload",
+          "digest": "fnv1a64:f3af39ebde5bd02c",
+          "request": {
+            "$ref": "#/schemas/CommitNotice"
+          },
+          "response": {
+            "$ref": "#/schemas/ObjectMeta"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Verify the node's HMAC receipt + expiry, re-check quota, record metadata,\nupdate MetaCache and publish `proto::ObjectChanged` (`kind: \"put\"`)."
+        },
+        {
+          "name": "StorageRouter::complete_multipart",
+          "digest": "fnv1a64:ea2ebc54a6f3bb48",
+          "request": {
+            "$ref": "#/schemas/MultipartCompleteReq"
+          },
+          "response": {
+            "$ref": "#/schemas/MultipartCompleteResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Mint a one-time HMAC-signed POST URL that asks the node to assemble the\nstaged parts and commit the blob: `<node_url>/mp/<upload_id>/complete`\nwith `ticket_id, part_count, bucket, key, total_size, sha256,\ncontent_type, backend, node_id, exp, sig`. Quota is re-checked against\nthe total size before the ticket is minted, and the session is marked\n`completed` so no further part tickets can be minted for it."
+        },
+        {
+          "name": "StorageRouter::create_bucket",
+          "digest": "fnv1a64:fe51f2fa5b601e76",
+          "request": {
+            "$ref": "#/schemas/CreateBucket"
+          },
+          "response": {
+            "$ref": "#/schemas/BucketConfig"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::create_multipart",
+          "digest": "fnv1a64:f6fe4260342f466e",
+          "request": {
+            "$ref": "#/schemas/MultipartCreateReq"
+          },
+          "response": {
+            "$ref": "#/schemas/MultipartCreateResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Open a multipart upload session: validate bucket/key, gate quota on the\nexpected size, pick the winning node (placement auction, else the static\nfallback) and record the session in the bounded MultipartTable."
+        },
+        {
+          "name": "StorageRouter::delete_bucket",
+          "digest": "fnv1a64:b6f56c80948e18e3",
+          "request": {
+            "$ref": "#/schemas/BucketKey"
+          },
+          "response": {
+            "$ref": "#/schemas/Empty"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::delete_object",
+          "digest": "fnv1a64:5e83541e1f1208ea",
+          "request": {
+            "$ref": "#/schemas/ObjectKeyReq"
+          },
+          "response": {
+            "$ref": "#/schemas/Empty"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::get_bucket",
+          "digest": "fnv1a64:45d9e382dd2c9f8f",
+          "request": {
+            "$ref": "#/schemas/BucketKey"
+          },
+          "response": {
+            "$ref": "#/schemas/BucketConfig"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::get_object",
+          "digest": "fnv1a64:f3f56a66d456e2d8",
+          "request": {
+            "$ref": "#/schemas/ObjectKeyReq"
+          },
+          "response": {
+            "$ref": "#/schemas/DownloadTicketResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Read object metadata through MetaCache and mint a one-time signed GET URL\nto the node holding the blob."
+        },
+        {
+          "name": "StorageRouter::list_buckets",
+          "digest": "fnv1a64:1455aa770cc6db1e",
+          "request": {
+            "$ref": "#/schemas/Empty"
+          },
+          "response": {
+            "$ref": "#/schemas/BucketList"
+          },
+          "error": null,
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::list_objects",
+          "digest": "fnv1a64:307553befbe43f04",
+          "request": {
+            "$ref": "#/schemas/BucketKey"
+          },
+          "response": {
+            "$ref": "#/schemas/ObjectList"
+          },
+          "error": null,
+          "requires": [],
+          "description": "Route keeps `{name}` (locked); the request record must therefore carry a\n`name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key\nignored by the list)."
+        },
+        {
+          "name": "StorageRouter::patch_bucket",
+          "digest": "fnv1a64:f3297949101a7a91",
+          "request": {
+            "$ref": "#/schemas/PatchBucket"
+          },
+          "response": {
+            "$ref": "#/schemas/BucketConfig"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": []
+        },
+        {
+          "name": "StorageRouter::request_upload",
+          "digest": "fnv1a64:580c3dcfb172420f",
+          "request": {
+            "$ref": "#/schemas/UploadTicketReq"
+          },
+          "response": {
+            "$ref": "#/schemas/UploadTicketResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Validate the request, gate quota BEFORE minting, then issue a one-time\nHMAC-signed PUT URL directly to the storage node."
+        },
+        {
+          "name": "StorageRouter::sign_multipart_part",
+          "digest": "fnv1a64:b161208159f35b50",
+          "request": {
+            "$ref": "#/schemas/MultipartPartReq"
+          },
+          "response": {
+            "$ref": "#/schemas/MultipartPartResp"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [],
+          "description": "Mint a one-time HMAC-signed PUT URL for one part of a live session:\n`<node_url>/mp/<upload_id>/<part_number>?ticket_id=&bucket=&size=&sha256=\n&backend=&node_id=&exp=&sig=`."
+        },
+        {
+          "name": "StorageRouter::stats",
+          "digest": "fnv1a64:3eca9a2fbf1f4e7b",
+          "request": {
+            "$ref": "#/schemas/Empty"
+          },
+          "response": {
+            "$ref": "#/schemas/DepotStats"
+          },
+          "error": null,
+          "requires": []
+        }
+      ]
+    }
+  ],
+  "exposures": [
+    {
+      "exposure": "DepotApi@fnv1a64:4a1679c52c4e6e13/web",
+      "name": "web",
+      "surface": "DepotApi",
+      "digest": "fnv1a64:4a1679c52c4e6e13",
+      "listener": {
+        "transport": "http",
+        "address": ""
+      },
+      "codec": "json",
+      "principals": {
+        "source": "self.bearer",
+        "type": "std::api::NoBearer"
+      },
+      "roles": {
+        "source": "none"
+      },
+      "receivers": [
+        {
+          "type": "StorageRouter",
+          "instance": "self.router",
+          "binding": "explicit",
+          "pool": "edge"
+        },
+        {
+          "type": "StorageRouter",
+          "instance": "self.router",
+          "binding": "inferred",
+          "pool": "edge"
+        }
+      ]
+    }
+  ],
+  "hubs": [
+    {
+      "exposure": "hub@fnv1a64:40383a081e2c7486/hub",
+      "name": "hub",
+      "digest": "fnv1a64:40383a081e2c7486",
+      "instance": "self.hub",
+      "listener": {
+        "transport": "ws",
+        "address": ""
+      },
+      "codec": "json",
+      "principals": {
+        "source": "literal",
+        "type": "OperatorBearer"
+      },
+      "roles": {
+        "source": "none"
+      },
+      "streams": [
+        {
+          "topic": "AdminActivity",
+          "subject": "depot.admin.activity",
+          "direction": "out",
+          "payload": {
+            "$ref": "#/schemas/ActivityEntry"
+          },
+          "codec": "json",
+          "bound": 64,
+          "on_full": "drop_old",
+          "loss": "at most once per admitted subscriber, in publish order; drop_old sheds the oldest undelivered frame, and seq counts every event offered to the subscription, so a gap in seq is the frames shed; a subscription invalidated by expiry or revocation loses what it had buffered",
+          "replay": false,
+          "requires": []
+        }
+      ]
+    }
+  ],
+  "schemas": {
+    "ActivityEntry": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "kind": {
+          "type": "string"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "bucket",
+        "key",
+        "node_id",
+        "size",
+        "at"
+      ],
+      "description": "One recent control-plane mutation as the operator admin plane records it:\na monotonic sequence number, the mutation kind (`put` / `deleted` /\n`bucket_created` / `bucket_deleted`), the bucket and key it touched, the\nstorage node involved, the object's byte size, and when it happened."
+    },
+    "BucketConfig": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "used_bytes": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "object_count": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "name",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "BucketKey": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "BucketList": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "buckets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/schemas/BucketConfig"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "total"
+      ]
+    },
+    "CommitNotice": {
+      "type": "object",
+      "properties": {
+        "ticket_id": {
+          "type": "string"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "exp_unix": {
+          "type": "integer"
+        },
+        "sig": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "bucket",
+        "key",
+        "size",
+        "sha256",
+        "content_type",
+        "backend",
+        "node_id",
+        "exp_unix",
+        "sig"
+      ]
+    },
+    "CreateBucket": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "max_bytes": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "DepotStats": {
+      "type": "object",
+      "properties": {
+        "buckets": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "objects": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "total_bytes": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "default_node_id": {
+          "type": "string"
+        },
+        "default_node_url": {
+          "type": "string"
+        },
+        "tickets_minted": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "commits_recorded": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "auctions_run": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        }
+      },
+      "required": [
+        "buckets",
+        "objects",
+        "total_bytes",
+        "default_node_id",
+        "default_node_url",
+        "tickets_minted",
+        "commits_recorded"
+      ],
+      "description": "Pure control-plane `gateway` stats: catalog totals plus the default storage\nnode it mints tickets for and its ticket/commit counters."
+    },
+    "DownloadTicketResp": {
+      "type": "object",
+      "properties": {
+        "meta": {
+          "$ref": "#/schemas/ObjectMeta"
+        },
+        "method": {
+          "type": "string"
+        },
+        "download_url": {
+          "type": "string"
+        },
+        "ticket_id": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "meta",
+        "method",
+        "download_url",
+        "ticket_id",
+        "node_id",
+        "expires_at"
+      ]
+    },
+    "Empty": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    },
+    "MultipartAbortReq": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id"
+      ],
+      "description": "Request to abort a multipart upload session."
+    },
+    "MultipartAbortResp": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "aborted": {
+          "type": "boolean"
+        },
+        "ticket_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "abort_url": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id",
+        "aborted",
+        "ticket_id",
+        "method",
+        "abort_url",
+        "node_id"
+      ],
+      "description": "Response after aborting a multipart upload session."
+    },
+    "MultipartCompleteReq": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "part_count": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "total_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id",
+        "part_count",
+        "total_size",
+        "sha256"
+      ],
+      "description": "Request to complete a multipart upload session."
+    },
+    "MultipartCompleteResp": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "ticket_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "complete_url": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "upload_id",
+        "ticket_id",
+        "method",
+        "complete_url",
+        "node_id",
+        "expires_at"
+      ],
+      "description": "Response after completing a multipart upload session."
+    },
+    "MultipartCreateReq": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "expected_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        }
+      },
+      "required": [
+        "bucket",
+        "key"
+      ],
+      "description": "Request to create a multipart upload session."
+    },
+    "MultipartCreateResp": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "node_url": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "upload_id",
+        "bucket",
+        "key",
+        "node_id",
+        "node_url",
+        "backend",
+        "expires_at"
+      ],
+      "description": "Response after creating a multipart upload session."
+    },
+    "MultipartPartReq": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "part_number": {
+          "type": "integer",
+          "x-hale-type": "PartNumber",
+          "description": "Part number within a multipart upload: 1..=10000 (S3-compatible bound)."
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id",
+        "part_number",
+        "size",
+        "sha256"
+      ],
+      "description": "Request to upload one part of a multipart session."
+    },
+    "MultipartPartResp": {
+      "type": "object",
+      "properties": {
+        "upload_id": {
+          "type": "string"
+        },
+        "part_number": {
+          "type": "integer",
+          "x-hale-type": "PartNumber",
+          "description": "Part number within a multipart upload: 1..=10000 (S3-compatible bound)."
+        },
+        "ticket_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "upload_url": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "upload_id",
+        "part_number",
+        "ticket_id",
+        "method",
+        "upload_url",
+        "node_id",
+        "expires_at"
+      ],
+      "description": "Response after minting a presigned part-upload ticket."
+    },
+    "ObjectKeyReq": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bucket",
+        "key"
+      ]
+    },
+    "ObjectList": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "objects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/schemas/ObjectMeta"
+          },
+          "maxItems": 256
+        }
+      },
+      "required": [
+        "bucket",
+        "total"
+      ]
+    },
+    "ObjectMeta": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "node_url": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "id",
+        "bucket",
+        "key",
+        "size",
+        "sha256",
+        "content_type",
+        "backend",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "PatchBucket": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "storage_class": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "hot",
+                "warm",
+                "cold"
+              ],
+              "x-hale-type": "StorageClass",
+              "x-hale-variants": {
+                "Hot": "hot",
+                "Warm": "warm",
+                "Cold": "cold"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "local",
+                "mount",
+                "object"
+              ],
+              "x-hale-type": "BackendKind",
+              "x-hale-variants": {
+                "Local": "local",
+                "Mount": "mount",
+                "Object": "object"
+              },
+              "x-hale-other": "Other",
+              "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "max_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-hale-type": "ByteCount",
+              "x-hale-unit": "q(B)"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "UploadTicketReq": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bucket",
+        "key",
+        "size",
+        "sha256"
+      ]
+    },
+    "UploadTicketResp": {
+      "type": "object",
+      "properties": {
+        "ticket_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "upload_url": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "ticket_id",
+        "method",
+        "upload_url",
+        "node_id",
+        "backend",
+        "expires_at"
+      ]
+    }
+  },
+  "notes": {
+    "inventory": "every exposure with its listener, its sources and its receivers: a deployment inventory, never an authorization statement for any caller",
+    "authorization": "requires is checked against this exposure's role source at the serve site, before a request is queued: a boundary check, never a proof over the program's internal call paths",
+    "lifecycle": "a request accepted runs to completion: a timeout or a lost connection does not mean it did not run, and ending the wait never rolls it back"
+  }
+}

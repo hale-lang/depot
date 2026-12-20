@@ -196,6 +196,11 @@ cleanup() {
   [ -n "${CLI_MOUNT:-}" ] && rm -rf "$CLI_MOUNT"
   [ -n "${CLI_HOME:-}" ] && rm -rf "$CLI_HOME"
   [ -n "${CLI_PLAN:-}" ] && rm -f "$CLI_PLAN"
+  [ -n "${VAULT_GW_PID:-}" ] && kill "$VAULT_GW_PID" 2>/dev/null
+  [ -n "${VAULT_DIR:-}" ] && rm -rf "$VAULT_DIR"
+  [ -n "${VAULT_LOG:-}" ] && rm -f "$VAULT_LOG"
+  [ -n "${VAULT_CAT:-}" ] && rm -f "$VAULT_CAT"
+  [ -n "${DNA_OUT:-}" ] && rm -f "$DNA_OUT"
 }
 trap cleanup EXIT INT TERM
 
@@ -1817,9 +1822,19 @@ CLI_OUT=$(mktemp /tmp/depot-smoke-cliout.XXXXXX)
 CLI_RC=$?
 check "gateway --help exits 0" "0" "$CLI_RC"
 CLI_TEXT=$(cat "$CLI_OUT")
-for f in "-h, --help" "--bind" "--nats" "--catalog" "--ui" "--node-id" "--node-url" "--operator-token"; do
+for f in "-h, --help" "--bind" "--nats" "--catalog" "--ui" "--node-id" "--node-url"; do
   check "gateway --help documents $f" "$f" "$CLI_TEXT"
 done
+# DNA secret confinement: the operator bearer token has NO CLI flag — it is
+# named by env/vault and resolved @sealed, so it never enters argv or a String.
+case "$CLI_TEXT" in
+  *"--operator-token"*)
+    bad "gateway --help must NOT document --operator-token (secret confinement)" ;;
+  *)
+    ok "gateway --help lists no --operator-token flag (secret confinement)" ;;
+esac
+check "gateway --help names the DEPOT_OPERATOR_TOKEN env source" "DEPOT_OPERATOR_TOKEN" "$CLI_TEXT"
+check "gateway --help names the HALE_SECRET_OPERATOR_TOKEN vault slot" "HALE_SECRET_OPERATOR_TOKEN" "$CLI_TEXT"
 
 "$NODE_BIN" --help >"$CLI_OUT" 2>&1
 CLI_RC=$?
@@ -2039,6 +2054,123 @@ CLI_LOCAL=""
 CLI_MOUNT=""
 CLI_HOME=""
 CLI_PLAN=""
+
+# ── 11g. DNA Architectural Engineering Standard gates ───────────────────────
+# Committed spec/ contracts, zero bare @unbounded, and a live Habitat local-vault
+# bearer run (secret confinement: the operator token is named, never in argv).
+
+# 11g-1. The committed contract bundle exists and is current (drift gate): the
+# exported DepotApi surface must match spec/ byte-for-byte.
+for sf in DepotApi.description.json DepotApi.openapi.json DepotApi.json-schema.json DepotApi.mcp.json DepotApi.proto DIGEST; do
+  if [ -f "spec/$sf" ]; then
+    ok "committed spec contract present: spec/$sf"
+  else
+    bad "committed spec contract missing: spec/$sf"
+  fi
+done
+if command -v hale >/dev/null 2>&1; then
+  DNA_OUT=$(mktemp /tmp/depot-smoke-dna-export.XXXXXX)
+  hale api export --surface DepotApi --check spec ./apps/gateway >"$DNA_OUT" 2>&1
+  DNA_RC=$?
+  check "spec/ drift gate: hale api export --surface DepotApi --check spec ./apps/gateway -> 0" "0" "$DNA_RC"
+  if [ "$DNA_RC" -eq 0 ]; then
+    ok "committed spec/ bundle is current (no drift from apps/gateway)"
+  else
+    bad "spec/ drifted from the DepotApi surface: $(cat "$DNA_OUT")"
+  fi
+else
+  ok "hale unavailable — spec/ drift gate skipped"
+fi
+
+# 11g-2. Zero bare @unbounded across apps/, lib/, proto/, policy/ and fleet/.
+# @unbounded survives ONLY with a `// GH #<issue>` comment; there are none left.
+UNBOUNDED_HITS=$(grep -rn "@unbounded" apps lib proto policy fleet --include='*.hl' 2>/dev/null)
+if [ -z "$UNBOUNDED_HITS" ]; then
+  ok "zero bare @unbounded across apps/ lib/ proto/ policy/ fleet/ (DNA memory bounds)"
+else
+  bad "bare @unbounded remains: $UNBOUNDED_HITS"
+fi
+
+# 11g-3. Live Habitat local-vault bearer: boot the gateway with DEPOT_OPERATOR_TOKEN
+# UNSET plus a temp HALE_VAULT_DIR holding the operator token in the vault slot
+# named by HALE_SECRET_OPERATOR_TOKEN. The @sealed gate must resolve that slot:
+# 401 with no bearer, 200 auth_required:true with the vault bearer, 401 wrong.
+VAULT_GW_BIND="127.0.0.1:18097"
+VAULT_GW_BASE="http://$VAULT_GW_BIND"
+VAULT_SLOT="operator-token"
+VAULT_BEARER="vault-operator-token-9f3a7c"
+if curl -s -m 1 -o /dev/null "$VAULT_GW_BASE/healthz" 2>/dev/null; then
+  printf 'FATAL: something is already listening on %s\n' "$VAULT_GW_BIND"
+  exit 2
+fi
+VAULT_DIR=$(mktemp -d /tmp/depot-smoke-vault.XXXXXX)
+# The vault slot is the FILE named $VAULT_SLOT; its CONTENT is the bearer.
+printf '%s' "$VAULT_BEARER" > "$VAULT_DIR/$VAULT_SLOT"
+VAULT_LOG=$(mktemp /tmp/depot-smoke-vault-gw.XXXXXX)
+VAULT_CAT=$(mktemp /tmp/depot-smoke-vault-catalog.XXXXXX)
+rm -f "$VAULT_CAT"
+
+env -u DEPOT_OPERATOR_TOKEN \
+  DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_BIND="$VAULT_GW_BIND" \
+  DEPOT_NATS_URL="" \
+  DEPOT_CATALOG_FILE="$VAULT_CAT" \
+  DEPOT_UI_DIR="" \
+  HALE_VAULT_DIR="$VAULT_DIR" \
+  HALE_SECRET_OPERATOR_TOKEN="$VAULT_SLOT" \
+  "$GW_BIN" >"$VAULT_LOG" 2>&1 &
+VAULT_GW_PID=$!
+
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$VAULT_GW_BASE/healthz" 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$VAULT_GW_BASE/healthz" 2>/dev/null; then
+  ok "Habitat local-vault gateway serving on $VAULT_GW_BIND"
+else
+  bad "Habitat local-vault gateway never became healthy on $VAULT_GW_BIND"
+  cat "$VAULT_LOG"
+fi
+
+vault_gw_http() {
+  VAULT_METHOD="$1"
+  VAULT_PATH="$2"
+  shift 2
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$VAULT_METHOD" "$VAULT_GW_BASE$VAULT_PATH" "$@" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+vault_gw_http GET /admin/v1/status
+expect_code "vault gateway: GET /admin/v1/status without bearer -> 401" 401
+
+vault_gw_http GET /admin/v1/status -H "Authorization: Bearer $VAULT_BEARER"
+expect_code "vault gateway: GET /admin/v1/status with the vault bearer -> 200" 200
+check "vault gateway: auth_required=true resolved from the vault slot" '"auth_required":true' "$BODY"
+
+vault_gw_http GET /admin/v1/status -H "Authorization: Bearer wrong-vault-token"
+expect_code "vault gateway: GET /admin/v1/status with a wrong bearer -> 401" 401
+
+VAULT_LOG_TEXT=$(cat "$VAULT_LOG")
+check "vault gateway startup logs auth_required=true" "auth_required=true" "$VAULT_LOG_TEXT"
+case "$VAULT_LOG_TEXT" in
+  *"$VAULT_BEARER"*) bad "vault gateway startup log leaked the operator token" ;;
+  *) ok "vault gateway startup log omits the operator token" ;;
+esac
+
+kill -TERM "$VAULT_GW_PID" 2>/dev/null
+wait "$VAULT_GW_PID" 2>/dev/null
+VAULT_GW_PID=""
+VAULT_LOG_TEXT=""
+
+# Release the 11g scratch files.
+rm -rf "$VAULT_DIR" "$VAULT_LOG" "$VAULT_CAT" "$DNA_OUT"
+VAULT_DIR=""
+VAULT_LOG=""
+VAULT_CAT=""
+DNA_OUT=""
 
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then

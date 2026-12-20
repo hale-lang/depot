@@ -2,8 +2,15 @@
 // asset resolver, and the Prometheus metrics exposition for Depot v2.2.
 //
 //   • `OperatorBearer` — `BearerSource` for `/admin/v1/*`: open in standalone
-//     dev mode (no token configured), exact `Authorization: Bearer <token>`
-//     match otherwise, with an optional vault-held credential.
+//     dev mode (no credential configured), exact `Authorization: Bearer <token>`
+//     match otherwise. It NAMES its secret source rather than holding secret
+//     text: `vault_cred` is a `std::secret::Credential` naming either
+//     `env_var: "DEPOT_OPERATOR_TOKEN"` or the Habitat vault slot
+//     `HALE_SECRET_OPERATOR_TOKEN`, and the credential is resolved and compared
+//     inside `std::secret` — the token never enters argv, a `String` binding or
+//     a log line (DNA secret confinement). The optional `token` param exists
+//     ONLY for unit tests and in-process construction; deployment leaves it
+//     empty.
 //   • `StaticUi` — pure path sanitization + mime mapping + file lookup for the
 //     single-origin admin UI: immutable caching under `/assets/`, SPA fallback
 //     to `index.html` for extension-less routes, `400` on traversal, `404` on
@@ -55,6 +62,16 @@ fn strip_query(req_path: String) -> String {
 }
 
 /// Operator bearer-token gate for the admin plane (`std::api::BearerSource`).
+///
+/// The credential is NAMED here, never held as text: `vault_cred` is a
+/// `std::secret::Credential` naming an `env_var` or a vault slot that fails
+/// closed, and the only thing the gate ever asks of it is `ready()` and
+/// `matches(candidate)` — the secret is compared inside `std::secret`, never
+/// bound to a `String` here.
+///
+/// `token` is the in-process seam for unit tests (and for a locus constructed
+/// with a literal token); a deployed gateway leaves it `""` so the DNA rule —
+/// no secret text in argv or `String` bindings — holds.
 @sealed
 locus OperatorBearer {
     params {
@@ -62,13 +79,16 @@ locus OperatorBearer {
         vault_cred: std::secret::Credential = std::secret::Credential { };
     }
 
-    /// True when a token is configured (inline or vault-held): auth is enforced.
+    /// True when a credential is configured (named env var / vault slot, or an
+    /// in-process token): auth is enforced.
     fn auth_required() -> Bool {
         return len(self.token) > 0 || self.vault_cred.ready();
     }
 
     /// True when the request may proceed: open in dev mode, exact Bearer match
-    /// otherwise. Missing, malformed or wrong headers are refused.
+    /// otherwise. Missing, malformed or wrong headers are refused. The candidate
+    /// is compared against the configured credential inside `std::secret`; a
+    /// wrong, empty or suffixed token fails closed.
     fn authorized(auth_header: String) -> Bool {
         if !self.auth_required() {
             return true;
@@ -83,10 +103,9 @@ locus OperatorBearer {
         if len(self.token) > 0 && tok == self.token {
             return true;
         }
-        if self.vault_cred.ready() {
-            return self.vault_cred.matches(std::bytes::from_string(tok));
-        }
-        return false;
+        // `matches` refuses (false) when no credential is ready, so this is the
+        // fail-closed path for an env-var or vault-held operator token.
+        return self.vault_cred.matches(std::bytes::from_string(tok));
     }
 
     /// The principal a raw bearer `token` names, or an empty name when the

@@ -85,6 +85,57 @@ fn main() {
     );
     std::test::assert(len(gated.refused()) > 0, "refusal message is non-empty");
 
+    // ── OperatorBearer: named secret sources (DNA secret confinement) ────────
+    // A gate that NAMES its credential source (`std::secret::Credential`) never
+    // holds the token as text: the `@sealed` locus asks `std::secret` for
+    // `ready()` and `matches(candidate)`. An unset source fails closed to dev
+    // mode; a set one demands the exact bearer and refuses everything else.
+    let no_source = admin::OperatorBearer {
+        vault_cred: std::secret::Credential { env_var: "DEPOT_TEST_UNSET_OPERATOR_TOKEN" },
+    };
+    std::test::assert(!no_source.auth_required(), "an unset env source needs no auth");
+    std::test::assert(no_source.authorized(""), "an unset env source stays open");
+    std::test::assert_eq_str(
+        no_source.principal("").name,
+        "operator",
+        "an unset env source names the operator",
+    );
+
+    // A live env source: `PATH` is set in every process this test runs in, so
+    // the gate must enforce auth and match the credential through `std::secret`.
+    // The candidate string is the request's own bearer, never the gate's copy.
+    let env_value = std::env::var("PATH");
+    if len(env_value) > 0 {
+        let env_gate = admin::OperatorBearer {
+            vault_cred: std::secret::Credential { env_var: "PATH" },
+        };
+        std::test::assert(env_gate.auth_required(), "a set env source requires auth");
+        std::test::assert(
+            env_gate.authorized("Bearer " + env_value),
+            "the env-named credential is accepted",
+        );
+        std::test::assert(!env_gate.authorized("Bearer wrong-token"), "wrong token refused");
+        std::test::assert(!env_gate.authorized(""), "missing header refused by an env gate");
+        std::test::assert(
+            !env_gate.authorized("Bearer "),
+            "empty bearer refused by an env gate",
+        );
+        std::test::assert(
+            !env_gate.authorized("Bearer " + env_value + "-extra"),
+            "a suffixed credential is refused",
+        );
+        std::test::assert_eq_str(
+            env_gate.principal(env_value).name,
+            "operator",
+            "the env credential names the operator",
+        );
+        std::test::assert_eq_str(
+            env_gate.principal("wrong-token").name,
+            "",
+            "a refused env credential fails closed",
+        );
+    }
+
     // ── StaticUi: disabled ───────────────────────────────────────────────────
     let off = admin::StaticUi { ui_dir: "" };
     std::test::assert(!off.enabled(), "unset ui_dir is disabled");

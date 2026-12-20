@@ -665,14 +665,16 @@ locus NodeEngine {
     /// discarded). Returns how many staged parts were removed.
     ///
     /// The directory listing shifts as entries are unlinked, so each pass takes
-    /// entry 0 and the loop re-reads the count — draining the directory exactly
-    /// however many parts a session staged. The entry count is externally bounded
-    /// by the session's parts, so the drain loop acknowledges its own shape.
-    @unbounded
+    /// entry 0 and the loop re-reads the count. The drain is bounded by the proto
+    /// part cap (`mp_part_cap()`, derived from `proto::PartNumber`'s
+    /// `1..=10000` ceiling): a session holds at most one `<dir>/part-<n>` and one
+    /// crash-only `<dir>/part-<n>.tmp` per part number, so that many unlink
+    /// passes cover every entry, and the loop still exits early the moment the
+    /// directory reports empty.
     fn cleanup_parts(upload_id: String) -> Int {
         let dir = self.mp_session_dir(upload_id);
         let mut removed = 0;
-        while true {
+        for _i in 0..mp_part_cap() {
             let n = std::io::fs::list_dir_count(dir) or 0;
             if n == 0 {
                 break;
@@ -745,6 +747,22 @@ locus NodeEngine {
             auctions_won: self.auctions_won,
         };
     }
+}
+
+// ── Multipart staging cap ─────────────────────────────────────────────────────
+
+/// How many directory entries a multipart session's staging directory can ever
+/// hold, and therefore how many unlink passes `cleanup_parts` needs at most.
+///
+/// `proto::PartNumber` is ranged `1..=10000` (the S3-compatible multipart
+/// ceiling), and a session stages exactly one `<dir>/part-<n>` per part number
+/// — each with at most one `<dir>/part-<n>.tmp` crash sibling, because
+/// `stage_part` writes the `.tmp` and renames it onto the same name. Two entries
+/// per part number is the hard ceiling, so the drain loop in `cleanup_parts`
+/// takes that number of passes and exits early as soon as the directory reports
+/// empty. No `while true`: the bound is a constant, not an open horizon.
+fn mp_part_cap() -> Int {
+    return 2 * 10000;
 }
 
 // ── HTTP status helpers ───────────────────────────────────────────────────────
@@ -840,7 +858,6 @@ locus NodeHttp {
         engine: NodeEngine = NodeEngine { };
     }
 
-    @unbounded
     fn handle(req: std::http::Request) -> std::http::Response {
         let ctx = std::http::build_context(req);
         // CORS preflight for the direct-to-node transfer surface: a browser

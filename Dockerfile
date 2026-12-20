@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Depot — multi-stage image for the depot gateway and storage node.
 #
-#   builder  ubuntu:24.04 + the released Hale toolchain (v0.52.0, pinned by
+#   builder  ubuntu:24.04 + the released Hale toolchain (v0.53.0, pinned by
 #            ARG HALE_VERSION and verified against the release .sha256),
 #            fetches the manifest's git deps and builds both binaries.
 #   runtime  slim ubuntu:24.04 with the two binaries, the static UI, and a
@@ -10,7 +10,7 @@
 # Build:   docker build -t depot:dev .
 # Run:     see docker-compose.yml (gateway + node-1 + node-2 + broker profile).
 
-ARG HALE_VERSION=v0.52.0
+ARG HALE_VERSION=v0.53.0
 
 # ── builder ──────────────────────────────────────────────────────────────────
 FROM ubuntu:24.04 AS builder
