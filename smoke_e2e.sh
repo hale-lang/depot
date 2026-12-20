@@ -2166,7 +2166,7 @@ VAULT_GW_PID=""
 VAULT_LOG_TEXT=""
 
 # Release the 11g scratch files.
-rm -rf "$VAULT_DIR" "$VAULT_LOG" "$VAULT_CAT" "$DNA_OUT"
+rm -rf "${VAULT_DIR:-}" "${VAULT_LOG:-}" "${VAULT_CAT:-}" "${DNA_OUT:-}"
 VAULT_DIR=""
 VAULT_LOG=""
 VAULT_CAT=""

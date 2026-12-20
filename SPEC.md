@@ -462,10 +462,11 @@ Imports `../proto` only — no catalog, no drivers, no `main locus`. Three focus
 Imports `../proto`, `../policy`, `../catalog`, `../tickets`, `../router`, `../placement`, `../admin` — **ZERO
 `../backends` import**. Wires `DEPOT_CATALOG_FILE` (default `/tmp/depot-catalog.json`), `DEPOT_NODE_ID` (default
 `node-1`), `DEPOT_NODE_URL` (default `http://127.0.0.1:8096`), `DEPOT_NATS_URL`, `DEPOT_OPERATOR_TOKEN` (default
-`""` = standalone dev mode) and `DEPOT_UI_DIR` (default `""` = static UI disabled); the operator token's Habitat
-vault slot is read directly (`std::env::var("HALE_SECRET_OPERATOR_TOKEN")`) into `OperatorBearer.vault_cred`.
+`""` = standalone dev mode) and `DEPOT_UI_DIR` (default `""` = static UI disabled); the operator token is never bound
+as text or passed via CLI argv — `operator_credential()` selects `std::secret::Credential { env_var: "DEPOT_OPERATOR_TOKEN" }`
+when set, else `std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") }` into `OperatorBearer.vault_cred`.
 
-- `DepotFallback` (`@unbounded fn handle(req) -> std::http::Response`): `GET /healthz` ->
+- `DepotFallback` (`@bounded_by(req) fn handle(req) -> std::http::Response`): `GET /healthz` ->
   `200 application/json {"ok":true,"service":"depot"}` (always open); `GET /metrics` -> Prometheus text from
   `DepotMetrics.render(self.status_snapshot())`; the bearer-gated admin plane `GET /admin/v1/status` ->
   `AdminStatusResp`, `GET /admin/v1/nodes` -> `AdminNodesResp` (via `StorageRouter::list_nodes()`), and

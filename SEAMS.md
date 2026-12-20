@@ -212,7 +212,7 @@ MetaCache read-through, delete + `ObjectChanged` "deleted", cache hit/miss count
 
 - Local role-group bindings (`net_g` is imported from `policy/law.hl`; ALL architectural laws live in `policy/law.hl`, NOT inline here):
   `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter }`, `catalog_g`, `router_g`, `edge_g`, `no_net_g`.
-- `locus DepotFallback` with `@unbounded fn handle(req: std::http::Request) -> std::http::Response`
+- `locus DepotFallback` with `@bounded_by(req) fn handle(req: std::http::Request) -> std::http::Response`
   (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404).
 - `main locus DepotGateway`: **`claims { adopt DepotGatewayLaw; }`** (BARE; enforced across the repo by `hale check --matrix .`).
 - `params`: router, front, `bearer: std::api::NoBearer`, and

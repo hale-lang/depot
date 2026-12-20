@@ -21,7 +21,16 @@ locus SignedClient {
 }
 ```
 
-- **Sources & precedence:** `env_var` wins over `vault`. `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`$HALE_VAULT_DIR/<slot>` or `~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes). *(Note on `0.53.0`: `Credential` accepts `env_var:` and `vault:` — including Habitat `[dna.secrets.*]` slots via `vault: std::env::var("HALE_SECRET_...")` — while `Signer` currently accepts `env_var:` and `key_file:`.)*
+- **Sources & precedence (IMPORTANT GOTCHA on `0.53.0`):** `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`$HALE_VAULT_DIR/<slot>` or `~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes). **Do NOT pass both `env_var:` and `vault:` on one `Credential` if you want env→vault fallback:** `Credential::__resolved()` checks `len(self.env_var) > 0` (the parameter name, not whether the env var has a value!), so setting `env_var: "MY_TOKEN"` disables `vault:` even when `MY_TOKEN` is unset. Instead, pick one source in a helper:
+  ```hale
+  fn operator_credential() -> std::secret::Credential {
+      if len(std::env::var("DEPOT_OPERATOR_TOKEN")) > 0 {
+          return std::secret::Credential { env_var: "DEPOT_OPERATOR_TOKEN" };
+      }
+      return std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") };
+  }
+  ```
+  *(Note on `0.53.0`: `Credential` accepts `env_var:` and `vault:` — including Habitat `[dna.secrets.*]` slots via `vault: std::env::var("HALE_SECRET_...")` — while `Signer` currently accepts `env_var:` and `key_file:`.)*
 - **Prefer `std::secret::Signer` when you only need HMAC sign/verify (zero `reveal_text()` needed!):**
   - `std::secret::Signer` (`params { env_var: String; key_file: String; key: Bytes; decode: String }`) loads the key from `env_var` (or `key_file`) and exposes `.ready() -> Bool`, `.sign(Bytes) -> Bytes` (HMAC-SHA256), `.sign_512(Bytes) -> Bytes`, and `.verify(Bytes, Bytes) -> Bool` — failing closed (`ready() == false`, empty MAC, `verify == false`) when unset, without ever exposing key bytes!
   - Combine with `std::hex::encode` / `std::hex::decode` for signed presigned URLs or receipts, and test deterministically in `*_test.hl` by writing a temp file and passing `std::secret::Signer { env_var: "", key_file: tmp_key_path }`:
