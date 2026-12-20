@@ -11,6 +11,10 @@
 //     a log line (DNA secret confinement). The optional `token` param exists
 //     ONLY for unit tests and in-process construction; deployment leaves it
 //     empty.
+//   • `AdminRoles` — the `std::api::RoleSource` for the declarative admin
+//     rows: role `admin` is held by `operator` (or by everyone under
+//     `open_dev`), so `requires: [admin]` on `http::Rest` and on a `ws::Hub`
+//     binding is enforced by the transport, not by a hand-written handler.
 //   • `StaticUi` — pure path sanitization + mime mapping + file lookup for the
 //     single-origin admin UI: immutable caching under `/assets/`, SPA fallback
 //     to `index.html` for extension-less routes, `400` on traversal, `404` on
@@ -152,6 +156,35 @@ locus OperatorBearer {
     /// The message a transport pairs with `401` when `authorized` refuses.
     fn refused() -> String {
         return "missing or invalid operator bearer token";
+    }
+}
+
+/// The deployment's role source for the admin plane (`std::api::RoleSource`),
+/// the membership oracle an `http::Rest` / `ws::Hub` asks when a surface row
+/// (or a hub binding) carries `requires: [admin]`.
+///
+/// The vocabulary has exactly one role: `admin`. With `open_dev: true` (the
+/// standalone dev mode where no operator credential is configured) every
+/// caller holds it; otherwise it is held only by the principal named
+/// `operator` — the identity `OperatorBearer` resolves a matching bearer to
+/// (and which `OperatorBearer.principal` names in dev mode too). Every other
+/// role name is refused outright, so a typo'd `requires:` fails closed.
+@sealed
+locus AdminRoles {
+    params {
+        open_dev: Bool = false;
+    }
+
+    /// True when `p` holds role `r`: `admin` only, granted to every caller
+    /// under `open_dev` and to the `operator` principal otherwise.
+    fn holds(p: std::api::Principal, r: String) -> Bool {
+        if r != "admin" {
+            return false;
+        }
+        if self.open_dev {
+            return true;
+        }
+        return p.name == "operator";
     }
 }
 

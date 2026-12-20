@@ -29,13 +29,22 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
   (`node-1` unmounted / `1KiB`, `node-2` mounted / `1MiB`).
 
 **Admin plane, metrics & Habitat organism seam:**
-- **Operator admin plane + `admin/` seed (Layer 1):** three focused `@sealed` loci — `OperatorBearer` (exact
-  `Authorization: Bearer <token>` gate; standalone dev mode when no token is configured), `StaticUi` (pure static
-  file resolver with traversal rejection) and `DepotMetrics` (Prometheus text exposition).
-- **Single-origin gateway (`:8095`):** `/healthz` (always open), `/metrics` (Prometheus `text/plain; version=0.0.4`),
-  the bearer-gated `/admin/v1/status` (`AdminStatusResp`), `/admin/v1/nodes` (`AdminNodesResp`) and
-  `/admin/v1/events` (SSE `text/event-stream` via `std::http::SseWriter` + `BodyWriter`, initial `event: ready`
-  snapshot), and the static SPA UI served on the same origin.
+- **Operator admin plane + `admin/` seed (Layer 1):** four focused `@sealed` loci — `OperatorBearer` (a
+  `std::api::BearerSource`: exact `Authorization: Bearer <token>` gate, standalone dev mode when no token is
+  configured, keeping the credential in `std::secret::Credential`), `AdminRoles` (a `std::api::RoleSource` for the
+  role `admin` — the deployment answers the membership question the `requires:` rows ask), `StaticUi` (pure
+  static file resolver with traversal rejection) and `DepotMetrics` (Prometheus text exposition).
+- **Declarative admin surface:** `api DepotApi` declares `GET /admin/v1/status`, `GET /admin/v1/nodes` and
+  `GET /admin/v1/activity` as ordinary rows carrying `requires: [admin]`; the gateway's `http::Rest` names
+  `principals: OperatorBearer`, `roles: AdminRoles` and `anonymous: "public"`, so the compiler enforces the gate
+  (`403` for an anonymous caller whose `public` principal holds no `admin` role, `401` for a bad bearer, `200`
+  for an operator bearer). The one live feed is the mounted `ws::Hub` at `/admin/v1/ws`, whose
+  `proto::AdminActivity` binding carries the same `requires: [admin]`, `bound: 64`, `on_full: drop_old`. The
+  redundant `/admin/v1/events` SSE endpoint is **removed**.
+- **Single-origin gateway (`:8095`):** `/healthz` (always open) and `/metrics` (Prometheus `text/plain;
+  version=0.0.4`) plus the `StaticUi` SPA remain what `DepotFallback` serves — **only** those, with zero auth or
+  secret handles — while every `/admin/v1/*` path and every `/api/*` path is a declarative `DepotApi` row walked
+  through the `http::Rest` exposure's own `principals:` / `roles:` seams.
 - **`GatewayFront` — one edge locus:** the gateway's whole edge surface (router, operator bearer, static UI,
   metrics, `DepotFallback`) lives in a single child locus `GatewayFront`, exposed by one `api::serve` on
   `127.0.0.1:8095` (`placement { front: cooperative(pool = edge) where async_io; conn: pinned; }`) — the router is
@@ -93,11 +102,13 @@ Layer 1 (domain Σ):      tickets/      @sealed TicketSigner (HMAC-SHA256 via st
                                        ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                        PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
                                        /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
-                         admin/        @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
+                         admin/        @sealed OperatorBearer (`std::api::BearerSource`), @sealed AdminRoles
+                                       (`std::api::RoleSource`, role `admin`), @sealed StaticUi (SPA static
                                        resolver, traversal-safe), @sealed DepotMetrics (Prometheus exposition)
 Layer 2 (binaries ⊥):    gateway/      main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
-                                       fallback:, ONE `GatewayFront` edge locus, nats::NatsAdapter bindings,
-                                       pinned NatsConn, 127.0.0.1:8095)
+                                       roles:/principals:/anonymous:/hubs: + fallback:, declarative
+                                       `requires: [admin]` admin rows, ONE `GatewayFront` edge locus,
+                                       nats::NatsAdapter bindings, pinned NatsConn, 127.0.0.1:8095)
                          node/         main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
                                        NodeHttp on 127.0.0.1:8096, pinned NatsConn + NatsBidder,
                                        nats::NatsAdapter bindings — boots in ANY order)
@@ -432,17 +443,25 @@ Imports ONLY `../proto`, `../backends`, `../tickets`. Split from `node/main.hl` 
   signer fail-closed (`503`).
 
 ### 7b. `admin/` (Layer 1 — Operator Admin Surface, Static UI Resolver & Metrics)
-Imports `../proto` only — no catalog, no drivers, no `main locus`. Three focused, unit-testable `@sealed` loci:
+Imports `../proto` only — no catalog, no drivers, no `main locus`. Four focused, unit-testable `@sealed` loci
+(the two auth seams the declarative admin surface names, plus the static resolver and metrics):
 
-- **`OperatorBearer`** (`token: String = ""`, `vault_cred: std::secret::Credential = std::secret::Credential { }`):
+- **`OperatorBearer`** (`token: String = ""`, `vault_cred: std::secret::Credential = std::secret::Credential { }`,
+  a `std::api::BearerSource`):
   - `auth_required() -> Bool` — true when either the inline `DEPOT_OPERATOR_TOKEN` or the Habitat vault slot
     `HALE_SECRET_OPERATOR_TOKEN` is configured.
   - `authorized(auth_header: String) -> Bool` — dev-open when `!auth_required()`; otherwise requires an exact
     `Authorization: Bearer <token>` match (inline compare, or `vault_cred.matches(...)` so the vault-held token is
-    never revealed), failing closed on a missing, malformed or wrong header. `gateway/main.hl` answers `401`
-    `{"error":"unauthorized"}` on failure.
-  - `principal(token)` / a denial detail seam for the admin surface. Kept OUT of `edge_g`, so the
+    never revealed), failing closed on a missing, malformed or wrong header.
+  - `principal` / a denial detail seam: the `BearerSource` the `http::Rest` exposure names as `principals:` and
+    the mounted `ws::Hub` names for its upgrade. The transport's own refusal answers `401` for a bad bearer, so
+    no hand-written admin handler produces an error body. Kept OUT of `edge_g`, so the
     `edge_never_touches_secrets` law stays certified.
+- **`AdminRoles`** (a `std::api::RoleSource` — `fn holds(p: std::api::Principal, r: String) -> Bool`): the
+  membership answer behind the declarative `requires: [admin]` rows. It holds `admin` for the operator principal
+  (and dev-open when no operator token is configured); the anonymous `public` principal does not, so an
+  anonymous caller is refused `403`. Named as `roles:` on the gateway's `http::Rest` and on the mounted
+  `ws::Hub` — one role source for both transports.
 - **`StaticUi`** (`ui_dir: String = ""`): `enabled()` (`len(self.ui_dir) > 0`), pure `safe_rel_path(req_path)`
   (rejects `..`, backslashes, NUL bytes and leading/double slashes; maps `/` -> `index.html`), `mime_for(path)`
   (`.html`/`.js`/`.css`/`.json`/`.svg`/`.png`/`.woff2`/`.ico`, fallback `application/octet-stream`), and
@@ -466,34 +485,46 @@ Imports `../proto`, `../policy`, `../catalog`, `../tickets`, `../router`, `../pl
 as text or passed via CLI argv — `operator_credential()` selects `std::secret::Credential { env_var: "DEPOT_OPERATOR_TOKEN" }`
 when set, else `std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") }` into `OperatorBearer.vault_cred`.
 
-- `DepotFallback` (`@bounded_by(req) fn handle(req) -> std::http::Response`): `GET /healthz` ->
-  `200 application/json {"ok":true,"service":"depot"}` (always open); `GET /metrics` -> Prometheus text from
-  `DepotMetrics.render(self.status_snapshot())`; the bearer-gated admin plane `GET /admin/v1/status` ->
-  `AdminStatusResp`, `GET /admin/v1/nodes` -> `AdminNodesResp` (via `StorageRouter::list_nodes()`), and
-  `GET /admin/v1/events` -> `text/event-stream` (`Cache-Control: no-cache`) written through
-  `std::http::BodyWriter` + `std::http::SseWriter`, emitting an initial `event: ready` frame whose `data:` is the
-  current `AdminStatusResp` JSON, then `sse.end()`; and, for any `GET` path that is not `/api/*` or `/admin/*`,
-  the static SPA UI resolved by `StaticUi` — binary-safe (`send_fd` + `close_fd` with `takeover_raw: true`) so
-  `.woff2`/`.png` assets keep their NUL bytes. `404` otherwise.
+- `DepotFallback` (`@bounded_by(req) fn handle(req) -> std::http::Response`) serves **only** the non-RPC edge
+  routes and holds **zero** auth or secret handles (no `op_auth` param, no `unauthorized()` helper, no admin or
+  SSE branch): `GET /healthz` -> `200 application/json {"ok":true,"service":"depot"}` (always open);
+  `GET /metrics` -> Prometheus text from `DepotMetrics.render(self.router.admin_status_snapshot())`; and for any
+  `GET` path that is not `/api/*` or `/admin/*`, the static SPA UI resolved by `StaticUi` — binary-safe
+  (`send_fd` + `close_fd` with `takeover_raw: true`) so `.woff2`/`.png` assets keep their NUL bytes. `404`
+  otherwise.
+- **The admin plane is declarative:** `api DepotApi` carries three rows in addition to the `/api/*` rows —
+  `rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin]`,
+  `rpc StorageRouter::list_nodes at "GET /admin/v1/nodes" requires: [admin]` and
+  `rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin]` — and `StorageRouter`
+  carries the read-only config params `auth_required: Bool = false` / `ui_enabled: Bool = false` so the status
+  row reports the same booleans `/metrics` renders. The one live feed is the mounted `ws::Hub` at
+  `/admin/v1/ws`, whose `bindings` row `proto::AdminActivity: self.hub requires: [admin], bound: 64,
+  on_full: drop_old;` carries the same role gate. The redundant `/admin/v1/events` SSE endpoint (and
+  `std::http::SseWriter` with it) is **removed**.
 - `GatewayFront` — the gateway's whole edge surface in ONE child locus (`router`, `op_auth: OperatorBearer`,
-  `ui: StaticUi`, `metrics: DepotMetrics`, `fallback: DepotFallback`, `bearer: NoBearer`, `web: api::Exposure`),
-  exposed by a single `api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json,
-  principals: self.bearer, anonymous: "public", fallback: self.fallback }, as: "web", receivers: { StorageRouter:
-  self.router }, bound: 64, on_full: refuse)`.
+  `grants: AdminRoles`, `ui: StaticUi`, `metrics: DepotMetrics`, `fallback: DepotFallback`, `hub: ws::Hub`,
+  `web: api::Exposure`), exposed by a single
+  `api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json, principals: self.op_auth,
+  roles: self.grants, anonymous: "public", fallback: self.fallback, hubs: [("/admin/v1/ws", self.hub)] },
+  as: "web", receivers: { StorageRouter: self.router }, bound: 64, on_full: refuse)`. `anonymous: "public"`
+  replaces the old `std::api::NoBearer` — the anonymous principal simply holds no `admin` role, which is what
+  turns an anonymous admin call into a `403`.
 - Local role-group bindings (`net_g` imported from `policy/law.hl`):
   `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter, placement::Auctioneer,
-  admin::OperatorBearer, admin::StaticUi, admin::DepotMetrics }`, `catalog_g = { catalog::BucketCatalog }`,
-  `router_g = { router::StorageRouter }`, `edge_g = { admin::StaticUi }` (the static UI edge locus only —
-  `OperatorBearer` stays a domain locus so `edge_never_touches_secrets` holds),
-  `no_net_g = { catalog::BucketCatalog, tickets::TicketSigner }`.
+  admin::OperatorBearer, admin::AdminRoles, admin::StaticUi, admin::DepotMetrics }`,
+  `catalog_g = { catalog::BucketCatalog }`, `router_g = { router::StorageRouter }`,
+  `edge_g = { admin::StaticUi }` (the static UI edge locus only — `OperatorBearer` and `AdminRoles` stay domain
+  loci so `edge_never_touches_secrets` holds), `no_net_g = { catalog::BucketCatalog, tickets::TicketSigner }`.
 - `main locus DepotGateway`:
   - **`claims { adopt DepotGatewayLaw; }`** — ZERO inline claims from `policy/law.hl`, plus the two
     gateway-local count claims `bid_requested_is_node_local` / `bid_offered_is_node_local`
     (`count subscribers(...) == 0` for the node-local auction handoff topics).
-  - `params { front: GatewayFront = GatewayFront { }; conn: nats::NatsConn { ... }; }` — the edge is one
-    `GatewayFront` child locus; the pinned `NatsConn` carries the bound topics.
-  - `bindings { proto::ObjectChanged: nats::NatsAdapter { }; proto::PlacementAward: nats::NatsAdapter { }; }` —
-    over NATS (no unix socket, no boot order).
+  - `params { front: GatewayFront = GatewayFront { }; hub: ws::Hub = ws::Hub { principals:
+    self.op_auth, roles: ..., as: "hub" }; conn: nats::NatsConn { ... }; }` — the edge is one `GatewayFront`
+    child locus; the pinned `NatsConn` carries the bound topics.
+  - `bindings { proto::ObjectChanged: nats::NatsAdapter { }; proto::PlacementAward: nats::NatsAdapter { };
+    proto::AdminActivity: self.hub requires: [admin], bound: 64, on_full: drop_old; }` — over NATS (no unix
+    socket, no boot order); every bound topic carries an explicit bound, never a bare `@unbounded`.
   - `placement { front: cooperative(pool = edge) where async_io; conn: pinned; }` — ONE edge locus for the whole
     HTTP surface; the catalog loads lazily on its first public call (`ensure_loaded()`), so no blocking
     `std::io::fs::read_file` happens at birth.
@@ -565,10 +596,11 @@ replay `410`, tampered sig/params `403`, wrong size/sha256 `400`, pre-upload quo
 corrupting the catalog; `DELETE` `204` -> async blob removal on `$LOCAL_ROOT` with `/node/stats`
 `delete_events >= 1`; gateway restart reloading the catalog with fresh working download URLs; the placement auction
 contract (mount routing, headroom routing, hold release, failover to `node-1`); and the admin-plane
-contract (bearer-gated `/admin/v1/status`, `/admin/v1/nodes`, SSE `/admin/v1/events` with `event: ready`,
-unauthenticated Prometheus `/metrics`, and the single-origin static SPA UI: `/` and SPA fallback as
-`text/html` `no-cache`, `/assets/*` immutable and byte-exact including embedded NULs, `404` on a missing asset,
-`400` on path traversal).
+contract (the declarative `requires: [admin]` rows `/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/activity`
+answering `403` anonymously, `401` to a wrong bearer and `200` to the operator bearer; the mounted `ws::Hub` at
+`/admin/v1/ws` as the one live feed; unauthenticated Prometheus `/metrics`; and the single-origin static SPA UI:
+`/` and SPA fallback as `text/html` `no-cache`, `/assets/*` immutable and byte-exact including embedded NULs,
+`404` on a missing asset, `400` on path traversal).
 
 ---
 

@@ -22,6 +22,15 @@ import "../catalog" as catalog;
 import "../tickets" as tickets;
 import "../placement" as placement;
 
+// ── The admin role (declarative `requires:` vocabulary) ──────────────────────
+
+/// The operator role of the admin plane: declared once here (the seed that owns
+/// the `DepotApi` rows) and named by every row and hub binding that carries
+/// `requires: [admin]`. `http::Rest` and a mounted `ws::Hub` ask the
+/// deployment's `RoleSource` (`admin::AdminRoles`) — the transport refuses an
+/// anonymous or non-operator caller; no handler hand-rolls the check.
+role admin;
+
 // ── Idempotency record: an LRU entry must be indexed by a String field ────────
 
 type SeenPut {
@@ -165,6 +174,12 @@ locus StorageRouter {
         node_id: String = "node-1";
         node_url: String = "http://127.0.0.1:8096";
         ticket_ttl: Duration = 300s;
+        /// Gateway-level flags reported in the `GET /admin/v1/status` snapshot:
+        /// whether an operator bearer credential is configured (auth enforced)
+        /// and whether a static admin UI directory is served. The serving
+        /// gateway injects both; the defaults are a broker-less dev router.
+        auth_required: Bool = false;
+        ui_enabled: Bool = false;
         // Observability for the cache-law tests (hit/invalidation behaviour).
         cache_hits: proto::ItemCount = 0;
         cache_misses: proto::ItemCount = 0;
@@ -397,7 +412,17 @@ locus StorageRouter {
         proto::AdminActivity <- activity_copy(entry);
     }
 
-    /// Snapshot of the bounded recent-activity ring for `GET /admin/v1/activity`:
+    /// Dashboard summary for the declarative `GET /admin/v1/status` row of
+    /// `DepotApi` (`requires: [admin]`): the gateway's own `auth_required` /
+    /// `ui_enabled` configuration answers the two gateway-level flags. The
+    /// zero-arg form exists because an `api` row carries no arguments; the
+    /// `(Bool, Bool)` overload below stays the pure seam for unit tests.
+    fn admin_status_snapshot() -> proto::AdminStatusResp {
+        return self.admin_status(self.auth_required, self.ui_enabled);
+    }
+
+    /// Snapshot of the bounded recent-activity ring for the declarative
+    /// `GET /admin/v1/activity` row:
     /// the ring's entries in FIFO (oldest-first) order plus the lifetime total of
     /// mutations recorded so far. A `@form(ring_buffer)` has no iteration, so the
     /// ring is drained into a local bounded list (copying each entry through the
@@ -418,7 +443,8 @@ locus StorageRouter {
         return out;
     }
 
-    /// Snapshot of the bounded node directory for `GET /admin/v1/nodes`: every
+    /// Snapshot of the bounded node directory for the declarative
+    /// `GET /admin/v1/nodes` row of `DepotApi` (`requires: [admin]`): every
     /// remembered `(node_id, transfer_url, last_seen)` plus the live total.
     @bounded_by(directory)
     fn list_nodes() -> proto::AdminNodesResp {
@@ -431,7 +457,8 @@ locus StorageRouter {
         return out;
     }
 
-    /// Dashboard summary for `GET /admin/v1/status`: catalog totals, the
+    /// Dashboard summary for `GET /admin/v1/status` (the test seam; the served
+    /// row is `admin_status_snapshot`): catalog totals, the
     /// ticket/commit/auction counters, the live node count and the two
     /// gateway-level flags (whether a bearer token is required and whether a
     /// static admin UI is served).
@@ -1030,6 +1057,10 @@ locus StorageRouter {
 
 // ── Declarative external surface (served by the gateway over http::Rest) ──────
 
+/// Depot's declarative external surface. The object plane is served anonymously
+/// (`anonymous: "public"`); the three admin rows carry `requires: [admin]`, so
+/// the transport asks the deployment's `RoleSource` (`admin::AdminRoles`) and
+/// refuses a caller that does not hold it — no handler hand-rolls the gate.
 api DepotApi {
     rpc StorageRouter::stats at "GET /api/stats";
     rpc StorageRouter::list_buckets at "GET /api/buckets";
@@ -1042,6 +1073,15 @@ api DepotApi {
     rpc StorageRouter::commit_upload at "POST /api/commits";
     rpc StorageRouter::get_object at "GET /api/objects/{bucket}/{key}";
     rpc StorageRouter::delete_object at "DELETE /api/objects/{bucket}/{key}" status: 204;
+    /// The operator dashboard snapshot: catalog totals, counters and the two
+    /// gateway-level flags. Held by the `admin` role only.
+    rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin];
+    /// The node directory the control plane has heard from. Held by the `admin`
+    /// role only.
+    rpc StorageRouter::list_nodes at "GET /admin/v1/nodes" requires: [admin];
+    /// The bounded recent-activity ring (newest 64 mutations) plus the lifetime
+    /// total. Held by the `admin` role only.
+    rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin];
     rpc StorageRouter::create_multipart at "POST /api/multipart" status: 201;
     rpc StorageRouter::sign_multipart_part at "POST /api/multipart/{upload_id}/parts";
     rpc StorageRouter::complete_multipart at "POST /api/multipart/{upload_id}/complete";

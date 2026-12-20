@@ -5,11 +5,20 @@
 // text. Zero inline event handlers — every listener is bound here, so the page
 // loads under a strict `script-src 'self'` CSP with no 'unsafe-inline'.
 //
-// Admin-plane auth: the gateway's `/admin/v1/*` and the mounted `ws::Hub` at
-// `/admin/v1/ws` are fail-closed behind `OperatorBearer`. The token is held in
-// sessionStorage. `/api/*` is served through `std::api::NoBearer`, which
-// REFUSES a bearer header ("the program names no bearer source"), so auth is
-// sent ONLY on `/admin/v1/*` paths and on the ws URL.
+// Admin-plane auth: the gateway's edge `http::Rest` names `OperatorBearer` as
+// its `principals` and `AdminRoles` as its `roles` source, and the three
+// `/admin/v1/{status,nodes,activity}` rows are declarative `DepotApi` rows
+// carrying `requires: [admin]` — the same role gate the mounted `ws::Hub` at
+// `/admin/v1/ws` names on its `AdminActivity` binding. The refusal policy is
+// the compiler's, not this file's: a caller with no bearer is refused `403`
+// (the anonymous `public` principal does not hold `admin`) and a wrong or
+// stale bearer is refused `401` (`OperatorBearer` rejects it); either one
+// clears the stored token and re-opens the operator bearer prompt.
+//
+// The token is held in sessionStorage and attached only on `/admin/v1/*` paths
+// and on the ws URL. The `/api/*` rows declare no `requires:` and are reached
+// under `anonymous: "public"`, so the console sends the bearer only where the
+// admin plane asks for it.
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -71,7 +80,8 @@ const auth = {
     else sessionStorage.removeItem(TOKEN_KEY);
   },
 
-  // The header the admin plane wants. `/api/*` is NoBearer and rejects it.
+  // The header the admin plane wants: `OperatorBearer` reads the token from
+  // `Authorization: Bearer …`, and `AdminRoles` checks it holds `admin`.
   adminHeaders(extra) {
     const h = Object.assign({}, extra || {});
     if (this.token) h['Authorization'] = 'Bearer ' + this.token;
@@ -110,6 +120,17 @@ const auth = {
 
 // ── HTTP: one place that knows which paths carry a bearer ───────────────────
 
+// A refused admin-plane call. The declarative `requires: [admin]` gate refuses
+// anonymously with `403` (the `public` principal holds no `admin` role) and
+// refuses a bad or stale bearer with `401` (`OperatorBearer` rejects it), so
+// BOTH statuses mean the same thing to the console: the stored token is not
+// good enough — clear it and re-open the operator bearer prompt.
+const AUTH_REFUSAL_STATUSES = [401, 403];
+
+function isAuthRefusal(status) {
+  return AUTH_REFUSAL_STATUSES.includes(status);
+}
+
 async function api(path, opts) {
   const options = Object.assign({ method: 'GET' }, opts || {});
   const isAdmin = path.startsWith('/admin/v1/');
@@ -120,11 +141,11 @@ async function api(path, opts) {
   }
   options.headers = headers;
   const resp = await fetch(path, options);
-  if (resp.status === 401 && isAdmin) {
+  if (isAdmin && isAuthRefusal(resp.status)) {
     auth.set('');
     auth.render();
     auth.showPrompt();
-    throw new Error('unauthorized');
+    throw new Error(resp.status === 403 ? 'forbidden (admin role required)' : 'unauthorized');
   }
   return resp;
 }
@@ -244,8 +265,12 @@ const live = {
         return;
       }
       if (msg.type === 'refusal') {
+        // The hub's `AdminActivity` binding carries `requires: [admin]`, so a
+        // refusal is either an unauthenticated bearer (`unauthenticated`) or a
+        // principal that does not hold `admin` (`forbidden`): both clear the
+        // stored token and re-open the operator bearer prompt.
         const kind = msg.refusal && msg.refusal.kind;
-        if (kind === 'unauthenticated') {
+        if (kind === 'unauthenticated' || kind === 'forbidden') {
           auth.set('');
           auth.render();
           auth.showPrompt();
@@ -947,19 +972,19 @@ async function render() {
 }
 
 async function detectAuthMode() {
-  // Standalone-dev auto-detect: the gateway answers 401 on `/admin/v1/status`
-  // whenever a token is configured and the one presented is missing/wrong, so a
-  // 200 with `auth_required: false` is the only signal that the plane is open.
-  // A 401 clears the stale token and re-opens the prompt (fail-closed).
+  // Standalone-dev auto-detect: `/admin/v1/status` is a declarative `DepotApi`
+  // row carrying `requires: [admin]`. With no operator token configured the
+  // roles source runs dev-open (`open_dev`), so an anonymous caller is admitted
+  // under the `public` principal and the body reports `auth_required: false` —
+  // the only signal that the plane is open.
+  //
+  // With a token configured, the row refuses anonymously with `403` (the
+  // `public` principal does not hold `admin`) and refuses a wrong or stale
+  // bearer with `401` (`OperatorBearer` rejects it). `api()` clears the stored
+  // token and re-opens the prompt for BOTH statuses (fail-closed), so the one
+  // place that knows how a refusal is answered is `api()`.
   try {
-    const r = await fetch('/admin/v1/status', { headers: auth.adminHeaders() });
-    if (r.status === 401) {
-      auth.set('');
-      auth.required = true;
-      auth.render();
-      auth.showPrompt();
-      return;
-    }
+    const r = await api('/admin/v1/status');
     const s = await r.json();
     auth.required = !!s.auth_required;
     auth.render();

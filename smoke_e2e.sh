@@ -22,9 +22,12 @@
 #   • stopping node-2 fails over cleanly to node-1 (:8096) for a small upload
 #
 # PLUS the v2.2 admin-plane contract:
-#   • authenticated admin plane: /admin/v1/status and /admin/v1/nodes answer
-#     401 anonymously (and with a wrong token), 200 with the operator token
-#   • SSE /admin/v1/events (text/event-stream) emits `event: ready` on connect
+#   • declarative admin plane: /admin/v1/status, /admin/v1/nodes and
+#     /admin/v1/activity are DepotApi rows carrying `requires: [admin]`,
+#     enforced by the exposure's `principals:` (OperatorBearer) and `roles:`
+#     (AdminRoles) — so an anonymous caller is refused 403 (the `public`
+#     principal holds no `admin` role), a wrong bearer is 401, and the operator
+#     bearer is 200. No handler hand-rolls the gate.
 #   • unauthenticated Prometheus /metrics (depot_buckets, depot_objects,
 #     depot_auctions_run, depot_known_nodes)
 #   • single-origin static SPA UI (index.html shell, /assets/* immutable
@@ -48,7 +51,8 @@
 #     kind "unauthenticated", the operator token subscribes to
 #     AdminActivity, and a live bucket create + object
 #     put on :8095 push event frames over the open socket
-#   • SSE /admin/v1/events emits both `event: ready` and `event: activity`
+#   • the LIVE feed is that mounted ws::Hub only: the redundant
+#     /admin/v1/events SSE endpoint is removed (404, no text/event-stream)
 #   • the node answers an OPTIONS preflight with 204 + Access-Control-*
 #     allow headers, so browser uploads/downloads go straight at the node
 #   • the real console is served with DEPOT_UI_DIR=./ui (index, SPA route,
@@ -384,6 +388,24 @@ check "stats default_node_url (fallback node)" "\"default_node_url\":\"$GW_NODE_
 check "stats tickets_minted starts 0" '"tickets_minted":0' "$BODY"
 check "stats commits_recorded starts 0" '"commits_recorded":0' "$BODY"
 check "stats auctions_run starts 0" '"auctions_run":0' "$BODY"
+
+# The object plane is served anonymously (`anonymous: "public"` on the
+# exposure) and its rows carry no `requires:`, so an `Authorization` header is
+# never REQUIRED there — and when one IS presented the transport still resolves
+# it: a valid operator bearer yields the same 200 snapshot (it is not refused),
+# while an unresolvable bearer is refused 401 by the bearer source itself (the
+# transport never ignores an `Authorization` header).
+auth_get() {
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -H "$1" "$BASE/api/stats" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+auth_get "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /api/stats with an operator Authorization header -> 200" 200
+check "stats with a valid operator bearer still answers the snapshot" '"buckets":0' "$BODY"
+auth_get "Authorization: Bearer definitely-not-the-token"
+expect_code "GET /api/stats with an unknown bearer -> 401 (bearer source refuses it)" 401
+check "unknown bearer refusal names the operator bearer" 'operator bearer token' "$BODY"
 
 # ── 3. Bucket CRUD ──────────────────────────────────────────────────────────
 http POST /api/buckets '{"name":"docs"}'
@@ -869,7 +891,8 @@ check "node-1 reservation released after failover commit" '"reserved_bytes":0' "
 check "node-1 active_reservations 0 after failover commit" '"active_reservations":0' "$BODY"
 check "node-1 used_bytes tracks the failover object" "\"used_bytes\":$FO_LEN" "$BODY"
 
-# ── 11b. v2.2 Admin plane, SSE events, Prometheus /metrics, static UI ───────
+# ── 11b. v2.2 Declarative admin plane (requires: [admin]), Prometheus ───────
+# /metrics, static UI — no /admin/v1/events SSE endpoint survives.
 # admin_get <curl-args...> -> sets CODE (and fills TMP_HDR / TMP_BODY)
 admin_get() {
   CODE=$(curl -s -m 10 -D "$TMP_HDR" -o "$TMP_BODY" -w '%{http_code}' "$@" 2>/dev/null)
@@ -879,9 +902,18 @@ hdr_has() { grep -qi -- "$1" "$TMP_HDR" 2>/dev/null; }
 # body_has <needle> — literal body presence in TMP_BODY
 body_has() { grep -qF -- "$1" "$TMP_BODY" 2>/dev/null; }
 
-# 11b-1. Admin plane is authenticated: no token / wrong token are refused.
+# 11b-1. Admin plane is a declarative `DepotApi` row with `requires: [admin]`,
+# enforced by the exposure's `principals:` (OperatorBearer) and `roles:`
+# (AdminRoles): an anonymous caller arrives as the `public` principal, which
+# holds no `admin` role, so the transport refuses it 403; a wrong bearer is
+# refused 401 by OperatorBearer; the operator bearer is 200.
 admin_get "$BASE/admin/v1/status"
-expect_code "GET /admin/v1/status without auth -> 401" 401
+expect_code "GET /admin/v1/status anonymous (no admin role) -> 403" 403
+if body_has '"requires":["admin"]'; then
+  ok "anonymous status refusal names the admin role requirement"
+else
+  bad "anonymous status refusal missing requires:[admin]"
+fi
 admin_get -H "Authorization: Bearer wrong-token" "$BASE/admin/v1/status"
 expect_code "GET /admin/v1/status with wrong token -> 401" 401
 admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/status"
@@ -907,9 +939,11 @@ else
   bad "admin status missing known_nodes"
 fi
 
-# 11b-2. Admin node roster (authenticated only).
+# 11b-2. Admin node roster (declarative `requires: [admin]` row).
 admin_get "$BASE/admin/v1/nodes"
-expect_code "GET /admin/v1/nodes without auth -> 401" 401
+expect_code "GET /admin/v1/nodes anonymous (no admin role) -> 403" 403
+admin_get -H "Authorization: Bearer wrong-token" "$BASE/admin/v1/nodes"
+expect_code "GET /admin/v1/nodes with wrong token -> 401" 401
 admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/nodes"
 expect_code "GET /admin/v1/nodes with operator token -> 200" 200
 if body_has '"nodes":['; then
@@ -928,30 +962,15 @@ else
   bad "admin nodes missing last_seen"
 fi
 
-# 11b-3. SSE stream: authenticated only, emits `event: ready` on connect.
+# 11b-3. The redundant /admin/v1/events SSE endpoint is REMOVED: no DepotApi
+# row claims it, so it is 404 (the mounted ws::Hub at /admin/v1/ws is the one
+# live feed), and the SSE content type appears on nothing.
 admin_get "$BASE/admin/v1/events"
-expect_code "GET /admin/v1/events without auth -> 401" 401
-admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/events"
-expect_code "GET /admin/v1/events with operator token -> 200" 200
+expect_code "GET /admin/v1/events (removed SSE endpoint) -> 404" 404
 if hdr_has 'text/event-stream'; then
-  ok "SSE /admin/v1/events advertises text/event-stream"
+  bad "GET /admin/v1/events still advertises text/event-stream"
 else
-  bad "SSE /admin/v1/events missing text/event-stream header"
-fi
-if body_has 'event: ready'; then
-  ok "SSE /admin/v1/events emits event: ready"
-else
-  bad "SSE /admin/v1/events missing event: ready"
-fi
-if body_has 'data: {'; then
-  ok "SSE /admin/v1/events carries a JSON data frame"
-else
-  bad "SSE /admin/v1/events missing JSON data frame"
-fi
-if body_has '"auth_required":true'; then
-  ok "SSE ready frame reports auth_required:true"
-else
-  bad "SSE ready frame missing auth_required:true"
+  ok "GET /admin/v1/events advertises no text/event-stream (SSE is gone)"
 fi
 
 # 11b-4. Prometheus /metrics is unauthenticated (scrapers need no bearer).
@@ -1169,9 +1188,11 @@ else
   bad "suffix 206 slice bytes=-4 bytes differ from JKL!"
 fi
 
-# 11c-7. Gateway activity ring is bearer-gated and records what this run did.
+# 11c-7. Gateway activity ring is a declarative `requires: [admin]` row (403
+# for the anonymous `public` principal, 401 for a bad bearer, 200 for the
+# operator bearer) and records what this run did.
 http GET /admin/v1/activity
-expect_code "GET /admin/v1/activity without auth -> 401" 401
+expect_code "GET /admin/v1/activity anonymous (no admin role) -> 403" 403
 admin_get -H "Authorization: Bearer wrong-token" "$BASE/admin/v1/activity"
 expect_code "GET /admin/v1/activity with wrong token -> 401" 401
 admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/activity"
@@ -1422,25 +1443,19 @@ expect_code "POST complete on an aborted session -> 404" 404
 # a browser CORS preflight; and the real `ui/` console must be served by the
 # gateway's `DEPOT_UI_DIR=./ui` static fallback.
 
-# 11e-1. SSE /admin/v1/events carries BOTH the ready snapshot and the activity
-# ring (the console bootstraps from one connection).
-admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/events"
-expect_code "SSE /admin/v1/events with operator token -> 200" 200
-if body_has 'event: ready'; then
-  ok "SSE /admin/v1/events emits event: ready"
-else
-  bad "SSE /admin/v1/events missing event: ready"
-fi
-if body_has 'event: activity'; then
-  ok "SSE /admin/v1/events emits event: activity"
-else
-  bad "SSE /admin/v1/events missing event: activity"
-fi
+# 11e-1. The one live feed is the mounted `ws::Hub` at `/admin/v1/ws` (bound to
+# `proto::AdminActivity` with `requires: [admin]`); the redundant
+# `/admin/v1/events` SSE endpoint no longer exists. The activity ring the old
+# SSE frame carried is now the declarative `GET /admin/v1/activity` row.
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/activity"
+expect_code "GET /admin/v1/activity with operator token -> 200" 200
 if body_has '"entries":['; then
-  ok "SSE activity frame carries the AdminActivityResp entries ring"
+  ok "admin activity row carries the AdminActivityResp entries ring"
 else
-  bad "SSE activity frame missing entries ring"
+  bad "admin activity row missing entries ring"
 fi
+admin_get "$BASE/admin/v1/events"
+expect_code "GET /admin/v1/events removed (no SSE) -> 404" 404
 
 # 11e-2. Node CORS preflight: the browser probes OPTIONS before a cross-origin
 # PUT with Range/Authorization, and the node must answer 204 + allow headers.
@@ -2094,7 +2109,9 @@ fi
 # 11g-3. Live Habitat local-vault bearer: boot the gateway with DEPOT_OPERATOR_TOKEN
 # UNSET plus a temp HALE_VAULT_DIR holding the operator token in the vault slot
 # named by HALE_SECRET_OPERATOR_TOKEN. The @sealed gate must resolve that slot:
-# 401 with no bearer, 200 auth_required:true with the vault bearer, 401 wrong.
+# 403 with no bearer (the anonymous `public` principal holds no `admin` role),
+# 200 auth_required:true with the vault bearer, 401 wrong (OperatorBearer
+# refuses the bearer itself).
 VAULT_GW_BIND="127.0.0.1:18097"
 VAULT_GW_BASE="http://$VAULT_GW_BIND"
 VAULT_SLOT="operator-token"
@@ -2144,7 +2161,7 @@ vault_gw_http() {
 }
 
 vault_gw_http GET /admin/v1/status
-expect_code "vault gateway: GET /admin/v1/status without bearer -> 401" 401
+expect_code "vault gateway: GET /admin/v1/status without bearer -> 403" 403
 
 vault_gw_http GET /admin/v1/status -H "Authorization: Bearer $VAULT_BEARER"
 expect_code "vault gateway: GET /admin/v1/status with the vault bearer -> 200" 200

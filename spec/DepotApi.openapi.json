@@ -2,10 +2,10 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DepotApi surface",
-    "version": "fnv1a64:4a1679c52c4e6e13",
-    "description": "The surface DepotApi over HTTP (spec/api.md § Outcomes): POST /call/<member> for a row that declares no route, the declared METHOD /path (http::Rest) for one that does, the body by the JSON codec. requires is checked against this exposure's role source at the serve site, before a request is queued: a boundary check, never a proof over the program's internal call paths; a request accepted runs to completion: a timeout or a lost connection does not mean it did not run, and ending the wait never rolls it back.",
+    "version": "fnv1a64:760837d69c87f03d",
+    "description": "Depot's declarative external surface. The object plane is served anonymously\n(`anonymous: \"public\"`); the three admin rows carry `requires: [admin]`, so\nthe transport asks the deployment's `RoleSource` (`admin::AdminRoles`) and\nrefuses a caller that does not hold it — no handler hand-rolls the gate.\n\nThe surface DepotApi over HTTP (spec/api.md § Outcomes): POST /call/<member> for a row that declares no route, the declared METHOD /path (http::Rest) for one that does, the body by the JSON codec. requires is checked against this exposure's role source at the serve site, before a request is queued: a boundary check, never a proof over the program's internal call paths; a request accepted runs to completion: a timeout or a lost connection does not mean it did not run, and ending the wait never rolls it back.",
     "x-hale-surface": "DepotApi",
-    "x-hale-digest": "fnv1a64:4a1679c52c4e6e13"
+    "x-hale-digest": "fnv1a64:760837d69c87f03d"
   },
   "servers": [
     {
@@ -34,7 +34,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -396,6 +396,124 @@
         "x-hale-requires": []
       }
     },
+    "/admin/v1/status": {
+      "get": {
+        "operationId": "StorageRouter::admin_status_snapshot",
+        "summary": "The operator dashboard snapshot: catalog totals, counters and the two",
+        "description": "gateway-level flags. Held by the `admin` role only.\n\nRequires admin under the exposure's role source; the server still authorizes every request.",
+        "parameters": [
+          {
+            "name": "Hale-Surface-Digest",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "fnv1a64:760837d69c87f03d"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "result: the handler returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminStatusResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "refusal: malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "refusal: unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "refusal: unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no route serves the path (refusal: not_found)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "the path takes other methods, named in Allow (refusal: method_not_allowed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "refusal: digest_mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "refusal: full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "refusal: shutting_down, unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "x-hale-requires": [
+          "admin"
+        ]
+      }
+    },
     "/api/commits": {
       "post": {
         "operationId": "StorageRouter::commit_upload",
@@ -408,7 +526,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -800,7 +918,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -1184,7 +1302,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -1566,7 +1684,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -1682,7 +1800,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -2074,7 +2192,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -2454,7 +2572,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -2834,7 +2952,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -3234,7 +3352,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -3622,7 +3740,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -3984,6 +4102,124 @@
         "x-hale-requires": []
       }
     },
+    "/admin/v1/nodes": {
+      "get": {
+        "operationId": "StorageRouter::list_nodes",
+        "summary": "The node directory the control plane has heard from. Held by the `admin`",
+        "description": "role only.\n\nRequires admin under the exposure's role source; the server still authorizes every request.",
+        "parameters": [
+          {
+            "name": "Hale-Surface-Digest",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "fnv1a64:760837d69c87f03d"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "result: the handler returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminNodesResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "refusal: malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "refusal: unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "refusal: unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no route serves the path (refusal: not_found)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "the path takes other methods, named in Allow (refusal: method_not_allowed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "refusal: digest_mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "refusal: full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "refusal: shutting_down, unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "x-hale-requires": [
+          "admin"
+        ]
+      }
+    },
     "/api/buckets/{name}/objects": {
       "get": {
         "operationId": "StorageRouter::list_objects",
@@ -4004,7 +4240,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -4108,6 +4344,124 @@
         "x-hale-requires": []
       }
     },
+    "/admin/v1/activity": {
+      "get": {
+        "operationId": "StorageRouter::recent_activity",
+        "summary": "The bounded recent-activity ring (newest 64 mutations) plus the lifetime",
+        "description": "total. Held by the `admin` role only.\n\nRequires admin under the exposure's role source; the server still authorizes every request.",
+        "parameters": [
+          {
+            "name": "Hale-Surface-Digest",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "fnv1a64:760837d69c87f03d"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "result: the handler returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminActivityResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "refusal: malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "refusal: unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "refusal: unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "no route serves the path (refusal: not_found)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "the path takes other methods, named in Allow (refusal: method_not_allowed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "refusal: digest_mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "refusal: full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "refusal: shutting_down, unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/hale.Refusal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "x-hale-requires": [
+          "admin"
+        ]
+      }
+    },
     "/api/uploads": {
       "post": {
         "operationId": "StorageRouter::request_upload",
@@ -4120,7 +4474,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -4512,7 +4866,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -4896,7 +5250,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "const": "fnv1a64:4a1679c52c4e6e13"
+              "const": "fnv1a64:760837d69c87f03d"
             }
           }
         ],
@@ -5003,6 +5357,178 @@
   },
   "components": {
     "schemas": {
+      "ActivityEntry": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "x-hale-type": "Time"
+          }
+        },
+        "required": [
+          "seq",
+          "kind",
+          "bucket",
+          "key",
+          "node_id",
+          "size",
+          "at"
+        ],
+        "description": "One recent control-plane mutation as the operator admin plane records it:\na monotonic sequence number, the mutation kind (`put` / `deleted` /\n`bucket_created` / `bucket_deleted`), the bucket and key it touched, the\nstorage node involved, the object's byte size, and when it happened."
+      },
+      "AdminActivityResp": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActivityEntry"
+            },
+            "maxItems": 64
+          },
+          "total": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "description": "`GET /admin/v1/activity`: the bounded recent-activity ring snapshot plus the\ntotal number of mutations recorded so far."
+      },
+      "AdminNodeInfo": {
+        "type": "object",
+        "properties": {
+          "node_id": {
+            "type": "string"
+          },
+          "transfer_url": {
+            "type": "string"
+          },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time",
+            "x-hale-type": "Time"
+          }
+        },
+        "required": [
+          "node_id",
+          "transfer_url",
+          "last_seen"
+        ],
+        "description": "One live storage node as the operator admin plane sees it: its id, the\ntransfer base URL it bid with, and when the directory last heard from it."
+      },
+      "AdminNodesResp": {
+        "type": "object",
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminNodeInfo"
+            },
+            "maxItems": 64
+          },
+          "total": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "description": "`GET /admin/v1/nodes`: the bounded node directory snapshot plus its total."
+      },
+      "AdminStatusResp": {
+        "type": "object",
+        "properties": {
+          "service": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "buckets": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "objects": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "total_bytes": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "tickets_minted": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "commits_recorded": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "auctions_run": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "known_nodes": {
+            "type": "integer",
+            "x-hale-type": "ItemCount",
+            "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+          },
+          "auth_required": {
+            "type": "boolean"
+          },
+          "ui_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "buckets",
+          "objects",
+          "total_bytes",
+          "tickets_minted",
+          "commits_recorded",
+          "auctions_run",
+          "known_nodes",
+          "auth_required",
+          "ui_enabled"
+        ],
+        "description": "`GET /admin/v1/status`: the operator dashboard summary — catalog totals,\nticket/commit/auction counters, the live node count, and whether this\ngateway requires a bearer token and serves a static admin UI."
+      },
       "BucketConfig": {
         "type": "object",
         "properties": {

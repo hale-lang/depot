@@ -4,7 +4,7 @@
   "surfaces": [
     {
       "name": "DepotApi",
-      "digest": "fnv1a64:4a1679c52c4e6e13",
+      "digest": "fnv1a64:760837d69c87f03d",
       "members": [
         {
           "name": "StorageRouter::abort_multipart",
@@ -98,6 +98,19 @@
           },
           "requires": [],
           "description": "Mint a one-time HMAC-signed DELETE URL that asks the node to purge the\nstaged parts: `<node_url>/mp/<upload_id>?ticket_id=&backend=&node_id=&exp=&sig=`.\nThe session is dropped from the table either way — an aborted session\ncan no longer mint part or complete tickets."
+        },
+        {
+          "name": "StorageRouter::admin_status_snapshot",
+          "digest": "fnv1a64:3dc3f1b53847a3b2",
+          "request": null,
+          "response": {
+            "$ref": "#/schemas/AdminStatusResp"
+          },
+          "error": null,
+          "requires": [
+            "admin"
+          ],
+          "description": "The operator dashboard snapshot: catalog totals, counters and the two\ngateway-level flags. Held by the `admin` role only."
         },
         {
           "name": "StorageRouter::commit_upload",
@@ -852,6 +865,19 @@
           "requires": []
         },
         {
+          "name": "StorageRouter::list_nodes",
+          "digest": "fnv1a64:7ce5547c9aab89cf",
+          "request": null,
+          "response": {
+            "$ref": "#/schemas/AdminNodesResp"
+          },
+          "error": null,
+          "requires": [
+            "admin"
+          ],
+          "description": "The node directory the control plane has heard from. Held by the `admin`\nrole only."
+        },
+        {
           "name": "StorageRouter::list_objects",
           "digest": "fnv1a64:307553befbe43f04",
           "request": {
@@ -955,6 +981,19 @@
             }
           },
           "requires": []
+        },
+        {
+          "name": "StorageRouter::recent_activity",
+          "digest": "fnv1a64:c537e5ff33946195",
+          "request": null,
+          "response": {
+            "$ref": "#/schemas/AdminActivityResp"
+          },
+          "error": null,
+          "requires": [
+            "admin"
+          ],
+          "description": "The bounded recent-activity ring (newest 64 mutations) plus the lifetime\ntotal. Held by the `admin` role only."
         },
         {
           "name": "StorageRouter::request_upload",
@@ -1154,26 +1193,28 @@
           "error": null,
           "requires": []
         }
-      ]
+      ],
+      "description": "Depot's declarative external surface. The object plane is served anonymously\n(`anonymous: \"public\"`); the three admin rows carry `requires: [admin]`, so\nthe transport asks the deployment's `RoleSource` (`admin::AdminRoles`) and\nrefuses a caller that does not hold it — no handler hand-rolls the gate."
     }
   ],
   "exposures": [
     {
-      "exposure": "DepotApi@fnv1a64:4a1679c52c4e6e13/web",
+      "exposure": "DepotApi@fnv1a64:760837d69c87f03d/web",
       "name": "web",
       "surface": "DepotApi",
-      "digest": "fnv1a64:4a1679c52c4e6e13",
+      "digest": "fnv1a64:760837d69c87f03d",
       "listener": {
         "transport": "http",
         "address": ""
       },
       "codec": "json",
       "principals": {
-        "source": "self.bearer",
-        "type": "std::api::NoBearer"
+        "source": "self.op_auth",
+        "type": "OperatorBearer"
       },
       "roles": {
-        "source": "none"
+        "source": "self.grants",
+        "type": "AdminRoles"
       },
       "receivers": [
         {
@@ -1193,9 +1234,9 @@
   ],
   "hubs": [
     {
-      "exposure": "hub@fnv1a64:40383a081e2c7486/hub",
+      "exposure": "hub@fnv1a64:0f8ec2bb325edcaa/hub",
       "name": "hub",
-      "digest": "fnv1a64:40383a081e2c7486",
+      "digest": "fnv1a64:0f8ec2bb325edcaa",
       "instance": "self.hub",
       "listener": {
         "transport": "ws",
@@ -1207,7 +1248,8 @@
         "type": "OperatorBearer"
       },
       "roles": {
-        "source": "none"
+        "source": "literal",
+        "type": "AdminRoles"
       },
       "streams": [
         {
@@ -1222,7 +1264,9 @@
           "on_full": "drop_old",
           "loss": "at most once per admitted subscriber, in publish order; drop_old sheds the oldest undelivered frame, and seq counts every event offered to the subscription, so a gap in seq is the frames shed; a subscription invalidated by expiry or revocation loses what it had buffered",
           "replay": false,
-          "requires": []
+          "requires": [
+            "admin"
+          ]
         }
       ]
     }
@@ -1270,6 +1314,135 @@
         "at"
       ],
       "description": "One recent control-plane mutation as the operator admin plane records it:\na monotonic sequence number, the mutation kind (`put` / `deleted` /\n`bucket_created` / `bucket_deleted`), the bucket and key it touched, the\nstorage node involved, the object's byte size, and when it happened."
+    },
+    "AdminActivityResp": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/schemas/ActivityEntry"
+          },
+          "maxItems": 64
+        },
+        "total": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        }
+      },
+      "required": [
+        "total"
+      ],
+      "description": "`GET /admin/v1/activity`: the bounded recent-activity ring snapshot plus the\ntotal number of mutations recorded so far."
+    },
+    "AdminNodeInfo": {
+      "type": "object",
+      "properties": {
+        "node_id": {
+          "type": "string"
+        },
+        "transfer_url": {
+          "type": "string"
+        },
+        "last_seen": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "node_id",
+        "transfer_url",
+        "last_seen"
+      ],
+      "description": "One live storage node as the operator admin plane sees it: its id, the\ntransfer base URL it bid with, and when the directory last heard from it."
+    },
+    "AdminNodesResp": {
+      "type": "object",
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/schemas/AdminNodeInfo"
+          },
+          "maxItems": 64
+        },
+        "total": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        }
+      },
+      "required": [
+        "total"
+      ],
+      "description": "`GET /admin/v1/nodes`: the bounded node directory snapshot plus its total."
+    },
+    "AdminStatusResp": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "buckets": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "objects": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "total_bytes": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "tickets_minted": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "commits_recorded": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "auctions_run": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "known_nodes": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "auth_required": {
+          "type": "boolean"
+        },
+        "ui_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "buckets",
+        "objects",
+        "total_bytes",
+        "tickets_minted",
+        "commits_recorded",
+        "auctions_run",
+        "known_nodes",
+        "auth_required",
+        "ui_enabled"
+      ],
+      "description": "`GET /admin/v1/status`: the operator dashboard summary — catalog totals,\nticket/commit/auction counters, the live node count, and whether this\ngateway requires a bearer token and serves a static admin UI."
     },
     "BucketConfig": {
       "type": "object",

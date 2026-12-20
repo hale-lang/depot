@@ -136,6 +136,68 @@ fn main() {
         );
     }
 
+    // ── AdminRoles: the role source behind `requires: [admin]` ───────────────
+    // The admin vocabulary is exactly one role. Closed mode (`open_dev: false`)
+    // grants it to the `operator` principal alone; open dev mode (`open_dev:
+    // true`) grants it to every caller, so the standalone gateway stays usable
+    // with no credential configured. Any other role name fails closed.
+    let operator_p = admin::OperatorBearer {
+        token: "depot-op-token",
+    }.principal("depot-op-token");
+    let open_p_roles = admin::OperatorBearer {
+        token: "",
+        vault_cred: std::secret::Credential { },
+    }.principal("");
+    let public_p = std::api::Principal {
+        mode: "anonymous",
+        name: "public",
+        uid: 0,
+        gid: 0,
+        pid: 0,
+        groups: "",
+        via: "anonymous",
+    };
+    let nameless_p = std::api::Principal {
+        mode: "bearer",
+        name: "",
+        uid: 0,
+        gid: 0,
+        pid: 0,
+        groups: "",
+        via: "operator",
+    };
+
+    let closed = admin::AdminRoles { open_dev: false };
+    std::test::assert(closed.holds(operator_p, "admin"), "closed: operator holds admin");
+    std::test::assert(!closed.holds(public_p, "admin"), "closed: public holds no admin");
+    std::test::assert(!closed.holds(nameless_p, "admin"), "closed: nameless holds no admin");
+    std::test::assert(
+        !closed.holds(operator_p, "operator"),
+        "closed: the operator holds only the admin role",
+    );
+    std::test::assert(
+        !closed.holds(operator_p, "root"),
+        "closed: an unknown role is refused",
+    );
+    std::test::assert(!closed.holds(operator_p, ""), "closed: the empty role is refused");
+
+    let open_roles = admin::AdminRoles { open_dev: true };
+    std::test::assert(open_roles.holds(operator_p, "admin"), "open: operator holds admin");
+    std::test::assert(open_roles.holds(public_p, "admin"), "open: public holds admin");
+    std::test::assert(open_roles.holds(open_p_roles, "admin"), "open: dev principal holds admin");
+    std::test::assert(
+        open_roles.holds(nameless_p, "admin"),
+        "open: even a nameless principal holds admin",
+    );
+    std::test::assert(
+        !open_roles.holds(operator_p, "operator"),
+        "open: an unknown role is still refused",
+    );
+    std::test::assert(
+        !open_roles.holds(operator_p, "root"),
+        "open: an unknown role is refused under open_dev",
+    );
+
     // ── StaticUi: disabled ───────────────────────────────────────────────────
     let off = admin::StaticUi { ui_dir: "" };
     std::test::assert(!off.enabled(), "unset ui_dir is disabled");

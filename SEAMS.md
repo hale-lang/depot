@@ -180,9 +180,22 @@ NO storage drivers in the router (the control plane mints one-time presigned URL
     fn commit_upload(req: proto::CommitNotice) -> proto::ObjectMeta fallible(proto::DepotError);
     fn get_object(req: proto::ObjectKeyReq) -> proto::DownloadTicketResp fallible(proto::DepotError);
     fn delete_object(req: proto::ObjectKeyReq) -> proto::Empty fallible(proto::DepotError);     // status 204
+    fn admin_status_snapshot() -> proto::AdminStatusResp;   // zero-arg admin row (see the api block)
 }
 
 api DepotApi {
+    // ── admin plane: declarative rows gated by the `admin` role ──
+    // `requires: [admin]` is enforced by the surface's own `principals:`
+    // (`admin::OperatorBearer`, a `std::api::BearerSource`) and `roles:`
+    // (`admin::AdminRoles`, a `std::api::RoleSource`) — never by a hand-written
+    // handler. A refusal is `403` when the caller holds no `admin` role (the
+    // anonymous `public` principal) and `401` when `OperatorBearer` rejects the
+    // bearer. `role admin;` is declared in `router.hl`; the `ws::Hub` binding
+    // for `proto::AdminActivity` carries the same `requires: [admin]`, and the
+    // redundant `/admin/v1/events` SSE endpoint does NOT exist.
+    rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin];
+    rpc StorageRouter::list_nodes           at "GET /admin/v1/nodes" requires: [admin];
+    rpc StorageRouter::recent_activity      at "GET /admin/v1/activity" requires: [admin];
     rpc StorageRouter::stats          at "GET /api/stats";
     rpc StorageRouter::list_buckets   at "GET /api/buckets";
     rpc StorageRouter::create_bucket  at "POST /api/buckets" status: 201;
@@ -211,12 +224,24 @@ MetaCache read-through, delete + `ObjectChanged` "deleted", cache hit/miss count
 `import "../proto" as proto; import "../policy" as policy; import "../catalog" as catalog; import "../tickets" as tickets; import "../router" as router;` — ZERO `../backends` import.
 
 - Local role-group bindings (`net_g` is imported from `policy/law.hl`; ALL architectural laws live in `policy/law.hl`, NOT inline here):
-  `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter }`, `catalog_g`, `router_g`, `edge_g`, `no_net_g`.
-- `locus DepotFallback` with `@bounded_by(req) fn handle(req: std::http::Request) -> std::http::Response`
-  (`GET /healthz` → 200 JSON; `GET /` → text/html index; else 404).
+  `domain_g = { catalog::BucketCatalog, tickets::TicketSigner, router::StorageRouter, admin::OperatorBearer, admin::AdminRoles, admin::StaticUi, admin::DepotMetrics }`, `catalog_g`, `router_g`, `edge_g`, `no_net_g`.
+- `locus DepotFallback` with `@bounded_by(req) fn handle(req: std::http::Request) -> std::http::Response` —
+  **the non-RPC edge routes only**, with zero auth or secret handles (no `op_auth` param, no `unauthorized()`
+  helper, no admin or SSE branch): `GET /healthz` → 200 JSON; `GET /metrics` → `DepotMetrics.render(...)`; any
+  other non-RPC `GET` path → the `StaticUi` SPA; else 404.
+- **The admin plane is declarative, not hand-routed:** `api DepotApi` carries three additional rows —
+  `rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin]`,
+  `rpc StorageRouter::list_nodes at "GET /admin/v1/nodes" requires: [admin]`,
+  `rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin]` — enforced by
+  `admin::OperatorBearer` (`std::api::BearerSource`) named as `principals:` and `admin::AdminRoles`
+  (`std::api::RoleSource`, role `admin`) named as `roles:` on the exposure and on the mounted `ws::Hub`
+  (`proto::AdminActivity: self.hub requires: [admin], bound: 64, on_full: drop_old;`). The redundant
+  `/admin/v1/events` SSE endpoint is **removed**; `/admin/v1/ws` is the one live feed.
 - `main locus DepotGateway`: **`claims { adopt DepotGatewayLaw; }`** (BARE; enforced across the repo by `hale check --matrix .`).
-- `params`: router, front, `bearer: std::api::NoBearer`, and
-  `web: api::Exposure = api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json, principals: self.bearer, anonymous: "public", fallback: self.front }, as: "web", receivers: { StorageRouter: self.router }, bound: 64, on_full: refuse);`
+- `params`: router, front, `op_auth: admin::OperatorBearer`, `grants: admin::AdminRoles`, and
+  `web: api::Exposure = api::serve(router::DepotApi, http::Rest { bind: "127.0.0.1:8095", codec: json, principals: self.op_auth, roles: self.grants, anonymous: "public", fallback: self.fallback, hubs: [("/admin/v1/ws", self.hub)] }, as: "web", receivers: { StorageRouter: self.router }, bound: 64, on_full: refuse);`
+  — `anonymous: "public"` replaces the old `std::api::NoBearer`, so an anonymous admin call is
+  `403` (the `public` principal holds no `admin` role) and a bad bearer is `401`.
 - `bindings { proto::ObjectChanged: unix("/tmp/depot-events.sock"); }`
 - `placement { router: cooperative(pool = work); web: cooperative(pool = edge) where async_io; front: cooperative(pool = edge) where async_io; }`
   (NO `where async_io` on router — it does blocking `std::io::fs`!)

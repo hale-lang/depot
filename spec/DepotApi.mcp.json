@@ -1,6 +1,6 @@
 {
   "x-hale-surface": "DepotApi",
-  "x-hale-digest": "fnv1a64:4a1679c52c4e6e13",
+  "x-hale-digest": "fnv1a64:760837d69c87f03d",
   "tools": [
     {
       "name": "StorageRouter__abort_multipart",
@@ -18,6 +18,17 @@
         "description": "Request to abort a multipart upload session."
       },
       "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__admin_status_snapshot",
+      "description": "The operator dashboard snapshot: catalog totals, counters and the two\ngateway-level flags. Held by the `admin` role only.\n\nrpc StorageRouter::admin_status_snapshot of DepotApi: returns AdminStatusResp. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
     },
     {
       "name": "StorageRouter__commit_upload",
@@ -286,6 +297,17 @@
       "x-hale-requires": []
     },
     {
+      "name": "StorageRouter__list_nodes",
+      "description": "The node directory the control plane has heard from. Held by the `admin`\nrole only.\n\nrpc StorageRouter::list_nodes of DepotApi: returns AdminNodesResp. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
+    },
+    {
       "name": "StorageRouter__list_objects",
       "description": "Route keeps `{name}` (locked); the request record must therefore carry a\n`name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key\nignored by the list).\n\nrpc StorageRouter::list_objects of DepotApi: returns ObjectList. Requires no role; the server still authorizes every request.",
       "inputSchema": {
@@ -374,6 +396,17 @@
         ]
       },
       "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__recent_activity",
+      "description": "The bounded recent-activity ring (newest 64 mutations) plus the lifetime\ntotal. Held by the `admin` role only.\n\nrpc StorageRouter::recent_activity of DepotApi: returns AdminActivityResp. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
     },
     {
       "name": "StorageRouter__request_upload",

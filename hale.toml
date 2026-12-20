@@ -10,6 +10,13 @@ no_base = true
 [environments.depot]
 constitution = "DepotBase"
 entrypoints = ["apps/gateway", "apps/node"]
+# The role vocabulary the entrypoint declares (`role admin;` in lib/router).
+# The deployment's membership answer comes from the gateway's own
+# `admin::AdminRoles` RoleSource (the `operator` principal, or everyone in
+# standalone dev mode), not from the baked table — `[]` records that nobody is
+# granted it by the manifest itself.
+[environments.depot.roles]
+admin = []
 
 [environments.recipes]
 entrypoints = [

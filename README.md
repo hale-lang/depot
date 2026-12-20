@@ -1,6 +1,6 @@
 # `depot` — Object Storage for the Hale Ecosystem
 
-> **Depot (pre-1.0) — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus an operator admin plane (bearer-gated `/admin/v1/*` with SSE events), Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
+> **Depot (pre-1.0) — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus a declarative operator admin plane (`DepotApi` rows at `/admin/v1/{status,nodes,activity}` carrying `requires: [admin]`, enforced by `OperatorBearer` + `AdminRoles`), a mounted `ws::Hub` live feed at `/admin/v1/ws`, Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
 
 `depot` serves two intentional purposes at once:
 
@@ -53,15 +53,20 @@ unmounted share ever trick a service into filling the host's root disk.
   remembers each winning `node_id -> transfer_url`, so downloads always target the exact node holding the blob.
   With `DEPOT_NATS_URL` unset the auctioneer is disabled and the router keeps its static `node_id` / `node_url`
   fallback, which keeps broker-less unit tests green.
-- **One gateway origin, an operator plane, and a face for `hale habitat`:** the `lib/admin/` seed adds three
-  focused Layer-1 loci — `OperatorBearer` (exact `Authorization: Bearer <token>` gate), `StaticUi` (pure static
-  file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text exposition) — wired into the
-  gateway's single front (`GatewayFront`): `/healthz` (always open), `/metrics`, the bearer-gated
-  `/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/activity`, the SSE `/admin/v1/events`
-  (`text/event-stream`, `event: ready` snapshot then `event: activity` ring), the mounted live admin feed
-  `ws::Hub` at `/admin/v1/ws` (fail-closed `OperatorBearer`, `bound: 64`, `on_full: drop_old`, bound to
-  `proto::AdminActivity`), plus a single-origin zero-build operator console (`ui/`) when `DEPOT_UI_DIR=./ui`.
-  `hale.toml` carries the `[dna]` organism manifest so Depot runs both standalone and inside a Habitat.
+- **One gateway origin, a declarative operator plane, and a face for `hale habitat`:** the `lib/admin/` seed
+  carries the two auth seams the admin surface names — `OperatorBearer` (a `std::api::BearerSource`, the exact
+  `Authorization: Bearer <token>` gate), `AdminRoles` (a `std::api::RoleSource` for the role `admin`), plus
+  `StaticUi` (pure static file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text
+  exposition). The admin plane is **declarative, not hand-routed**: `api DepotApi` declares the rows
+  `GET /admin/v1/status`, `GET /admin/v1/nodes` and `GET /admin/v1/activity` with `requires: [admin]`, and the
+  gateway's single `http::Rest` exposure names `principals: OperatorBearer` and `roles: AdminRoles` — so the
+  compiler enforces the gate (`403` for an anonymous caller, `401` for a bad bearer, `200` for an operator
+  bearer). The one live feed is the mounted `ws::Hub` at `/admin/v1/ws`, whose `proto::AdminActivity` binding
+  carries the same `requires: [admin]`, `bound: 64`, `on_full: drop_old`. `DepotFallback` is what is left
+  outside the RPC surface — **only** `GET /healthz`, `GET /metrics` and the `StaticUi` SPA — and it holds zero
+  auth or secret handles. A single-origin zero-build operator console (`ui/`) is served when
+  `DEPOT_UI_DIR=./ui`. `hale.toml` carries the `[dna]` organism manifest so Depot runs both standalone and
+  inside a Habitat.
 
 ---
 
@@ -96,12 +101,13 @@ Layer 1 (domain Σ)      lib/tickets/  @sealed TicketSigner (HMAC-SHA256 via `st
                                       ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                       PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
                                       /healthz, /node/stats, /u/:ticket_id, /d/:ticket_id)
-                        lib/admin/    @sealed OperatorBearer (bearer gate), @sealed StaticUi (SPA static
-                                      resolver, traversal-safe), @sealed DepotMetrics (Prometheus exposition)
+                        lib/admin/    @sealed OperatorBearer (BearerSource bearer gate), @sealed AdminRoles
+                                      (RoleSource for role admin), @sealed StaticUi (SPA static resolver,
+                                      traversal-safe), @sealed DepotMetrics (Prometheus exposition)
 
-Layer 2 (binaries ⊥)    apps/gateway/ main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest + fallback:,
-                                      one `GatewayFront` edge locus, nats::NatsAdapter bindings,
-                                      127.0.0.1:8095, ZERO backends import)
+Layer 2 (binaries ⊥)    apps/gateway/ main locus DepotGateway (`adopt DepotGatewayLaw`, http::Rest +
+                                      roles:/principals:/hubs: + fallback:, one `GatewayFront` edge locus,
+                                      nats::NatsAdapter bindings, 127.0.0.1:8095, ZERO backends import)
                         apps/node/    main locus StorageNode (`adopt DepotNodeLaw`, std::http::Server with
                                       NodeHttp on 127.0.0.1:8096, pinned `NatsConn` + `NatsBidder`,
                                       nats::NatsAdapter bindings — boots in any order)
@@ -122,8 +128,8 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 | `lib/placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
 | `lib/router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
 | `lib/nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
-| `lib/admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer`, `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
-| `apps/gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` + `fallback:` (`std::http::SseWriter` / `BodyWriter`, `takeover_raw`), one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
+| `lib/admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer` (`BearerSource`), `@sealed` `AdminRoles` (`RoleSource`, role `admin`), `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
+| `apps/gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` (`roles:`, `principals:`, `hubs:`) + `fallback:` (`/healthz`, `/metrics`, `StaticUi` + `takeover_raw`), declarative `DepotApi` admin rows with `requires: [admin]`, one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `apps/node/` | 2 (`Σ.root`) | `main locus`, `adopt DepotNodeLaw`, `std::http::Server`, pinned `NatsConn` + `NatsBidder`, `nats::NatsAdapter` bindings | `hale check --matrix .` · `hale verify` (`0 findings`) |
 | `fleet/` | 3 (`Multi-Σ`) | `fleet locus`, `replicas(1)` + `replicas(2)`, `nats::NatsAdapter` bindings, cross-binary fleet `claims` | `hale fleet check ./fleet` |
 
@@ -201,7 +207,13 @@ Depot is held to the DNA Architectural Engineering Standard on Hale `v0.53.0`:
 - **Secret confinement:** the operator bearer is confined to `@sealed` loci via `std::secret::Credential`
   (`env_var` `DEPOT_OPERATOR_TOKEN`, `vault` `HALE_SECRET_OPERATOR_TOKEN`); there is **no `--operator-token` CLI
   flag** and no `String` binding that carries secret text — the startup line reports only a boolean
-  `auth_required`.
+  `auth_required`. `DepotFallback` (the `http::Rest` `fallback:` handler) holds **zero** auth or secret handles:
+  the bearer and role checks belong to the `principals:` / `roles:` seams the exposure names, and the exported
+  `spec/` bundle carries the `requires: [admin]` + role `admin` declarations.
+- **Declarative admin surface:** `/admin/v1/{status,nodes,activity}` are `api DepotApi` rows with
+  `requires: [admin]`, and the mounted `ws::Hub` names the same role on its `proto::AdminActivity` binding.
+  There is no hand-rolled admin router and no SSE endpoint: the redundant `/admin/v1/events` stream is removed
+  and `/admin/v1/ws` is the single live feed.
 - **Zero bare `@unbounded`:** every bounded allocation the analyzer flags is either moved into a per-iteration
   scratch helper or carries an explicit `@bounded_by(<input>)` proof, so `hale verify` reports `0 findings` on
   both `apps/gateway` and `apps/node` and no bare `@unbounded` remains anywhere in `apps/`, `lib/`, `proto/`,
@@ -415,24 +427,26 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   / `active_reservations` on the winning node until the commit, then drops back to `0`; and stopping `node-2`
   fails over cleanly to `node-1` (`:8096`). `/api/stats` reports `auctions_run`.
 - **Admin plane, metrics & static UI:** the gateway is booted with `DEPOT_OPERATOR_TOKEN` and `DEPOT_UI_DIR`, and
-  the suite asserts `/admin/v1/status`, `/admin/v1/nodes` and `/admin/v1/events` answer `401` anonymously and
-  with a wrong token, then `200` with the operator bearer — `AdminStatusResp` (`auth_required: true`,
-  `ui_enabled: true`, accurate counters, `known_nodes`) and `AdminNodesResp` (listing `node-1` with
-  `last_seen`); the SSE stream returns `Content-Type: text/event-stream` with an `event: ready` JSON `data:`
-  frame; unauthenticated `GET /metrics` returns Prometheus `text/plain` carrying `depot_buckets`,
-  `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`,
-  `depot_auctions_run` and `depot_known_nodes`; and the single-origin static SPA UI serves `GET /` and the SPA
-  route `/buckets/view` as `text/html` (`Cache-Control: no-cache`), `/assets/app.js` and `/assets/font.woff2`
-  with `Cache-Control: public, max-age=31536000, immutable` (the `.woff2` byte-exact, embedded NULs surviving),
-  `404` for a missing asset, and rejects `/../etc/passwd` path traversal with `400`.
+  the suite asserts the declarative `requires: [admin]` gate on `/admin/v1/status`, `/admin/v1/nodes` and
+  `/admin/v1/activity` — `403` for an anonymous caller (the `public` principal holds no `admin` role), `401` for
+  a wrong bearer (`OperatorBearer` rejects it), then `200` with the operator bearer — `AdminStatusResp`
+  (`auth_required: true`, `ui_enabled: true`, accurate counters, `known_nodes`), `AdminNodesResp` (listing
+  `node-1` with `last_seen`) and `AdminActivityResp` (the bounded ring); unauthenticated `GET /metrics` returns
+  Prometheus `text/plain` carrying `depot_buckets`, `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`,
+  `depot_commits_recorded`, `depot_auctions_run` and `depot_known_nodes`; and the single-origin static SPA UI
+  serves `GET /` and the SPA route `/buckets/view` as `text/html` (`Cache-Control: no-cache`),
+  `/assets/app.js` and `/assets/font.woff2` with `Cache-Control: public, max-age=31536000, immutable` (the
+  `.woff2` byte-exact, embedded NULs surviving), `404` for a missing asset, and rejects `/../etc/passwd` path
+  traversal with `400`.
 - **Live admin plane (§11e):** the suite connects a real RFC 6455 WebSocket client to `/admin/v1/ws` — a
   missing or wrong token is refused with `kind: "unauthenticated"`, the operator `?access_token=` subscribes to
   `AdminActivity`, and a live bucket create + object put on `:8095` pushes `bucket_created`
-  and `put` event frames over the open socket; `GET /admin/v1/events` emits both `event: ready` and
-  `event: activity`; the node answers `OPTIONS /u/test` with `204` + `Access-Control-Allow-Origin: *` and
-  `Access-Control-Allow-Methods`; and a gateway booted with `DEPOT_UI_DIR=./ui` serves the checked-in console
-  (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the expected content types, carbon Hale UI Kit
-  tokens, the `/admin/v1/ws` client, one `<script src>` and zero inline handlers).
+  and `put` event frames over the open socket; the node answers `OPTIONS /u/test` with `204` +
+  `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods`; and a gateway booted with
+  `DEPOT_UI_DIR=./ui` serves the checked-in console (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the
+  expected content types, carbon Hale UI Kit tokens, the `/admin/v1/ws` client, one `<script src>` and zero
+  inline handlers). There is **no** `/admin/v1/events` SSE endpoint any more: the mounted hub is the one live
+  feed.
 - **Operational & Habitat polish (§11f):** `--help` / `-h` on both binaries exits 0 and documents every flag; the
   gateway help lists no `--operator-token` (the bearer comes only from the sealed env/vault credential); a
   gateway and a node booted strictly through CLI flags on scratch ports (`--nats ""`, conflicting `DEPOT_*` env
@@ -444,21 +458,25 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   (`hale api export --surface DepotApi --check spec ./apps/gateway`), asserts zero bare `@unbounded` across
   `apps/`, `lib/`, `proto/`, `policy/` and `fleet/`, and boots a live Habitat local-vault gateway
   (`DEPOT_OPERATOR_TOKEN` unset, a temp `HALE_VAULT_DIR` and `HALE_SECRET_OPERATOR_TOKEN=operator-token`) that
-  answers `401` without a bearer and `200` `auth_required: true` with the vault bearer. Total: **passed, 0 failed**.
+  answers `403` without a bearer and `200` `auth_required: true` with the vault bearer. Total: **passed, 0 failed**.
 
 ### HTTP API Surface
 
 **Control-plane gateway (`127.0.0.1:8095`)** — metadata, quotas, ticket minting; never touches blobs:
 
-| Method & Path | Handler | Notes |
+**`DepotFallback` serves only the three non-RPC edge routes below** (`/healthz`, `/metrics` and the `StaticUi`
+SPA) — it names **zero** auth or secret handles, because the `http::Rest` exposure owns `principals:`,
+`roles:` and `anonymous:` and the `DepotApi` rows own `requires:`. Every `/admin/v1/*` path is answered by a
+declarative `DepotApi` row, never by the fallback.
+
+| Method & Path | Surface | Notes |
 |---|---|---|
 | `GET /healthz` | `DepotFallback` | `200` `{"ok":true,"service":"depot"}` — always open |
 | `GET /metrics` | `DepotFallback` + `DepotMetrics` | `200` `text/plain; version=0.0.4; charset=utf-8` Prometheus exposition: `depot_buckets`, `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` (unauthenticated, for scrapers) |
-| `GET /admin/v1/status` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminStatusResp`: the counters plus `auth_required`, `ui_enabled`, `known_nodes` (`401` `{"error":"unauthorized"}` on a missing/wrong bearer when a token is configured) |
-| `GET /admin/v1/nodes` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
-| `GET /admin/v1/events` | `DepotFallback` + `OperatorBearer` | Bearer-gated SSE stream (`text/event-stream`, `Cache-Control: no-cache`), emitting an `event: ready` frame whose `data:` is the current `AdminStatusResp` JSON followed by an `event: activity` frame carrying the `AdminActivityResp` ring |
-| `GET /admin/v1/activity` | `DepotFallback` + `OperatorBearer` | Bearer-gated `AdminActivityResp`: the bounded recent-activity ring (`entries` + lifetime `total`) |
-| `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` + `OperatorBearer` | Bearer-gated live admin feed (`ws::Hub` mounted on the `http::Rest` exposure, `bound: 64`, `on_full: drop_old`). A client sends `{"type":"subscribe","topic":"AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}`. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
+| `GET /admin/v1/status` | `DepotApi` row `requires: [admin]` | `AdminStatusResp`: the counters plus `auth_required`, `ui_enabled`, `known_nodes`. Refused anonymously (`403`, the `public` principal holds no `admin` role) and refused to a wrong bearer (`401`, `OperatorBearer` rejects it) when a token is configured; dev-open when no token is configured |
+| `GET /admin/v1/nodes` | `DepotApi` row `requires: [admin]` | `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
+| `GET /admin/v1/activity` | `DepotApi` row `requires: [admin]` | `AdminActivityResp`: the bounded recent-activity ring (`entries` + lifetime `total`) |
+| `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` (`requires: [admin]` on `proto::AdminActivity`) | The one live admin feed: `ws::Hub` mounted on the `http::Rest` exposure via `hubs:`, `bound: 64`, `on_full: drop_old`. A client sends `{"type":"subscribe","topic":"AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}` and a principal without `admin` with a `forbidden` refusal. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
 | `GET /`, `/buckets/*`, `/styles.css`, `/app.js`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static UI when `DEPOT_UI_DIR` is set (e.g. `DEPOT_UI_DIR=./ui` for the checked-in console): `/` and non-API/non-admin extension-less paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
 | `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded`, `auctions_run` |
 | `GET /api/buckets` | `StorageRouter` | List all configured buckets |
@@ -471,6 +489,11 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
 | `POST /api/commits` | `StorageRouter` | Record a node's signed commit receipt (`200` -> `ObjectMeta`, resolving `node_url` from `NodeDirectory`) |
 | `GET /api/objects/{bucket}/{key}` | `StorageRouter` | Mint a one-time presigned download URL aimed at the exact node holding the blob (`200` -> `DownloadTicketResp`) |
 | `DELETE /api/objects/{bucket}/{key}` | `StorageRouter` | Delete object metadata (`204`; node purges the blob asynchronously) |
+
+> The former `/admin/v1/events` SSE stream is **removed**: `ws::Hub` at `/admin/v1/ws` is the single live feed,
+> and the three snapshot rows answer the rest. `hale api export --surface DepotApi --out spec ./apps/gateway`
+> emits the three admin rows with their `requires: [admin]` + role `admin` declarations into the committed
+> `spec/` bundle.
 
 **Storage node (default `127.0.0.1:8096`)** — owns the drivers, the blob bytes and its reservation holds:
 
@@ -504,9 +527,11 @@ admin API + Prometheus `/metrics`, and Habitat `[dna]` seam). The three pre-`1.0
 
 1. **Node transfer completeness — DONE:** `HEAD`, `Range` / `206` / `416`, `If-None-Match` / `304`, and multipart
    upload sessions (`POST /api/multipart`, presigned part PUTs, complete/abort) with richer node health.
-2. **Live admin plane & browser console — DONE:** the `ws::Hub` feed at `/admin/v1/ws`, SSE `/admin/v1/events`
-   (`event: ready` + `event: activity`), the activity ring, node CORS, and the checked-in Hale UI kit console
-   served straight from `DEPOT_UI_DIR`.
+2. **Live admin plane & browser console — DONE:** the declarative `requires: [admin]` rows at
+   `/admin/v1/{status,nodes,activity}` (enforced by `admin::OperatorBearer` + `admin::AdminRoles` named on the
+   `http::Rest` exposure), the mounted `ws::Hub` feed at `/admin/v1/ws` (`requires: [admin]` on
+   `proto::AdminActivity`), the activity ring, node CORS, and the checked-in Hale UI kit console served straight
+   from `DEPOT_UI_DIR`.
 3. **Operational & Habitat polish — DONE:** CLI flags that beat `DEPOT_*` env vars, non-secret startup logging,
    graceful `SIGTERM` shutdown, `docker-compose.yml` + `Dockerfile`, and the `[dna.host.node]` Habitat per-host
    node declaration backed by `apps/node/install.sh`.

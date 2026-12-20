@@ -3,7 +3,10 @@
 A zero-build, CSP-safe operator console for the Depot admin plane. Served by the
 gateway's `admin::StaticUi` single-origin fallback — no bundler, no framework,
 no npm install; the browser loads `index.html`, `/styles.css` and `/app.js`
-straight off disk.
+straight off disk. `StaticUi` is the only thing `DepotFallback` serves besides
+`/healthz` and `/metrics`: the edge fallback holds **zero** auth or secret
+handles, so every admin path is answered by the declarative surface, never by
+the console's front.
 
 ## What it talks to
 
@@ -12,22 +15,39 @@ straight off disk.
 | `GET /admin/v1/status` | Overview KPIs, auth-mode auto-detect (`auth_required`) |
 | `GET /admin/v1/nodes` | Nodes view roster; the per-node `/node/stats` probe is a direct browser call to each node's `transfer_url` |
 | `GET /admin/v1/activity` | Activity view initial ring (replay) |
-| `GET /admin/v1/events` | SSE — `event: ready` (`AdminStatusResp`), then `event: activity` (`AdminActivityResp`) |
 | `ws /admin/v1/ws?access_token=…` | Live feed: the mounted `ws::Hub`; the client sends `{"type":"subscribe","topic":"AdminActivity"}` |
-| `POST/GET/PATCH/DELETE /api/*` | Bucket and object control plane (`std::api::NoBearer` — **no** bearer header) |
+| `POST/GET/PATCH/DELETE /api/*` | Bucket and object control plane (no declared `requires:` — reached under the anonymous `public` principal) |
 | direct-to-node `PUT upload_url` / `GET download_url` | Browser uploads and downloads go straight to the storage node (the node answers CORS preflight with `204` + allow headers), so the gateway never carries blob bytes |
 
 ### Auth model
 
-The admin plane is fail-closed behind `admin::OperatorBearer`. The console keeps
-the operator token in `sessionStorage` and sends it only on `/admin/v1/*` and on
-the ws URL. `/api/*` is served through `std::api::NoBearer`, which **refuses** a
-bearer header — so the console attaches `Authorization` only where the plane
-wants it. On a `401` the token is cleared and the prompt re-opens.
+`/admin/v1/status`, `/admin/v1/nodes` and `/admin/v1/activity` are declarative
+`DepotApi` rows carrying `requires: [admin]`; the mounted `ws::Hub` names the
+same role on its `AdminActivity` binding. There are exactly two enforcers, both
+named on the surface and both in `lib/admin/`:
 
-When the gateway runs with no operator token configured, `/admin/v1/status`
-answers `200` with `auth_required: false` — the console auto-detects standalone
-dev mode and skips the prompt.
+| Piece | Where it is named |
+|---|---|
+| `admin::OperatorBearer` (`std::api::BearerSource`) | `principals:` on the gateway's `http::Rest` and on the mounted `ws::Hub` |
+| `admin::AdminRoles` (`std::api::RoleSource`, role `admin`) | `roles:` on the same `http::Rest` and `ws::Hub` |
+
+The console keeps the operator token in `sessionStorage` and sends it only on
+`/admin/v1/*` and on the ws URL. It attaches `Authorization` nowhere else: the
+`/api/*` rows declare no `requires:` and the console does not send the bearer
+there.
+
+The refusal policy is the compiler's, not this file's: a caller with no bearer
+is refused `403` (the anonymous `public` principal does not hold the `admin`
+role — when the gateway runs with a token configured) and a wrong or stale
+bearer is refused `401` (`OperatorBearer` rejects it). `api()` treats **both**
+statuses the same way — it clears the stored token, re-renders the auth badge
+and re-opens the operator bearer prompt — and the ws client does the same on an
+`unauthenticated` or `forbidden` refusal frame.
+
+When the gateway runs with no operator token configured the roles source is
+dev-open: an anonymous caller is admitted under the `public` principal and
+`/admin/v1/status` answers `200` with `auth_required: false` — the console
+auto-detects standalone dev mode and skips the prompt.
 
 ### Upload path (browser → node)
 
@@ -56,8 +76,10 @@ DEPOT_UI_DIR=./ui \
 ```
 
 Then open <http://127.0.0.1:8095/>. `DEPOT_UI_DIR=./ui` is what enables the
-static fallback (`ui_enabled: true` on `/admin/v1/status`); with it unset or
-empty every non-API path is a `404`.
+edge fallback's static SPA (`ui_enabled: true` on `/admin/v1/status`); with it
+unset or empty every non-RPC path `404`s. Drop `DEPOT_OPERATOR_TOKEN` to run the
+admin plane dev-open (anonymous `public` holds `admin`); with it set, the three
+admin rows answer `403` anonymously and `401` to a wrong bearer.
 
 Useful environment keys, all read by the gateway's `fn main()`:
 
@@ -107,3 +129,11 @@ a strict `script-src 'self'` policy with no `'unsafe-inline'`.
 | `styles.css` | Hale UI Kit token block (verbatim) + laboratory-instrument console rules |
 | `app.js` | Vanilla ES module: auth, theme, ws live feed, four views |
 | `README.md` | This file |
+
+## Edge routes this console does NOT own
+
+The gateway's `DepotFallback` serves only non-RPC edge routes — `GET /healthz`,
+`GET /metrics` and the `StaticUi` SPA above — and declares no auth or secret
+handles at all. The redundant `/admin/v1/events` SSE endpoint is **gone**: the
+mounted `ws::Hub` at `/admin/v1/ws` is the one live feed, and the three
+`/admin/v1/{status,nodes,activity}` rows answer the snapshots.

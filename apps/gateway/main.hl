@@ -3,13 +3,17 @@
 // Closes the app graph: adopts the shared `DepotGatewayLaw`, proves the compiler
 // claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
 // ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
-// publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 with
-// the admin plane (`/admin/v1/status`, `/admin/v1/nodes`, `/admin/v1/activity`,
-// `/admin/v1/events` SSE), Prometheus `/metrics` and the static UI fallback on
-// the same port, and
+// publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 —
+// including the three declarative admin rows (`/admin/v1/status`,
+// `/admin/v1/nodes`, `/admin/v1/activity`) whose `requires: [admin]` gate is
+// carried by the exposure's own `principals:` (`admin::OperatorBearer`) and
+// `roles:` (`admin::AdminRoles`), plus the mounted `ws::Hub` live feed at
+// `/admin/v1/ws` — with the pure edge `DepotFallback` (`/healthz`, `/metrics`,
+// `StaticUi` SPA) on the same port, and
 // carries `proto::ObjectChanged` and `proto::PlacementAward` over NATS
 // (`nats::NatsConn` placed `pinned` with `nats::NatsAdapter` bindings) — no unix
-// bus socket, no boot-order coupling.
+// bus socket, no boot-order coupling. There is NO `/admin/v1/events` SSE
+// endpoint: the mounted hub is the one live feed.
 //
 // The gateway owns NO storage drivers and NO blob bytes: it holds bucket/object
 // metadata, scatter-gathers a placement auction over NATS (`placement::Auctioneer`)
@@ -54,29 +58,20 @@ fn operator_credential() -> std::secret::Credential {
     return std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") };
 }
 
-// ── Static front: health, metrics, admin plane, SSE and the static UI ─────────
-// Never touches the catalog directly — proven by `claims`!
+// ── Static front: health, metrics and the static UI ──────────────────────────
+//
+// The NON-RPC edge routes ONLY: `GET /healthz`, `GET /metrics` (Prometheus) and
+// the `StaticUi` SPA fallback. It holds NO auth or secret handles at all: no
+// `op_auth` param, no `unauthorized()` helper, no `/admin/v1/*` branch. Every
+// admin path is a declarative `DepotApi` row whose `requires: [admin]` gate is
+// the transport's job (`principals:` / `roles:` on the exposure), never this
+// handler's. Never touches the catalog directly — proven by `claims`!
 
 locus DepotFallback {
     params {
         router: router::StorageRouter = router::StorageRouter { };
-        op_auth: admin::OperatorBearer = admin::OperatorBearer {
-            vault_cred: operator_credential(),
-        };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
-    }
-
-    fn unauthorized() -> std::http::Response {
-        return std::http::Response {
-            status: 401,
-            content_type: "application/json",
-            body: r#"{"error":"unauthorized"}"#,
-        };
-    }
-
-    fn status_snapshot() -> proto::AdminStatusResp {
-        return self.router.admin_status(self.op_auth.auth_required(), self.ui.enabled());
     }
 
     @bounded_by(req)
@@ -92,84 +87,8 @@ locus DepotFallback {
             return std::http::Response {
                 status: 200,
                 content_type: "text/plain; version=0.0.4; charset=utf-8",
-                body: self.metrics.render(self.status_snapshot()),
+                body: self.metrics.render(self.router.admin_status_snapshot()),
             };
-        }
-        if req.method == "GET" && req.path == "/admin/v1/status" {
-            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
-                return self.unauthorized();
-            }
-            return std::http::Response {
-                status: 200,
-                content_type: "application/json",
-                body: proto::AdminStatusResp::api_encode(self.status_snapshot()),
-            };
-        }
-        if req.method == "GET" && req.path == "/admin/v1/nodes" {
-            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
-                return self.unauthorized();
-            }
-            return std::http::Response {
-                status: 200,
-                content_type: "application/json",
-                body: proto::AdminNodesResp::api_encode(self.router.list_nodes()),
-            };
-        }
-        if req.method == "GET" && req.path == "/admin/v1/activity" {
-            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
-                return self.unauthorized();
-            }
-            return std::http::Response {
-                status: 200,
-                content_type: "application/json",
-                body: proto::AdminActivityResp::api_encode(self.router.recent_activity()),
-            };
-        }
-        if req.method == "GET" && req.path == "/admin/v1/events" {
-            if !self.op_auth.authorized(std::http::header(req, "Authorization")) {
-                return self.unauthorized();
-            }
-            // Enhanced SSE stream: `event: ready` carries the `AdminStatusResp`
-            // snapshot, then `event: activity` carries the `AdminActivityResp`
-            // ring so an operator console can bootstrap from one connection.
-            let data = proto::AdminStatusResp::api_encode(self.status_snapshot());
-            let activity = proto::AdminActivityResp::api_encode(self.router.recent_activity());
-            if req.conn_fd <= 0 {
-                return std::http::Response {
-                    status: 200,
-                    content_type: "text/event-stream",
-                    headers: "Cache-Control: no-cache",
-                    body: "event: ready\ndata: " + data + "\n\nevent: activity\ndata: " + activity
-                        + "\n\n",
-                };
-            }
-            let bw = std::http::BodyWriter {
-                conn_fd: req.conn_fd,
-                status: 200,
-                content_type: "text/event-stream",
-                headers: "",
-            };
-            let sse = std::http::SseWriter {
-                conn_fd: req.conn_fd,
-                status: 200,
-                headers: "",
-                body: bw,
-            };
-            let ready = std::http::SseEvent {
-                data: data,
-                event: "ready",
-                id: "",
-                retry: 0ns,
-            };
-            sse.event(ready) or { return sse.end(); };
-            let live = std::http::SseEvent {
-                data: activity,
-                event: "activity",
-                id: "",
-                retry: 0ns,
-            };
-            sse.event(live) or { return sse.end(); };
-            return sse.end();
         }
         if req.method == "GET"
             && !std::str::starts_with(req.path, "/api/")
@@ -222,6 +141,18 @@ locus GatewayFront {
         op_auth: admin::OperatorBearer = admin::OperatorBearer {
             vault_cred: operator_credential(),
         };
+        // The role membership oracle named as `roles:` on the exposure: the
+        // `DepotApi` rows carrying `requires: [admin]` (and the hub's
+        // `proto::AdminActivity` binding) ask THIS source whether the calling
+        // principal holds `admin`. In standalone dev mode (no operator
+        // credential configured anywhere) everyone holds it; otherwise only the
+        // `operator` principal `OperatorBearer` resolves a good bearer to does.
+        // The gate is the transport's, never a hand-written handler's.
+        //
+        // Its `open_dev` default is the closed one: `DepotGateway` sets it from
+        // the credential's `ready()` (as a plain Bool, computed in `fn main` so
+        // no un-nameable stdlib call sits inside a param default).
+        grants: admin::AdminRoles = admin::AdminRoles { };
         ui: admin::StaticUi = admin::StaticUi { };
         metrics: admin::DepotMetrics = admin::DepotMetrics { };
         // The `host:port` the REST listener binds. Injected from the main locus
@@ -232,19 +163,19 @@ locus GatewayFront {
         // single `ws::Hub` (built on `pool = main` against its own fail-closed
         // `OperatorBearer`, same token) that `/admin/v1/ws` serves.
         hub: ws::Hub;
+        // ONLY the non-RPC edge routes: no auth handle, no admin branch.
         fallback: DepotFallback = DepotFallback {
             router: self.router,
-            op_auth: self.op_auth,
             ui: self.ui,
             metrics: self.metrics,
         };
-        bearer: std::api::NoBearer = std::api::NoBearer { };
         web: api::Exposure = api::serve(
             router::DepotApi,
             http::Rest {
                 bind: self.bind,
                 codec: json,
-                principals: self.bearer,
+                principals: self.op_auth,
+                roles: self.grants,
                 anonymous: "public",
                 fallback: self.fallback,
                 hubs: [("/admin/v1/ws", self.hub)],
@@ -267,6 +198,7 @@ group domain_g = {
     router::StorageRouter,
     placement::Auctioneer,
     admin::OperatorBearer,
+    admin::AdminRoles,
     admin::StaticUi,
     admin::DepotMetrics,
 };
@@ -300,6 +232,16 @@ main locus DepotGateway {
         node_id: String = "node-1";
         node_url: String = "http://127.0.0.1:8096";
         ui_dir: String = "";
+        // Two non-secret booleans derived ONCE in `fn main` from the NAMED
+        // secret source and the UI setting (`operator_credential().ready()`,
+        // `len(ui_dir) > 0`), never from bound secret text: `auth_required`
+        // says whether an operator bearer credential is configured (so the
+        // declarative `requires: [admin]` gate is live rather than dev-open),
+        // and `ui_enabled` says whether the static SPA is served. Both feed the
+        // `StorageRouter` admin snapshot, `/metrics`, the `AdminRoles` role
+        // sources and the hub's role source from ONE place.
+        auth_required: Bool = false;
+        ui_enabled: Bool = false;
         // The `host:port` the REST listener binds (`--bind` / DEPOT_BIND).
         bind: String = "127.0.0.1:8095";
         // The operator bearer gate: the ONE credential check for `/admin/v1/*`
@@ -321,15 +263,17 @@ main locus DepotGateway {
         // listener owns the port.
         //
         // `ws::Hub` runs on the `main` pool while `GatewayFront`'s REST listener
-        // runs on `edge`, so the hub builds ITS OWN `OperatorBearer` here rather
-        // than aliasing `self.op_auth` across pools: the same named source
-        // (`operator_credential()`), the same fail-closed
-        // `principal`/`refused` methods — one instance per pool, and NEVER a
-        // token String held on the side.
+        // runs on `edge`, so the hub builds ITS OWN `OperatorBearer` and
+        // `AdminRoles` here rather than aliasing the edge pool's instances:
+        // the same named source (`operator_credential()`), the same fail-closed
+        // `principal`/`refused`/`holds` methods — one instance per pool, and
+        // NEVER a token String held on the side. The hub's `roles:` answers the
+        // `requires: [admin]` on the `proto::AdminActivity` binding below.
         hub: ws::Hub = ws::Hub {
             principals: admin::OperatorBearer {
                 vault_cred: operator_credential(),
             },
+            roles: admin::AdminRoles { open_dev: !self.auth_required },
             as: "hub",
         };
         front: GatewayFront = GatewayFront {
@@ -338,7 +282,10 @@ main locus DepotGateway {
                 auctioneer: placement::Auctioneer { nats_url: self.nats_url },
                 node_id: self.node_id,
                 node_url: self.node_url,
+                auth_required: self.auth_required,
+                ui_enabled: self.ui_enabled,
             },
+            grants: admin::AdminRoles { open_dev: !self.auth_required },
             hub: self.hub,
             ui: admin::StaticUi { ui_dir: self.ui_dir },
             bind: self.bind,
@@ -354,8 +301,13 @@ main locus DepotGateway {
 
     bindings {
         // Streams require `bound:` and `on_full: drop_old` (`refuse` is forbidden
-        // on streams): a slow console loses old frames, never a mutation.
-        proto::AdminActivity: self.hub requires: [], bound: 64, on_full: drop_old;
+        // on streams): a slow console loses old frames, never a mutation. The
+        // `requires: [admin]` gate is the hub's `roles:` (`admin::AdminRoles`);
+        // a subscriber whose principal holds no `admin` role gets a `forbidden`
+        // refusal and never a frame.
+        proto::AdminActivity: self.hub requires: [admin], bound: 64, on_full: drop_old;
+        // A subscriber's principal must hold `admin` per this hub's `roles:`
+        // (`admin::AdminRoles { open_dev: !self.auth_required }`).
         proto::ObjectChanged: nats::NatsAdapter { };
         proto::PlacementAward: nats::NatsAdapter { };
     }
@@ -513,21 +465,22 @@ fn main() {
     // constitution forbids bare stdio writes): the listener, the broker, the catalog file and two
     // booleans. It names WHICH subsystems are live without ever revealing the operator token or the
     // ticket HMAC key — their presence is reported as a boolean, never as a value.
-    let ui_enabled = if len(ui_dir) > 0 { "true" } else { "false" };
+    let ui_enabled_flag = if len(ui_dir) > 0 { "true" } else { "false" };
     // Computed INLINE from the NAMED secret source — never from bound secret
     // text: `operator_credential().ready()` answers whether a credential is
     // actually configured, the SAME question `OperatorBearer.auth_required()`
     // asks, so the reported boolean can never disagree with what is enforced.
     // Nothing here holds the token; only the yes/no is bound.
-    let auth_required = if operator_credential().ready() { "true" } else { "false" };
+    let auth_required = operator_credential().ready();
+    let auth_required_flag = if auth_required { "true" } else { "false" };
     std::log::StdoutSink { };
     let log = std::log::Logger { name: "depot-gateway" };
     log.info_kv(
         "startup",
         std::log::kv("bind", bind) + " " + std::log::kv("nats", nats_url) + " "
             + std::log::kv("catalog", catalog_file) + " "
-            + std::log::kv("ui_enabled", ui_enabled) + " "
-            + std::log::kv("auth_required", auth_required),
+            + std::log::kv("ui_enabled", ui_enabled_flag) + " "
+            + std::log::kv("auth_required", auth_required_flag),
     );
     // The non-secret scalars alone: the locus tower (`op_auth` -> `hub` ->
     // `front` -> `conn`, `web`) is assembled from them by the `params` defaults
@@ -540,6 +493,8 @@ fn main() {
         node_id: node_id,
         node_url: node_url,
         ui_dir: ui_dir,
+        auth_required: auth_required,
+        ui_enabled: len(ui_dir) > 0,
         bind: bind,
     };
 }
