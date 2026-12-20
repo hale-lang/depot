@@ -38,8 +38,30 @@ api NotesApi {
   ```
 - **Request assembly:** `http::Rest` automatically fills request struct fields from `{path}` params, `?query` params, and JSON body fields (including `x?: T` optional PATCH fields!).
 - **Automatic HTTP behavior:** `405 Method Not Allowed` with `Allow` header on wrong method, `404` on unknown path, `415` on non-JSON write bodies, `204` omits body, `HEAD` runs `GET`.
-- **Static assets / SSE on the same port (`fallback:`):** pass a `std::http::Handler` param field (`fallback: self.front`) placed on the **same `async_io` pool** as `web`. Unmatched paths reach `fallback`; paths claimed by `api` rows never do.
-- **Unauthenticated access:** use `bearer: std::api::NoBearer = std::api::NoBearer { };` with `anonymous: "public"` on `http::Rest`.
+- **Static assets / probes on the same port (`fallback:`):** pass a `std::http::Handler` param field (`fallback: self.front`) placed on the **same `async_io` pool** as `web`. Unmatched paths reach `fallback`; paths claimed by `api` rows never do. Keep `fallback:` strictly to non-RPC HTTP routes (`/healthz`, `/metrics`, static SPA UI, raw streams) — put JSON admin endpoints on `api` with `requires: [admin]` instead!
+- **Declarative role guards (`role`, `requires: [admin]`, `std::api::RoleSource`, `[environments.<env>.roles]`):**
+  Never hand-route bearer-gated JSON admin endpoints in `fallback:`! Declare `role admin;` beside your `api`, attach `requires: [admin]` to admin rows (and `ws::Hub` `bindings`), implement a `@sealed` `std::api::RoleSource` (`fn holds(p: std::api::Principal, r: String) -> Bool`), and wire `principals:` + `roles:` + `anonymous: "public"` on `http::Rest` (plus `[environments.<env>.roles]` with `admin = []` in `hale.toml` when no OS uid/gid holds the role):
+  ```hale
+  /// An operator holding the admin bearer token.
+  role admin;
+
+  api DepotApi {
+      rpc StorageRouter::stats at "GET /api/stats";                                  // public (anonymous ok)
+      rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin];
+  }
+
+  @sealed
+  locus AdminRoles {
+      params { open_dev: Bool = false; }
+      fn holds(p: std::api::Principal, r: String) -> Bool {
+          if r != "admin" { return false; }
+          return self.open_dev || p.name == "operator";
+      }
+  }
+  // http::Rest { bind: ..., codec: json, principals: self.op_auth, roles: self.grants, anonymous: "public", fallback: self.fallback, hubs: [("/admin/v1/ws", self.hub)] }
+  // Refusals: missing bearer on a `requires: [admin]` row -> HTTP 403; invalid bearer -> HTTP 401.
+  // Use `std::api::NoBearer` ONLY when a surface has zero bearer-authenticated routes.
+  ```
 - **`http::Rest` error status & JSON body table:**
 
   | Error Variant Annotation | HTTP Status | Serialized Wire Body |

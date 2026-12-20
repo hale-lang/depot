@@ -82,8 +82,8 @@
       "id": "http-and-api",
       "path": "topics/http-and-api.md",
       "title": "HTTP Servers & Declarative api Surfaces",
-      "summary": "Declarative api + http::Rest, {param} request-field law, 404/409/422 status mapping table, fallback handlers, std::http::Server NUL-safe body_bytes & takeover_raw binary downloads, bus+Server co-hosting, and is_route short-circuit gotcha.",
-      "keywords": ["api", "http::Rest", "route param", "status", "@not_found", "@conflict", "422", "fallback", "NoBearer", "std::http::Server", "body_bytes", "takeover_raw", "send_fd", "is_route", "path_param"],
+      "summary": "Declarative api + http::Rest (role/requires/[environments.<env>.roles] + RoleSource RBAC, {param} request-field law, 404/409/422 status mapping, pure non-RPC fallback), std::http::Server NUL-safe body_bytes & takeover_raw binary downloads, bus+Server co-hosting, and is_route short-circuit gotcha.",
+      "keywords": ["api", "http::Rest", "role", "requires", "RoleSource", "environments.roles", "route param", "status", "@not_found", "@conflict", "422", "fallback", "NoBearer", "std::http::Server", "body_bytes", "takeover_raw", "send_fd", "is_route", "path_param"],
       "links": ["data-and-codecs", "systems-and-secrets", "loci-and-packages", "pond-ecosystem"]
     },
     {
