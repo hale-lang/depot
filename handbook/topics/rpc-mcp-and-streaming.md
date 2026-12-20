@@ -2,7 +2,7 @@
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [http-and-api.md](http-and-api.md) · [architecture-and-laws.md](architecture-and-laws.md) · [units-and-strong-types.md](units-and-strong-types.md) · [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl)
 
-All five surfaces below are built into the Hale 0.46 compiler (not free functions under `std::`, so `hale doc --stdlib` may not list them yet). Every signature and constraint below is compiler-verified with `hale verify` (`0 findings`) in [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl).
+All five surfaces below are built into the compiler and documented directly via `hale doc` (`hale 0.53.0+` `#2529`: try `hale doc ws::Hub`, `hale doc mcp::Rpc`, `hale doc unix::Rpc`, `hale doc @repo`, `hale doc api::serve`, `hale doc takeover_raw`). Every signature and constraint below is compiler-verified with `hale verify` (`0 findings`) in [recipes/frontier/app/main.hl](../recipes/frontier/app/main.hl).
 
 ## 1. `@repo(T)` Repositories
 
@@ -126,7 +126,7 @@ if req.method == "GET" && req.path == "/events" {
 }
 ```
 
-- Always annotate `handle` with `@unbounded` so `hale verify` passes with `0 findings`, and place the fallback locus on the same `cooperative(pool = edge) where async_io` pool as `web`.
+- Avoid bare `@unbounded` on `handle` in production DNA services (per the DNA standard, prefer `@bounded_by(...)` or per-iteration scratch helpers; use `@unbounded` only with a `// GH #<issue>` comment). Place the fallback locus on the same `cooperative(pool = edge) where async_io` pool as `web`. Note (`hale #2528`): `std::http::Server` currently writes `Response.body` even on `HEAD` requests, so send head-only `HEAD` responses via `takeover_raw: true` (see `hale doc std::http::Response`).
 
 ## 4. MCP Server (`mcp::Rpc`) & Custom `BearerSource`
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.7.0",
-  "hale_version": "0.52.0",
+  "handbook_version": "3.8.0",
+  "hale_version": "0.53.0",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -10,7 +10,7 @@
       "path": "HAT.md",
       "extract_fenced_block": true,
       "max_approx_tokens": 1600,
-      "summary": "Tier-0 always-on Hale 0.52.0 builder hat: %DESIGN v1 worldview, hale doc --sigs, pond ecosystem, strong units & shared constitutions, apps/lib/proto layout, top gotchas, and fast compiler-oracle hygiene."
+      "summary": "Tier-0 always-on Hale 0.53.0 builder hat: %DESIGN v1 worldview, DNA architectural standard (no silent @unbounded, @sealed secrets), hale doc --sigs, pond ecosystem, strong units & shared constitutions, apps/lib/proto layout, top gotchas, and fast compiler-oracle hygiene."
     },
     {
       "id": "hale-planner",
@@ -146,8 +146,8 @@
       "id": "dna-and-habitat",
       "path": "topics/dna-and-habitat.md",
       "title": "Autonomous Organisms (dna) & Infrastructure (habitat)",
-      "summary": "Tier-1 orientation for dna::Dna organisms, record/memory/nerves/head/spine/legs/skin anatomy, 0.46.0 thoughts layer (goals/concerns/initiatives), head-issued delegate keys (hale dna key), and local/remote hale habitat.",
-      "keywords": ["dna", "habitat", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "thoughts", "goals", "concerns", "initiatives", "hale dna key", "delegate", "hale habitat", "TLS"],
+      "summary": "DNA Architectural Engineering Standard (no silent @unbounded, @sealed secrets, spec/ contracts, api::client, std::api::test::Rpc, @no_syscall/@deterministic/@runs_under, std::observe::Probes), heart events (app.<app>.<event>), organism anatomy, thoughts layer, delegate keys, and hale habitat.",
+      "keywords": ["dna", "habitat", "standard", "organism", "record", "memory", "nerves", "head", "spine", "legs", "skin", "heart", "app.<app>.<event>", "@bounded_by", "no silent @unbounded", "spec/", "api::client", "std::api::test::Rpc", "@no_syscall", "@deterministic", "@runs_under", "std::observe::Probes", "thoughts", "hale dna key", "delegate", "hale habitat", "TLS"],
       "links": ["architecture-and-laws", "systems-and-secrets", "web-ui-and-habitat-face"]
     },
     {

@@ -1,4 +1,4 @@
-# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.46.0`)
+# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.53.0`)
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [recipes/systems/](../recipes/systems/app/main.hl)
 
@@ -8,7 +8,7 @@ Use this node whenever a seed touches **filesystem I/O**, **binary `Bytes`**, **
 
 ## 1. Secret Confinement & `Credential.reveal_text()` Taint Law (`0.44.0`)
 
-Load secrets directly inside a **`@sealed`** locus — never pass raw secret strings across locus boundaries or into `params` from outside:
+Load secrets directly inside a **`@sealed`** locus via `std::secret` — **never** read secrets from environment variables into plain `String` bindings, pass them on CLI flags/child command lines, or pass raw secret strings across locus boundaries (DNA Architectural Engineering Standard):
 
 ```hale
 @sealed
@@ -21,7 +21,7 @@ locus SignedClient {
 }
 ```
 
-- **Sources & precedence:** `env_var` wins over `vault`. `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes).
+- **Sources & precedence:** `env_var` wins over `vault`. `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`$HALE_VAULT_DIR/<slot>` or `~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes). *(Note on `0.53.0`: `Credential` accepts `env_var:` and `vault:` — including Habitat `[dna.secrets.*]` slots via `vault: std::env::var("HALE_SECRET_...")` — while `Signer` currently accepts `env_var:` and `key_file:`.)*
 - **Prefer `std::secret::Signer` when you only need HMAC sign/verify (zero `reveal_text()` needed!):**
   - `std::secret::Signer` (`params { env_var: String; key_file: String; key: Bytes; decode: String }`) loads the key from `env_var` (or `key_file`) and exposes `.ready() -> Bool`, `.sign(Bytes) -> Bytes` (HMAC-SHA256), `.sign_512(Bytes) -> Bytes`, and `.verify(Bytes, Bytes) -> Bool` — failing closed (`ready() == false`, empty MAC, `verify == false`) when unset, without ever exposing key bytes!
   - Combine with `std::hex::encode` / `std::hex::decode` for signed presigned URLs or receipts, and test deterministically in `*_test.hl` by writing a temp file and passing `std::secret::Signer { env_var: "", key_file: tmp_key_path }`:

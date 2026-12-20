@@ -76,4 +76,4 @@ fn save(data_file: String, payload: String) fallible(IoError) {
 ## 4. `hale verify` Advisories (When Running Strict Verification)
 
 - `hale verify` fails on warnings as well as errors (including unbounded-allocation advisories on long-lived handlers/loops, `hot-path copy` warnings, and orphaned `///` doc comments).
-- Annotate intentional domain-capped mutations with `@bounded_by(pool_or_field)` (or `@unbounded` if genuinely unbounded) — this applies to **bus `subscribe` handlers and `run()` loops** just as much as HTTP handlers!
+- **No silent `@unbounded` (DNA Engineering Standard):** Refactor per-iteration growth into a helper method (whose scratch arena reclaims on return) or prove domain-capped mutations with `@bounded_by(pool_or_field)` — this applies to **bus `subscribe` handlers and `run()` loops** just as much as HTTP handlers! Reserve `@unbounded` strictly for unanalyzed growth accompanied by a `// GH #<issue>` comment.

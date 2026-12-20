@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.7 · Hale 0.51.0)
+# Hale Agent Handbook (v3.8 · Hale 0.53.0)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -71,14 +71,14 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 6. **`api` `{param}` ⇄ request field law:** Every `{param}` in an `api` route MUST name a field on that RPC's request record; adapt the request record rather than breaking a locked route. Unannotated error variants map to **`422`** (use `@not_found`→404, `@conflict`→409).
 7. **Bus, placement & multi-binary boot order:** In `params { }`, declare subscribers **before** publishers that fire at `birth`. In `placement { }`, put blocking `std::io::fs`/`std::process` loci on plain `cooperative(pool = work);` (NO `where async_io`). Across binaries on `unix(...)`, **start subscribers first** (they create the socket!) after removing any stale `.sock`.
 8. **`Credential.reveal_text()` taint law (`0.44.0`):** Must reach an outbound wire write (`headers`/`body`), whole-value comparison, or `@secret` param in the **same statement** (never `let`-bound/stored/returned). Pure `std::crypto` HMAC/SHA-2, `std::hex::encode`, and `std::text::base64` propagate safely inside that statement!
-9. **`hale verify` advisories:** Annotate bounded mutations in HTTP handlers, **bus subscribers**, and `run()` loops with `@bounded_by(name)` (or `@unbounded`), avoid `hot-path copy` on form cells, and remove orphaned `///` comments.
+9. **`hale verify` advisories & zero silent `@unbounded` (DNA Standard):** Refactor loop/handler growth into per-iteration scratch helpers or prove bounds with `@bounded_by(name)` on HTTP handlers, **bus subscribers**, and `run()` loops — **never leave a bare `@unbounded`** (`@unbounded` is reserved strictly for unanalyzed growth with a `// GH #<issue>` comment). Avoid `hot-path copy` on form cells and orphaned `///` comments.
 10. **Tests (`*_test.hl`) must print NOTHING to `stdout` on pass** (`eprintln` is ok). `hale test` denies `std::process::run`, and `std::io::fs` has **no `rmdir`** (unlink payload files in `dissolve()`).
 11. **`match` uses `->` (NOT `=>`).** No inline `fallible(A | B)` (name a union `type` first). No trailing commas on multi-line `fn` parameter lists. Negative `-1` works directly.
 12. **Method chaining is for `std::str` & `std::bytes` ONLY** (`s.trim()`, `s.cp_count()`, `s.parse_int()`). `Time` uses `std::time::iso8601(t)` (27-char microsecond RFC 3339, NOT `t.iso8601()`!), and `len(s)` is a builtin (NOT `s.len()`).
 13. **Strings & escapes:** One-line raw JSON is **`r#"{"ok":true}"#`**; `"""` MUST end its opening line. `\u{...}`/`\xNN` are lex errors; `String` is NUL-terminated (use `Bytes`/`req.body_bytes` for binary data).
 14. **Raw `std::http::is_route` short-circuit:** A missed `is_route` clears `ctx.params`! Read `path_param(ctx.params, "id")` **after** `is_route` matches, and combine `PATCH || PUT` with `||`.
 15. **Shell & workflow hygiene:** Never dump temp files to dotfiles; never send heredocs (`<<'EOF'`) or multi-line scripts to `Ops::exec` (write a `.sh` file or use one line).
-16. **Fast discovery & compiler oracle (~150ms):** Run **`hale doc --sigs <dir>`** (`0.47.0+`) on `proto/` or `vendor/pond/*` before grepping/reading source, use **`Toolchain::doc`** for `std::`, and put `.hl` on disk early instead of burning rounds reasoning before writing!
+16. **Fast discovery & compiler oracle (~150ms):** On `hale 0.53.0+`, **`hale doc`** covers built-in surfaces (`ws::Hub`, `mcp::Rpc`, `@repo`, `api::serve`), `@form(ring_buffer)`, `takeover_raw`, and every `std::*` symbol (`hale doc --sigs <dir>` for `proto/` or `vendor/pond/*`). Put `.hl` on disk early instead of burning rounds guessing!
 
 ---
 
@@ -97,7 +97,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 - **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, hale verify]`
 - **[topics/testing-and-tools.md](topics/testing-and-tools.md)** `[*_test.hl, std::test::*, test sandbox limits, no rmdir, dissolve() cleanup, Ops::exec shell hygiene, Toolchain::*, hale doc, /// doc comments, __ internal prefix, self-documenting schemas, hale api export/describe/call/watch/admin/iris/replay/bench]`
 - **[topics/language-and-ops-stdlib.md](topics/language-and-ops-stdlib.md)** `[interface, U8..U64, std::math, std::decimal, Drain<T> batch shm_ring, @ffi("c"), hale.toml [ffi], std::log, std::cli::Resolver, std::metrics, std::io::tls]`
-- **[topics/dna-and-habitat.md](topics/dna-and-habitat.md)** `[dna::Dna, organism anatomy, thoughts layer (goals/concerns/initiatives), hale dna key delegate, hale habitat up/graft/upgrade/status, TLS CA]`
+- **[topics/dna-and-habitat.md](topics/dna-and-habitat.md)** `[DNA Architectural Engineering Standard, no silent @unbounded, spec/ contracts, api::client, std::api::test::Rpc, @no_syscall/@deterministic/@runs_under, std::observe::Probes, heart app.<app>.<event>, dna::Dna, thoughts layer, hale dna key, hale habitat]`
 - **[topics/web-ui-and-habitat-face.md](topics/web-ui-and-habitat-face.md)** `[[dna.ui.admin], operator-token, single-origin SPA fallback, binary font takeover_raw, SSE via fetch, @hale/tokens, @hale/components, dna/face zero-build CSS]`
 - **[README.md](README.md)** `[fold-in guide for hale/wand, 3-tier token budgets, primer.sh 1-to-1 mapping, verify_handbook.sh CI gate]`
 - **Compiler-Verified Recipes (checked, tested, formatted & verified with 0 findings via [verify_handbook.sh](verify_handbook.sh)):**

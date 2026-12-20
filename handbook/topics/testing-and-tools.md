@@ -17,8 +17,11 @@ hale doc --sigs --stdlib std::time          # compact 15-line stdlib signature o
   - `Toolchain::doc { topic: "std::json" }` — lists all signatures in `std::json`
   - `Toolchain::doc { topic: "std::str::cut_last" }` — full entry for one symbol
   - `Toolchain::doc { topic: "parse_int" }` — searches every stdlib module
-- **Full CLI docs (`hale 0.44.0+`):**
+- **Full CLI docs (`hale 0.53.0+` `#2529`):** Covers every `std::*` module AND built-in language/transport surfaces (`ws::Hub`, `udp::Hub`, `http::Rest`, `http::Rpc`, `mcp::Rpc`, `grpc::Rpc`, `unix::Rpc`, `api::serve`, `@repo`, `@form` ring_buffer/hashmap/heap/lru_cache/vec/set with exact return types, `takeover_raw`, `std::http::Server`/`Handler`/`Response`):
 ```sh
+hale doc ws::Hub                   # built-in surface fields, rules & runnable example
+hale doc ring_buffer               # @form synthesized methods with exact return types
+hale doc takeover_raw              # std::http::Response wire & HEAD details
 hale doc std::json                 # one stdlib module (all entries with prose)
 hale doc std::str::cut_last        # one stdlib symbol (full signature + effects)
 hale doc --stdlib parse_int        # keyword search across stdlib (nearest first)
@@ -92,7 +95,7 @@ Treat `///` doc comments as part of the public contract — `hale doc`, `hale do
       dissolve() { std::io::fs::unlink(self.path) or discard; }
   }
   ```
-- **In-process HTTP testing:** Construct `let api = app::Api { ... };` and call `api.handle(std::http::Request { method: "POST", path: "/api/...", body: r#"..."# })` directly — no ports, no sleeps, deterministic and instantaneous.
+- **In-process HTTP & RPC testing:** Test declarative `api` surfaces via **`std::api::test::Rpc`** (DNA standard; see `hale doc std::api::test::Rpc`), and use `FakeModel` / `RecordedModel` tapes instead of live LLM calls. For raw `std::http::Handler` loci, construct `let api = app::Api { ... };` and call `api.handle(std::http::Request { method: "POST", path: "/api/...", body: r#"..."# })` directly — no ports, no sleeps, deterministic and instantaneous.
 
 ## 4. Agent Shell Hygiene (`Ops::exec`)
 
@@ -106,7 +109,9 @@ Beyond `check` / `test` / `verify` / `build` / `fmt` / `doc`, the `hale` CLI shi
 
 | Command | Purpose |
 |---|---|
-| `hale api export --surface <S> [--out <dir> \| --check <dir>] <seed>` | Export (or CI-diff with `--check`) a surface's OpenAPI, JSON Schema, MCP manifest, description, and digest |
+| `hale api export --surface <S> [--out <dir> \| --check <dir>] <seed>` | Export (or CI-diff with `--check`) a surface's OpenAPI, JSON Schema, MCP manifest, `.proto`, description, and digest into `spec/` |
+| `hale api client --surface <S> --lang hale\|ts\|js [--out <f> \| --check <f>] <seed>` | Generate (or CI-check for drift) a digest-verified Hale, TypeScript, or zero-build JSDoc JS client |
+| `hale api import <openapi\|mcp> --as <N>` / `hale api drift <seed>` | Import an external `api NAME from openapi\|mcp` surface and detect upstream contract drift |
 | `hale describe <sock\|endpoint>` | Inspect a running `unix:<path>` or `http://host:port` exposure's members and schemas (`--json`, `--bearer`) |
 | `hale call <sock\|endpoint> <Member::fn> [<json>]` | Invoke one RPC on a running exposure (`--bearer`, `--digest`, `--raw`) |
 | `hale watch <ws://hub> <topic>` | Subscribe to a live `ws::Hub` topic stream and print frames as they arrive |
