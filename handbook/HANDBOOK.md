@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.9 · Hale 0.54+)
+# Hale Agent Handbook (v3.9.1 · Hale 0.54+)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -37,27 +37,34 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 
 ---
 
-## 2. Think in Hale First (Architecture & Idioms — Never Write "C-in-Hale")
+## 2. Think in Hale First (Prioritized by Payoff — Don't Confuse Bug Prevention with Sugar)
+
+### Tier A — High-ROI / Bug-Eliminating Idioms *(Adopt in greenfield AND prioritize when retrofitting existing code)*
 
 | If you're about to write… | Reach for this in Hale instead | Read node |
 |---|---|---|
+| Bare `Int` for ms/ns/secs, bytes, money, priorities, counts, IDs *(biggest bug-prevention win!)* | **`quantity Int in B`**, **`Duration`/`Time`**, **`Int { range: 1..=10; }`**, **`distinct Int`/`U64`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
 | One monolithic `fn main()` or laws in `.md` prose | **`policy/law.hl` shared `constitution` + `hale.toml` `--matrix` + `@sealed` + `claims { adopt ...; }`** | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
-| Bare `Int` for IDs, sizes, money, priorities, counts, ports | **`distinct Int`/`U64`**, **`quantity Int in B`** (`100MiB`, `0B`), **`Int { range: 1..=10; }`** + `hale check --units` | [topics/units-and-strong-types.md](topics/units-and-strong-types.md) |
+| `valid_priority(s)` / `column_from_str(s)` string ladders | **Auto-generated `E::parse(s)` / `E::name(v)` / `E::variants`** *(every payload-free enum has these; add `@wire_case(snake)` for wire casing & direct stringification)* | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
+| Secrets passed as plain `String` params or CLI flags | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
+| Sibling components calling each other directly | **`topic` + `bus { publish; subscribe; }`** (`Topic <- ev;`) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
+| Linear `while` `find_index()` + `clone_cards()` + delete rebuild | **`@form(hashmap)`** (`capacity { pool entries of T indexed_by id; }`: `set`/`get`/`remove`) | [topics/collections-and-state.md](topics/collections-and-state.md) |
 | Manual `is_route` + 405 + JSON error escaping | **`api` surface + `http::Rest`** (`at "PATCH /api/x/{id}"`, `status:`, `@not_found`, `fallback:`) | [topics/http-and-api.md](topics/http-and-api.md) |
 | Custom WebSocket / SSE / MCP / Unix-RPC / DB repo glue | **`@repo(T)`**, mounted **`ws::Hub`**, **`std::http::SseWriter`**, **`mcp::Rpc`**, **`unix::Rpc`** | [topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md) |
-| Sibling components calling each other directly | **`topic` + `bus { publish; subscribe; }`** (`Topic <- ev;`) | [topics/architecture-and-laws.md](topics/architecture-and-laws.md) |
-| Manual `has_title`/`has_tags` PATCH struct + `find_string_field` | **`x?: T` optional fields** + **`Type::api_decode` / `Type::api_encode`** (auto `has_x`!) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
-| `valid_priority(s)` / `column_from_str(s)` ladders | **`@wire_case(snake) type E = enum { ... };`** + auto **`E::parse(s)`** & **`E::name(v)`** | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
-| `String` timestamps + `now_iso()` helpers | Native **`Time`** (`std::time::current()`, `std::time::iso8601(t)`; 27-char RFC 3339!) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
-| Linear `while` `find_index()` + `clone_cards()` + delete rebuild | **`@form(hashmap)`** (`capacity { pool entries of T indexed_by id; }`: `set`/`get`/`remove`) | [topics/collections-and-state.md](topics/collections-and-state.md) |
-| Manual UTF-8 byte loop or `/` scanner (`byte_at == 47`) | **`s.cp_count()`**, **`p.cut_last("/")`**, **`s.trim().lower()`**, **`s[lo..hi]`**, **`b'/'`** | [topics/strings-and-json.md](topics/strings-and-json.md) |
 | Hand-rolling NATS, Postgres, SQLite, migrations, TUI, or unit tables | Vendor **`hale-lang/pond`** (`[deps] pond = ...` + `hale fetch` + `vendor/pond/realtime/nats`, `pq`, `sqlite`, `units`, …) | [topics/pond-ecosystem.md](topics/pond-ecosystem.md) |
 | Building a standalone or Habitat admin web UI from scratch | **Hale UI kit** (`@hale/tokens` + `@hale/components`, or zero-build `dna/face` CSS) served single-origin via `fallback:` + `[dna.ui.admin]` | [topics/web-ui-and-habitat-face.md](topics/web-ui-and-habitat-face.md) |
 | Interfaces, `@ffi("c")`, `Drain<T>` batch rings, logging, CLI config, metrics, TLS | Structural **`interface`**, **`@ffi("c")`**, **`std::log`**, **`std::cli::Resolver`**, **`std::metrics`**, **`std::io::tls`** | [topics/language-and-ops-stdlib.md](topics/language-and-ops-stdlib.md) |
-| Secrets passed as plain `String` params or hand-rolled hex | **`@sealed` + `std::secret::Signer`** (zero-reveal HMAC) or **`Credential`** (`reveal_text()` + `std::crypto` + `std::hex::encode` inline) | [topics/systems-and-secrets.md](topics/systems-and-secrets.md) |
-| `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
-| Shell `for`-loops or grepping `proto/` / `vendor/pond/*` | **`hale doc --sigs <dir>`** (`0.47.0+`) & **`Toolchain::doc`** (`hale doc --sigs --stdlib std::<ns>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
 | Hand-maintained README config/API tables that drift | **Pure schema seed + `///` on `type`/`enum`/fields/`locus`/`api`** (`__` for internal helpers) → live **`hale doc`** / **`hale api export`** | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
+| Shell `for`-loops or grepping `proto/` / `vendor/pond/*` | **`hale doc --sigs <dir>`** (`0.47.0+`) & **`Toolchain::doc`** (`hale doc --sigs --stdlib std::<ns>`) | [topics/testing-and-tools.md](topics/testing-and-tools.md) |
+
+### Tier B — Greenfield Ergonomics *(Great for new code; low ROI / optional churn on already-working code)*
+
+| If you're writing new code and about to write… | Cleaner Hale form *(skip retrofitting stable schemas for this alone)* | Read node |
+|---|---|---|
+| Manual `has_title` + `title` PATCH fields | **`x?: T` optional fields** + **`Type::api_decode` / `Type::api_encode`** *(desugars to the same two fields; don't renumber stable protobufs just for sugar)* | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
+| `String` timestamps + `now_iso()` helpers | Native **`Time`** (`std::time::current()`, `std::time::iso8601(t)`; 27-char RFC 3339) | [topics/data-and-codecs.md](topics/data-and-codecs.md) |
+| Manual UTF-8 byte loop or `/` scanner (`byte_at == 47`) | **`s.cp_count()`**, **`p.cut_last("/")`**, **`s.trim().lower()`**, **`s[lo..hi]`**, **`b'/'`** | [topics/strings-and-json.md](topics/strings-and-json.md) |
+| `if s == "a" ... else if s == "b" ...` | **`match s { "a" \| "b" -> ..., _ -> ... }`** and **`.Variant`** shorthand | [topics/errors-and-control.md](topics/errors-and-control.md) |
 
 ---
 
@@ -71,7 +78,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 6. **`api` `{param}` ⇄ request field law:** Every `{param}` in an `api` route MUST name a field on that RPC's request record; adapt the request record rather than breaking a locked route. Unannotated error variants map to **`422`** (use `@not_found`→404, `@conflict`→409).
 7. **Bus, placement & multi-binary boot order:** In `params { }`, declare subscribers **before** publishers that fire at `birth`. In `placement { }`, on `0.54+` (`#2533`) `std::io::fs`, `std::io::file`, and DNS park cleanly on `where async_io` pools (treat file calls like `sleep` — **re-read locus fields afterward**); only `std::process` and stdin still require plain `cooperative(pool = work);`. Across binaries on `unix(...)`, **start subscribers first** (they create the socket!) after removing any stale `.sock`.
 8. **`Credential.reveal_text()` taint law (`0.44.0`):** Must reach an outbound wire write (`headers`/`body`), whole-value comparison, or `@secret` param in the **same statement** (never `let`-bound/stored/returned). Pure `std::crypto` HMAC/SHA-2, `std::hex::encode`, and `std::text::base64` propagate safely inside that statement!
-9. **`hale verify` advisories & zero silent `@unbounded` (DNA Standard):** Refactor loop/handler growth into per-iteration scratch helpers or prove bounds with `@bounded_by(name)` on HTTP handlers, **bus subscribers**, and `run()` loops — **never leave a bare `@unbounded`** (`@unbounded` is reserved strictly for unanalyzed growth with a `// GH #<issue>` comment). Avoid `hot-path copy` on form cells and orphaned `///` comments.
+9. **`hale verify` advisories & zero silent `@unbounded` (DNA Standard):** Refactor loop/handler growth into per-iteration scratch helpers or prove bounds with `@bounded_by(name)` on HTTP handlers, **bus subscribers**, and `run()` loops — **never leave a silent bare `@unbounded`** (when `@unbounded` is genuinely needed, pair it with an explicit justification comment naming the external bound or tracking issue). Avoid `hot-path copy` on form cells and orphaned `///` comments.
 10. **Tests (`*_test.hl`) must print NOTHING to `stdout` on pass** (`eprintln` is ok). `hale test` denies `std::process::run`, and `std::io::fs` has **no `rmdir`** (unlink payload files in `dissolve()`).
 11. **`match` uses `->` (NOT `=>`).** No inline `fallible(A | B)` (name a union `type` first). No trailing commas on multi-line `fn` parameter lists. Negative `-1` works directly.
 12. **Method chaining is for `std::str` & `std::bytes` ONLY** (`s.trim()`, `s.cp_count()`, `s.parse_int()`). `Time` uses `std::time::iso8601(t)` (27-char microsecond RFC 3339, NOT `t.iso8601()`!), and `len(s)` is a builtin (NOT `s.len()`).

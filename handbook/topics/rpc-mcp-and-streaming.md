@@ -126,7 +126,7 @@ if req.method == "GET" && req.path == "/events" {
 }
 ```
 
-- Avoid bare `@unbounded` on `handle` in production DNA services (per the DNA standard, prefer `@bounded_by(...)` or per-iteration scratch helpers; use `@unbounded` only with a `// GH #<issue>` comment). Place the fallback locus on the same `cooperative(pool = edge) where async_io` pool as `web`. Note (`hale #2528`): `std::http::Server` currently writes `Response.body` even on `HEAD` requests, so send head-only `HEAD` responses via `takeover_raw: true` (see `hale doc std::http::Response`).
+- Avoid silent bare `@unbounded` on `handle` in production DNA services (per the DNA standard, prefer `@bounded_by(...)` or per-iteration scratch helpers; where `@unbounded` is genuinely required, add an explicit bound-rationale comment). Place the fallback locus on the same `cooperative(pool = edge) where async_io` pool as `web`. Note (`hale #2528`): `std::http::Server` currently writes `Response.body` even on `HEAD` requests, so send head-only `HEAD` responses via `takeover_raw: true` (see `hale doc std::http::Response`).
 
 ## 4. MCP Server (`mcp::Rpc`) & Custom `BearerSource`
 

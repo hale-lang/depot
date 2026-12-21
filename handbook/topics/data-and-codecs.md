@@ -44,19 +44,24 @@ type PatchCard {
   - *Gotcha:* `Type::from_json` / `Type::to_json` treats `has_x` as a literal JSON key — prefer `api_decode` / `api_encode` uniformly!
   - **`JsonError` fields:** `err.kind` (`"missing_field"`, `"wrong_type"`, `"invalid"`, …) and `err.field` (field name).
 - `?` is valid **only** on record fields (never on params, locals, or return types — use `fallible(E)` for computations that can fail).
+- **Retrofit note:** `x?: T` desugars to the exact `(x: T, has_x: Bool)` pair you would write by hand. Prefer it in greenfield structs; on an existing stable codebase (especially one with committed protobuf/wire layouts), converting working manual `has_*` fields is cosmetic and rarely worth schema churn on its own.
 
-## 3. Enums (`@wire_case`, Auto `parse`/`name`/`variants`)
+## 3. Enums (Auto `parse`/`name`/`variants` & `@wire_case`)
 
-Never hand-write `valid_priority(s)` or `column_from_str(s)`! The compiler generates 4 operations for every payload-free enum `E`:
+Never hand-write `valid_priority(s)` or `column_from_str(s)`! The compiler generates 4 operations automatically for **every** payload-free enum `E` — **even without `@wire_case`** (a plain enum uses its declared variant names such as `"Todo"` / `"FastPath"`):
 
 ```hale
+type Mode = enum { FastPath, SlowPath };
+// Already generated without @wire_case:
+//   Mode::parse("FastPath") -> Mode fallible(ParseError)
+//   Mode::name(Mode::FastPath) -> "FastPath"
+//   Mode::variants -> [Mode; 2],  Mode::index(v) -> Int
+
+// Add @wire_case(...) when you want transformed wire casing AND direct stringification:
 @wire_case(snake)
 type Column = enum { Todo, Doing, Done };
-// Generated automatically:
-//   Column::parse(s) -> Column fallible(ParseError)   // "doing" -> Column::Doing
-//   Column::name(v)  -> String                        // Column::Doing -> "doing"
-//   Column::variants                                  // [Column; 3] value (no parens)
-//   Column::index(v) -> Int                           // 0, 1, 2
+//   Column::parse("doing") -> Column fallible(ParseError)
+//   Column::name(Column::Doing) -> "doing"
 ```
 
 - `@wire_case` supports `snake`, `screaming_snake`, `kebab`, `lower`.
