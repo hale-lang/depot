@@ -216,6 +216,9 @@ fn run_checks() fallible(CheckErr) {
     // ── Multipart upload session helpers ──────────────────────────────────────
     run_multipart_checks() or raise;
 
+    // ── Admin-configured payload routing (routing-v1) ──────────────────────────
+    run_routing_checks() or raise;
+
     // ── Auction wire records: defaults and round-trip ──────────────────────────
     let req = proto::PlacementBidReq::api_decode(
         r#"{"auction_id":"a-1","bucket":"logs","key":"a","backend":"local","size":1024,"storage_class":"hot","reply_to":"_INBOX.x"}"#,
@@ -924,4 +927,629 @@ fn run_multipart_checks() fallible(CheckErr) {
         !std::str::contains(abort_payload, "t-2"),
         "abort payload does not contain complete ticket_id",
     );
+}
+
+// ── Admin-configured payload routing (routing-v1) ─────────────────────────────
+
+/// A routing rule with everything defaulted but its id, for the resolver tests.
+fn routing_rule(id: String) -> proto::RoutingRule {
+    let at = std::time::current();
+    return proto::RoutingRule { id: id, created_at: at, updated_at: at };
+}
+
+/// An upload dry-run request for the resolver tests.
+fn explain_req(
+    bucket: String,
+    key: String,
+    size: proto::ByteCount,
+    content_type: String,
+    payload_kind: String
+) -> proto::RouteExplainReq {
+    return proto::RouteExplainReq {
+        bucket: bucket,
+        key: key,
+        size: size,
+        content_type: content_type,
+        payload_kind: payload_kind,
+    };
+}
+
+fn run_routing_checks() fallible(CheckErr) {
+    // ── validate_rule_id: 2..64, [a-z0-9] start, [a-z0-9._-] tail, never "explain"
+    std::test::assert(proto::validate_rule_id("r1"), "min length rule id accepted");
+    std::test::assert(proto::validate_rule_id("backup-2026"), "dashes and digits accepted");
+    std::test::assert(proto::validate_rule_id("a.b_c-d"), "dot underscore dash tail accepted");
+    std::test::assert(proto::validate_rule_id("0zone"), "leading digit accepted");
+    std::test::assert(proto::validate_rule_id(std::str::repeat("r", 64)), "max length 64 accepted");
+    std::test::assert(!proto::validate_rule_id(""), "empty rule id rejected");
+    std::test::assert(!proto::validate_rule_id("r"), "too-short rule id rejected");
+    std::test::assert(
+        !proto::validate_rule_id(std::str::repeat("r", 65)),
+        "too-long rule id rejected",
+    );
+    std::test::assert(!proto::validate_rule_id("Backup"), "uppercase rejected");
+    std::test::assert(!proto::validate_rule_id("a1-B"), "uppercase tail rejected");
+    std::test::assert(!proto::validate_rule_id("-backup"), "leading dash rejected");
+    std::test::assert(!proto::validate_rule_id(".backup"), "leading dot rejected");
+    std::test::assert(!proto::validate_rule_id("back up"), "space rejected");
+    std::test::assert(!proto::validate_rule_id("back/up"), "slash rejected");
+    std::test::assert(!proto::validate_rule_id("explain"), "reserved explain id rejected");
+    std::test::assert(
+        proto::validate_rule_id("explain-route"),
+        "an id merely containing explain is fine",
+    );
+
+    // ── validate_payload_kind: empty OR 1..64 [a-z0-9] start + [a-z0-9._-] tail ──
+    std::test::assert(proto::validate_payload_kind(""), "empty payload kind allowed");
+    std::test::assert(proto::validate_payload_kind("backup"), "plain payload kind");
+    std::test::assert(proto::validate_payload_kind("db.wal-01_x"), "tail punctuation allowed");
+    std::test::assert(proto::validate_payload_kind("x"), "single-char payload kind allowed");
+    std::test::assert(proto::validate_payload_kind("explain"), "explain is a fine payload kind");
+    std::test::assert(
+        proto::validate_payload_kind(std::str::repeat("k", 64)),
+        "max payload kind length 64",
+    );
+    std::test::assert(
+        !proto::validate_payload_kind(std::str::repeat("k", 65)),
+        "too long payload kind rejected",
+    );
+    std::test::assert(!proto::validate_payload_kind("Backup"), "uppercase payload kind rejected");
+    std::test::assert(!proto::validate_payload_kind("-backup"), "leading dash payload kind");
+    std::test::assert(!proto::validate_payload_kind("back up"), "space payload kind rejected");
+    std::test::assert(!proto::validate_payload_kind("back/up"), "slash payload kind rejected");
+
+    // ── route_copy: every field of the rule survives a structural copy ──────────
+    let at = std::time::current();
+    let mut src = routing_rule("backup-to-mount");
+    src.name = "backups to mount";
+    src.priority = proto::PriorityLevel(2) or clamp;
+    src.enabled = true;
+    src.bucket = "logs";
+    src.key_prefix = "db/";
+    src.content_type_prefix = "application/";
+    src.payload_kind = "backup";
+    src.min_size = 1KiB;
+    src.max_size = 100MiB;
+    src.backend = proto::BackendKind::Mount;
+    src.storage_class = proto::StorageClass::Cold;
+    src.preferred_node = "node-2";
+    let cp = proto::route_copy(src);
+    std::test::assert_eq_str(cp.id, "backup-to-mount", "copy keeps id");
+    std::test::assert_eq_str(cp.name, "backups to mount", "copy keeps name");
+    std::test::assert_eq_int(Int(cp.priority), 2, "copy keeps priority");
+    std::test::assert(cp.enabled, "copy keeps enabled");
+    std::test::assert_eq_str(cp.bucket, "logs", "copy keeps bucket");
+    std::test::assert_eq_str(cp.key_prefix, "db/", "copy keeps key_prefix");
+    std::test::assert_eq_str(cp.content_type_prefix, "application/", "copy keeps ct prefix");
+    std::test::assert_eq_str(cp.payload_kind, "backup", "copy keeps payload_kind");
+    std::test::assert(cp.min_size == 1KiB, "copy keeps min_size");
+    std::test::assert(cp.max_size == 100MiB, "copy keeps max_size");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(cp.backend),
+        "mount",
+        "copy keeps backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(cp.storage_class),
+        "cold",
+        "copy keeps storage_class",
+    );
+    std::test::assert_eq_str(cp.preferred_node, "node-2", "copy keeps preferred_node");
+    std::test::assert(
+        std::time::unix(cp.created_at) == std::time::unix(at),
+        "copy keeps created_at",
+    );
+
+    // ── rule_matches: every declared predicate must hold ───────────────────────
+    let req = explain_req("logs", "db/wal.bin", 4KiB, "application/octet-stream", "backup");
+    std::test::assert(proto::rule_matches(src, req), "rule with all predicates matches");
+
+    // A fully empty, enabled rule matches any request.
+    let catch_all = routing_rule("catch-all");
+    std::test::assert(
+        proto::rule_matches(catch_all, explain_req("media", "x.jpg", 0KiB, "image/jpeg", "")),
+        "an all-empty enabled rule matches anything",
+    );
+
+    // disabled rules never match, even when every predicate would.
+    let mut off = proto::route_copy(src);
+    off.enabled = false;
+    std::test::assert(!proto::rule_matches(off, req), "disabled rule never matches");
+
+    // exact bucket predicate.
+    let mut r_bucket = proto::route_copy(catch_all);
+    r_bucket.bucket = "logs";
+    std::test::assert(proto::rule_matches(r_bucket, req), "bucket predicate matches exact bucket");
+    std::test::assert(
+        !proto::rule_matches(r_bucket, explain_req("media", "db/wal.bin", 4KiB, "text/plain", "")),
+        "bucket predicate rejects a different bucket",
+    );
+
+    // key_prefix predicate (starts_with).
+    let mut r_key = proto::route_copy(catch_all);
+    r_key.key_prefix = "db/";
+    std::test::assert(proto::rule_matches(r_key, req), "key_prefix matches");
+    std::test::assert(
+        !proto::rule_matches(r_key, explain_req("logs", "media/x.png", 4KiB, "text/plain", "")),
+        "key_prefix rejects a non-prefixed key",
+    );
+
+    // content_type_prefix predicate.
+    let mut r_ct = proto::route_copy(catch_all);
+    r_ct.content_type_prefix = "application/";
+    std::test::assert(proto::rule_matches(r_ct, req), "content_type_prefix matches");
+    std::test::assert(
+        !proto::rule_matches(r_ct, explain_req("logs", "a", 4KiB, "image/png", "")),
+        "content_type_prefix rejects a non-prefixed content type",
+    );
+
+    // payload_kind predicate (exact semantic match).
+    let mut r_kind = proto::route_copy(catch_all);
+    r_kind.payload_kind = "backup";
+    std::test::assert(proto::rule_matches(r_kind, req), "payload_kind matches");
+    std::test::assert(
+        !proto::rule_matches(
+            r_kind,
+            explain_req("logs", "db/wal.bin", 4KiB, "text/plain", "media"),
+        ),
+        "payload_kind rejects a different kind",
+    );
+    std::test::assert(
+        !proto::rule_matches(r_kind, explain_req("logs", "db/wal.bin", 4KiB, "text/plain", "")),
+        "payload_kind rejects an unset kind",
+    );
+
+    // min_size predicate: size must be >= min_size.
+    let mut r_min = proto::route_copy(catch_all);
+    r_min.min_size = 4KiB;
+    std::test::assert(proto::rule_matches(r_min, req), "min_size equal to size matches");
+    std::test::assert(
+        proto::rule_matches(
+            r_min,
+            explain_req("logs", "k", 8KiB, "application/octet-stream", "backup"),
+        ),
+        "size above min_size matches",
+    );
+    std::test::assert(
+        !proto::rule_matches(r_min, explain_req("logs", "k", 1KiB, "text/plain", "backup")),
+        "size below min_size rejected",
+    );
+
+    // max_size predicate: 0KiB means unbounded; otherwise size must be <= max_size.
+    let mut r_max = proto::route_copy(catch_all);
+    r_max.max_size = 4KiB;
+    std::test::assert(proto::rule_matches(r_max, req), "size equal to max_size matches");
+    std::test::assert(
+        !proto::rule_matches(
+            r_max,
+            explain_req("logs", "k", 8KiB, "application/octet-stream", "backup"),
+        ),
+        "size above max_size rejected",
+    );
+    let mut unbounded = proto::route_copy(catch_all);
+    unbounded.max_size = 0KiB;
+    std::test::assert(
+        proto::rule_matches(unbounded, explain_req("logs", "k", 8GiB, "text/plain", "")),
+        "max_size 0KiB leaves the upper bound open",
+    );
+
+    // Every predicate must hold together: one failing predicate rejects the rule.
+    let mut r_both = proto::route_copy(src);
+    r_both.payload_kind = "media";
+    std::test::assert(!proto::rule_matches(r_both, req), "all predicates must hold together");
+
+    // ── resolve_route: lowest priority wins; tie-break on smallest id ──────────
+    let mut one = proto::route_copy(catch_all);
+    one.id = "zone-a";
+    one.name = "zone A";
+    one.priority = proto::PriorityLevel(1) or clamp;
+    one.backend = proto::BackendKind::Mount;
+    one.storage_class = proto::StorageClass::Warm;
+    one.preferred_node = "node-2";
+
+    let mut two = proto::route_copy(catch_all);
+    two.id = "zone-b";
+    two.name = "zone B";
+    two.priority = proto::PriorityLevel(5) or clamp;
+    two.backend = proto::BackendKind::Object;
+    two.storage_class = proto::StorageClass::Cold;
+
+    let mut rules: bounded[proto::RoutingRule; 64] = [];
+    rules.push(two) or raise;
+    rules.push(one) or raise;
+    let decision = proto::resolve_route(
+        rules,
+        req,
+        proto::BackendKind::Local,
+        proto::StorageClass::Hot,
+    );
+    std::test::assert(decision.matched, "lowest-priority rule matches");
+    std::test::assert_eq_str(decision.rule_id, "zone-a", "lowest priority number wins");
+    std::test::assert_eq_str(decision.rule_name, "zone A", "winning rule name reported");
+    std::test::assert_eq_int(Int(decision.priority), 1, "winning priority reported");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(decision.backend),
+        "mount",
+        "winning backend reported",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(decision.storage_class),
+        "warm",
+        "winning storage_class reported",
+    );
+    std::test::assert_eq_str(decision.preferred_node, "node-2", "preferred_node reported");
+    std::test::assert_eq_str(decision.reason, "matched rule zone-a", "decision reason names rule");
+
+    // Tie-break: equal priority -> lexicographically smallest rule id, regardless
+    // of the order the rules arrived in.
+    let mut tie_a = proto::route_copy(catch_all);
+    tie_a.id = "tie-a";
+    tie_a.priority = proto::PriorityLevel(3) or clamp;
+    tie_a.backend = proto::BackendKind::Mount;
+    let mut tie_b = proto::route_copy(catch_all);
+    tie_b.id = "tie-b";
+    tie_b.priority = proto::PriorityLevel(3) or clamp;
+    tie_b.backend = proto::BackendKind::Object;
+    let mut ties: bounded[proto::RoutingRule; 64] = [];
+    ties.push(tie_b) or raise;
+    ties.push(tie_a) or raise;
+    let tie_decision = proto::resolve_route(
+        ties,
+        req,
+        proto::BackendKind::Local,
+        proto::StorageClass::Hot,
+    );
+    std::test::assert_eq_str(tie_decision.rule_id, "tie-a", "smallest id breaks a priority tie");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(tie_decision.backend),
+        "mount",
+        "tie-broken winner's backend reported",
+    );
+
+    // A disabled rule is skipped even with the best priority; the next enabled
+    // match wins instead.
+    let mut disabled_best = proto::route_copy(catch_all);
+    disabled_best.id = "zone-0";
+    disabled_best.enabled = false;
+    disabled_best.priority = proto::PriorityLevel(1) or clamp;
+    disabled_best.backend = proto::BackendKind::Object;
+    let mut skip_rules: bounded[proto::RoutingRule; 64] = [];
+    skip_rules.push(disabled_best) or raise;
+    skip_rules.push(proto::route_copy(two)) or raise;
+    let skip_decision = proto::resolve_route(
+        skip_rules,
+        req,
+        proto::BackendKind::Local,
+        proto::StorageClass::Hot,
+    );
+    std::test::assert_eq_str(
+        skip_decision.rule_id,
+        "zone-b",
+        "a disabled higher-priority rule is skipped",
+    );
+
+    // No rule matches -> bucket default, matched false, reason "bucket default",
+    // and the caller's default backend / storage class echoed back.
+    let mut only_specific = proto::route_copy(catch_all);
+    only_specific.id = "kind-only";
+    only_specific.payload_kind = "media";
+    let mut miss_rules: bounded[proto::RoutingRule; 64] = [];
+    miss_rules.push(only_specific) or raise;
+    let miss = proto::resolve_route(
+        miss_rules,
+        req,
+        proto::BackendKind::Mount,
+        proto::StorageClass::Warm,
+    );
+    std::test::assert(!miss.matched, "no matching rule leaves matched false");
+    std::test::assert_eq_str(miss.rule_id, "", "fallback carries no rule id");
+    std::test::assert_eq_str(miss.reason, "bucket default", "fallback reason is bucket default");
+    std::test::assert_eq_int(Int(miss.priority), 10, "fallback priority is 10");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(miss.backend),
+        "mount",
+        "fallback echoes the default backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(miss.storage_class),
+        "warm",
+        "fallback echoes the default storage class",
+    );
+    std::test::assert_eq_str(miss.preferred_node, "", "fallback pins no node");
+
+    // An empty rule set falls back exactly the same way.
+    let mut no_rules: bounded[proto::RoutingRule; 64] = [];
+    let empty_decision = proto::resolve_route(
+        no_rules,
+        req,
+        proto::BackendKind::Local,
+        proto::StorageClass::Hot,
+    );
+    std::test::assert(!empty_decision.matched, "empty rule set never matches");
+    std::test::assert_eq_str(
+        empty_decision.reason,
+        "bucket default",
+        "empty rule set falls back to the bucket default",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(empty_decision.backend),
+        "local",
+        "empty rule set keeps the catalog default backend",
+    );
+
+    // ── choose_winning_bid_for: unpinned = plain auction, pinned = strict ───────
+    let mut bids: bounded[proto::PlacementBid; 32] = [];
+    bids.push(bid_of("node-1", "http://n1:8096", 1KiB, 0KiB, 0)) or raise;
+    bids.push(bid_of("node-2", "http://n2:8097", 8KiB, 0KiB, 1)) or raise;
+    let unpinned = proto::choose_winning_bid_for(bids, 1KiB, "") or raise;
+    std::test::assert_eq_str(
+        unpinned.node_id,
+        "node-2",
+        "empty preferred_node delegates to the auction",
+    );
+
+    // Pinned: only the named node is eligible, even though node-2 has more headroom.
+    let pinned = proto::choose_winning_bid_for(bids, 1KiB, "node-1") or raise;
+    std::test::assert_eq_str(pinned.node_id, "node-1", "preferred_node pins the winner");
+    std::test::assert_eq_str(
+        pinned.transfer_url,
+        "http://n1:8096",
+        "pinned winner carries its url",
+    );
+
+    // Pinned node with enough headroom for the required size only.
+    let pinned_big = proto::choose_winning_bid_for(bids, 1KiB, "node-2") or raise;
+    std::test::assert_eq_str(pinned_big.node_id, "node-2", "pinned node-2 wins its own auction");
+
+    // Pinned node that did not bid at all -> BackendDown, never a silent fallback.
+    let mut miss_tag = "ok";
+    let _ = proto::choose_winning_bid_for(bids, 1KiB, "node-9") or {
+        miss_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        miss_tag,
+        "preferred node did not bid with sufficient headroom",
+        "pinned node that never bid fails BackendDown",
+    );
+
+    // Pinned node that bid but has too little headroom -> BackendDown.
+    let mut short_tag = "ok";
+    let _ = proto::choose_winning_bid_for(bids, 4KiB, "node-1") or {
+        short_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        short_tag,
+        "preferred node did not bid with sufficient headroom",
+        "pinned node without headroom fails BackendDown",
+    );
+
+    // Pinned node whose bid has an empty transfer_url is ineligible.
+    let mut nobid: bounded[proto::PlacementBid; 32] = [];
+    nobid.push(bid_of("node-1", "", 8KiB, 0KiB, 0)) or raise;
+    nobid.push(bid_of("node-2", "http://n2:8097", 1KiB, 0KiB, 0)) or raise;
+    let mut url_tag = "ok";
+    let _ = proto::choose_winning_bid_for(nobid, 1KiB, "node-1") or {
+        url_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        url_tag,
+        "preferred node did not bid with sufficient headroom",
+        "pinned bid with empty transfer_url is ineligible",
+    );
+
+    // An empty bid set with a pin still fails BackendDown.
+    let mut none_bids: bounded[proto::PlacementBid; 32] = [];
+    let mut none_tag = "ok";
+    let _ = proto::choose_winning_bid_for(none_bids, 1KiB, "node-1") or {
+        none_tag = match err {
+            .BackendDown(m) -> m,
+            _ -> "wrong-variant",
+        };
+        bid_of("node-1", "http://n1:8096", 0KiB, 0KiB, 0)
+    };
+    std::test::assert_eq_str(
+        none_tag,
+        "preferred node did not bid with sufficient headroom",
+        "no bids at all fails BackendDown even when pinned",
+    );
+
+    // ── Wire records: defaults, presence flags and round-trips ─────────────────
+    let create = proto::CreateRoutingRule::api_decode(r#"{"id":"backup-nightly"}"#) or raise;
+    std::test::assert_eq_str(create.id, "backup-nightly", "create rule id");
+    std::test::assert_eq_str(create.name, "", "create rule default name");
+    std::test::assert_eq_int(Int(create.priority), 5, "create rule default priority 5");
+    std::test::assert(create.enabled, "create rule enabled by default");
+    std::test::assert_eq_str(create.bucket, "", "create rule default bucket");
+    std::test::assert_eq_str(create.payload_kind, "", "create rule default payload_kind");
+    std::test::assert(create.min_size == 0KiB, "create rule default min_size 0KiB");
+    std::test::assert(create.max_size == 0KiB, "create rule default max_size 0KiB");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(create.backend),
+        "local",
+        "create rule default backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(create.storage_class),
+        "hot",
+        "create rule default storage_class",
+    );
+    std::test::assert_eq_str(create.preferred_node, "", "create rule default preferred_node");
+
+    // PriorityLevel stays range-checked on the wire: 11 is refused on decode.
+    let mut prio_rejected = false;
+    let _ = proto::RoutingRule::api_decode(
+        r#"{"id":"r1","priority":11,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+    ) or {
+        prio_rejected = true;
+        routing_rule("r1")
+    };
+    std::test::assert(prio_rejected, "priority 11 rejected on routing rule decode");
+
+    // PatchRoutingRule: optional-field presence flags, and clearing a predicate
+    // is a present-but-empty string (has_* true, value "").
+    let patch = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"backup-nightly","enabled":false,"key_prefix":"","min_size":2048}"#,
+    ) or raise;
+    std::test::assert_eq_str(patch.id, "backup-nightly", "patch rule id");
+    std::test::assert(patch.has_enabled, "patch enabled present");
+    std::test::assert(!patch.enabled, "patch enabled false decoded");
+    std::test::assert(patch.has_key_prefix, "patch key_prefix present (empty clears it)");
+    std::test::assert_eq_str(patch.key_prefix, "", "patch key_prefix cleared");
+    std::test::assert(patch.has_min_size, "patch min_size present");
+    std::test::assert(patch.min_size == 2KiB, "patch min_size value");
+    std::test::assert(!patch.has_max_size, "patch max_size absent");
+    std::test::assert(!patch.has_backend, "patch backend absent");
+    std::test::assert(!patch.has_storage_class, "patch storage_class absent");
+    std::test::assert(!patch.has_preferred_node, "patch preferred_node absent");
+
+    let patch_all = proto::PatchRoutingRule::api_decode(r#"{"id":"r1"}"#) or raise;
+    std::test::assert(
+        !patch_all.has_name
+            && !patch_all.has_priority
+            && !patch_all.has_enabled
+            && !patch_all.has_bucket
+            && !patch_all.has_payload_kind,
+        "all-optional PATCH body decodes",
+    );
+
+    let rule_key = proto::RoutingRuleKey::api_decode(r#"{"id":"backup-nightly"}"#) or raise;
+    std::test::assert_eq_str(rule_key.id, "backup-nightly", "RoutingRuleKey id");
+
+    // RoutingRuleList round-trips a bounded snapshot plus its total.
+    let mut listed: bounded[proto::RoutingRule; 64] = [];
+    listed.push(proto::route_copy(src)) or raise;
+    let list = proto::RoutingRuleList { total: 1, rules: listed };
+    let list_json = proto::RoutingRuleList::api_encode(list);
+    let list_round = proto::RoutingRuleList::api_decode(list_json) or raise;
+    std::test::assert_eq_int(list_round.total, 1, "RoutingRuleList round-trips total");
+    std::test::assert_eq_int(list_round.rules.count(), 1, "RoutingRuleList keeps its rule");
+    let only = list_round.rules.at(0) or raise;
+    std::test::assert_eq_str(only.id, "backup-to-mount", "RoutingRuleList rule id survives");
+    std::test::assert_eq_str(only.payload_kind, "backup", "RoutingRuleList payload_kind survives");
+    std::test::assert(only.max_size == 100MiB, "RoutingRuleList max_size survives");
+    std::test::assert_eq_str(
+        only.preferred_node,
+        "node-2",
+        "RoutingRuleList preferred_node survives",
+    );
+
+    // RouteExplainReq defaults.
+    let explain_default = proto::RouteExplainReq::api_decode(r#"{"bucket":"logs"}"#) or raise;
+    std::test::assert_eq_str(explain_default.key, "", "explain default key");
+    std::test::assert(explain_default.size == 0KiB, "explain default size");
+    std::test::assert_eq_str(
+        explain_default.content_type,
+        "application/octet-stream",
+        "explain default content_type",
+    );
+    std::test::assert_eq_str(explain_default.payload_kind, "", "explain default payload_kind");
+
+    // RouteDecision round-trips its resolution fields.
+    let dec_json = proto::RouteDecision::api_encode(decision);
+    let dec_round = proto::RouteDecision::api_decode(dec_json) or raise;
+    std::test::assert(dec_round.matched, "RouteDecision round-trips matched");
+    std::test::assert_eq_str(dec_round.rule_id, "zone-a", "RouteDecision round-trips rule_id");
+    std::test::assert_eq_int(Int(dec_round.priority), 1, "RouteDecision round-trips priority");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(dec_round.backend),
+        "mount",
+        "RouteDecision round-trips backend",
+    );
+    std::test::assert_eq_str(dec_round.preferred_node, "node-2", "RouteDecision round-trips node");
+
+    let dec_default = proto::RouteDecision::api_decode(r#"{"matched":false}"#) or raise;
+    std::test::assert_eq_int(Int(dec_default.priority), 10, "RouteDecision default priority 10");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(dec_default.backend),
+        "local",
+        "RouteDecision default backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(dec_default.storage_class),
+        "hot",
+        "RouteDecision default storage_class",
+    );
+
+    // ── Additive defaulted fields: existing records stay wire-compatible ───────
+    let upload_req = proto::UploadTicketReq::api_decode(
+        r#"{"bucket":"logs","key":"a","size":1024,"sha256":"00"}"#,
+    ) or raise;
+    std::test::assert_eq_str(upload_req.payload_kind, "", "UploadTicketReq default payload_kind");
+    let upload_req2 = proto::UploadTicketReq::api_decode(
+        r#"{"bucket":"logs","key":"a","size":1024,"sha256":"00","payload_kind":"backup"}"#,
+    ) or raise;
+    std::test::assert_eq_str(upload_req2.payload_kind, "backup", "UploadTicketReq explicit kind");
+
+    let ticket_resp = proto::UploadTicketResp::api_decode(
+        r#"{"ticket_id":"t-1","method":"PUT","upload_url":"http://n/put","node_id":"node-1","backend":"local","expires_at":"2026-01-01T00:00:00Z"}"#,
+    ) or raise;
+    std::test::assert_eq_str(
+        proto::StorageClass::name(ticket_resp.storage_class),
+        "hot",
+        "UploadTicketResp default storage_class",
+    );
+    std::test::assert_eq_str(
+        ticket_resp.matched_rule_id,
+        "",
+        "UploadTicketResp default matched_rule_id",
+    );
+
+    let mp_req = proto::MultipartCreateReq::api_decode(
+        r#"{"bucket":"logs","key":"video.mp4"}"#,
+    ) or raise;
+    std::test::assert_eq_str(mp_req.payload_kind, "", "MultipartCreateReq default payload_kind");
+    let mp_resp = proto::MultipartCreateResp::api_decode(
+        r#"{"upload_id":"abcdefgh","bucket":"logs","key":"video.mp4","node_id":"node-1","node_url":"http://n","backend":"local","expires_at":"2026-01-01T00:00:00Z"}"#,
+    ) or raise;
+    std::test::assert_eq_str(
+        proto::StorageClass::name(mp_resp.storage_class),
+        "hot",
+        "MultipartCreateResp default storage_class",
+    );
+    std::test::assert_eq_str(
+        mp_resp.matched_rule_id,
+        "",
+        "MultipartCreateResp default matched_rule_id",
+    );
+
+    let meta = proto::ObjectMeta::api_decode(
+        r#"{"id":"logs/a","bucket":"logs","key":"a","size":1024,"sha256":"00","content_type":"text/plain","backend":"local","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+    ) or raise;
+    std::test::assert_eq_str(meta.payload_kind, "", "ObjectMeta default payload_kind");
+    std::test::assert_eq_str(meta.routed_by, "", "ObjectMeta default routed_by");
+    let meta2 = proto::ObjectMeta::api_decode(
+        r#"{"id":"logs/a","bucket":"logs","key":"a","size":1024,"sha256":"00","content_type":"text/plain","backend":"mount","payload_kind":"backup","routed_by":"backup-to-mount","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+    ) or raise;
+    std::test::assert_eq_str(meta2.payload_kind, "backup", "ObjectMeta explicit payload_kind");
+    std::test::assert_eq_str(meta2.routed_by, "backup-to-mount", "ObjectMeta explicit routed_by");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(meta2.backend),
+        "mount",
+        "ObjectMeta routed backend",
+    );
+
+    let status_default = proto::AdminStatusResp::api_decode(
+        r#"{"buckets":1,"objects":2,"total_bytes":1024,"tickets_minted":0,"commits_recorded":0,"auctions_run":0,"known_nodes":0,"auth_required":false,"ui_enabled":false}"#,
+    ) or raise;
+    std::test::assert_eq_int(
+        status_default.routing_rules,
+        0,
+        "AdminStatusResp default routing_rules 0",
+    );
+    let status_rules = proto::AdminStatusResp::api_decode(
+        r#"{"buckets":1,"objects":2,"total_bytes":1024,"tickets_minted":0,"commits_recorded":0,"auctions_run":0,"known_nodes":0,"auth_required":false,"ui_enabled":false,"routing_rules":3}"#,
+    ) or raise;
+    std::test::assert_eq_int(status_rules.routing_rules, 3, "AdminStatusResp routing_rules count");
 }

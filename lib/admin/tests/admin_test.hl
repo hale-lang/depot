@@ -311,6 +311,7 @@ fn main() {
         commits_recorded: 4,
         auctions_run: 2,
         known_nodes: 2,
+        routing_rules: 4,
         auth_required: true,
         ui_enabled: true,
     };
@@ -331,5 +332,31 @@ fn main() {
     std::test::assert(
         std::str::contains(text, "depot_commits_recorded"),
         "commits_recorded series present",
+    );
+    // routing-v1: the gauge is rendered from `AdminStatusResp.routing_rules`.
+    std::test::assert(
+        std::str::contains(text, "depot_routing_rules"),
+        "routing_rules series present",
+    );
+    std::test::assert(
+        std::str::contains(text, "depot_routing_rules 4"),
+        "routing_rules gauge carries the status count",
+    );
+    // The gauge defaults to 0 for a snapshot that never set it.
+    let zero_st = proto::AdminStatusResp {
+        buckets: 0,
+        objects: 0,
+        total_bytes: 0KiB,
+        tickets_minted: 0,
+        commits_recorded: 0,
+        auctions_run: 0,
+        known_nodes: 0,
+        auth_required: false,
+        ui_enabled: false,
+    };
+    let zero_text = metrics.render(zero_st);
+    std::test::assert(
+        std::str::contains(zero_text, "depot_routing_rules 0"),
+        "an unset routing_rules count renders as zero",
     );
 }

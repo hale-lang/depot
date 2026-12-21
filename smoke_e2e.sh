@@ -2189,6 +2189,443 @@ VAULT_LOG=""
 VAULT_CAT=""
 DNA_OUT=""
 
+# ── 11h. Admin-Configured Payload Routing (routing-v1) ───────────────────────
+# Decouples clients from storage planes: admins configure priority-ordered rules
+# on `/admin/v1/routes*` (`requires: [admin]`) + dry-run `POST /admin/v1/routes/explain`;
+# clients supply semantic metadata (`bucket`, `key`, `size`, `content_type`, optional
+# `payload_kind`). Changing or deleting a rule immediately cuts over new single-shot
+# and multipart uploads while previously committed objects keep downloading from
+# their recorded `(backend, node_id, node_url)`.
+
+# Helper for authenticated admin requests with method + optional JSON body.
+admin_http() {
+  AH_METHOD="$1"
+  AH_PATH="$2"
+  shift 2
+  BODY=$(curl -s -m 10 -o - -w '\n%{http_code}' -X "$AH_METHOD" "$BASE$AH_PATH" "$@" 2>/dev/null)
+  CODE=$(printf '%s' "$BODY" | tail -n 1)
+  BODY=$(printf '%s' "$BODY" | sed '$d')
+}
+
+# 11h-1. Committed spec/ bundle carries all 6 `/admin/v1/routes*` paths + `admin` role.
+for rp in '"/admin/v1/routes"' '"/admin/v1/routes/{id}"' '"/admin/v1/routes/explain"'; do
+  if grep -q "$rp" ./spec/DepotApi.openapi.json 2>/dev/null; then
+    ok "spec/DepotApi.openapi.json exports $rp"
+  else
+    bad "spec/DepotApi.openapi.json missing $rp"
+  fi
+done
+admin_get "$BASE/routes"
+expect_code "GET /routes (console Routing SPA route) -> 200" 200
+if hdr_has 'text/html' && body_has 'data-route="/routes"'; then
+  ok "GET /routes serves console shell with Routing rail link"
+else
+  bad "GET /routes did not serve console shell with Routing rail link"
+fi
+
+# 11h-2. Restart node-2 (:8097, local + mount MOUNTED, 1MiB cap) so both nodes
+# are live alongside GW_PID (:8095 with OP_TOKEN and DEPOT_UI_DIR=./ui).
+DEPOT_TICKET_SECRET="$SECRET" \
+  DEPOT_NATS_URL="$DEPOT_NATS_URL" \
+  DEPOT_NODE_ID="$NODE2_ID" \
+  DEPOT_NODE_PORT=8097 \
+  DEPOT_NODE_PUBLIC_URL="$NODE2_BASE" \
+  DEPOT_NODE_CAPACITY_BYTES=1048576 \
+  DEPOT_GATEWAY_URL="$BASE" \
+  DEPOT_LOCAL_ROOT="$LOCAL_ROOT2" \
+  DEPOT_MOUNT_DIR="$MOUNT_DIR2" \
+  "$NODE_BIN" >>"$NODE2_LOG" 2>&1 &
+NODE2_PID=$!
+i=0
+while [ $i -lt 100 ]; do
+  curl -s -m 1 -o /dev/null "$NODE2_BASE/healthz" 2>/dev/null && break
+  sleep 0.1
+  i=$((i + 1))
+done
+if curl -s -m 1 -o /dev/null "$NODE2_BASE/healthz" 2>/dev/null; then
+  ok "routing-v1: node-2 restarted on $NODE2_BIND (local + mount ready)"
+else
+  bad "routing-v1: node-2 failed to restart on $NODE2_BIND"
+fi
+
+# 11h-3. Declarative `requires: [admin]` enforcement on `/admin/v1/routes*`.
+admin_http GET /admin/v1/routes
+expect_code "GET /admin/v1/routes anonymous -> 403" 403
+admin_http POST /admin/v1/routes -H 'content-type: application/json' \
+  -d '{"id":"anon-try","backend":"local","storage_class":"hot"}'
+expect_code "POST /admin/v1/routes anonymous -> 403" 403
+admin_http POST /admin/v1/routes/explain -H 'content-type: application/json' \
+  -d '{"bucket":"routed-demo","key":"a.txt","size":10}'
+expect_code "POST /admin/v1/routes/explain anonymous -> 403" 403
+admin_http GET /admin/v1/routes -H "Authorization: Bearer wrong-token"
+expect_code "GET /admin/v1/routes wrong bearer -> 401" 401
+admin_http GET /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/routes with operator bearer -> 200" 200
+check "initial route table is empty" '"total":0' "$BODY"
+
+# 11h-4. CRUD + validation + priority ordering.
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"bad-range","min_size":2048,"max_size":1024,"backend":"mount","storage_class":"cold"}'
+expect_code "POST /admin/v1/routes min_size > max_size -> 422 Invalid" 422
+
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"explain","backend":"mount","storage_class":"cold"}'
+expect_code "POST /admin/v1/routes reserved id 'explain' -> 422 Invalid" 422
+
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"rule-z","name":"Temp warm","priority":5,"payload_kind":"temp","backend":"local","storage_class":"warm"}'
+expect_code "POST /admin/v1/routes create rule-z -> 201" 201
+
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"rule-a","name":"Backups to mount","priority":2,"bucket":"routed-demo","payload_kind":"backup","backend":"mount","storage_class":"cold"}'
+expect_code "POST /admin/v1/routes create rule-a -> 201" 201
+
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"rule-b","name":"Edge pin node-1","priority":2,"bucket":"routed-demo","key_prefix":"edge-","backend":"local","storage_class":"hot","preferred_node":"node-1"}'
+expect_code "POST /admin/v1/routes create rule-b -> 201" 201
+
+admin_http POST /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"rule-a","backend":"local","storage_class":"hot"}'
+expect_code "POST /admin/v1/routes duplicate id -> 409 Conflict" 409
+
+admin_http GET /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/routes -> 200" 200
+check "list routes total is 3" '"total":3' "$BODY"
+ROUTE_ORDER=$(printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(r["id"] for r in d["rules"]))')
+check "list routes sorted by priority asc then id asc" "rule-a,rule-b,rule-z" "$ROUTE_ORDER"
+
+admin_http GET /admin/v1/routes/rule-a -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/routes/rule-a -> 200" 200
+check "GET rule-a returns backend mount" '"backend":"mount"' "$BODY"
+
+admin_http GET /admin/v1/routes/does-not-exist -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/routes/does-not-exist -> 404" 404
+
+admin_http GET /admin/v1/status -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/status with 3 rules -> 200" 200
+check "admin status reports routing_rules:3" '"routing_rules":3' "$BODY"
+
+admin_get "$BASE/metrics"
+expect_code "GET /metrics with routing rules -> 200" 200
+if body_has 'depot_routing_rules'; then
+  ok "GET /metrics exports depot_routing_rules"
+else
+  bad "GET /metrics missing depot_routing_rules"
+fi
+
+admin_http PATCH /admin/v1/routes/rule-z -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":"rule-z","enabled":false}'
+expect_code "PATCH /admin/v1/routes/rule-z disable -> 200" 200
+check "patched rule-z reports enabled:false" '"enabled":false' "$BODY"
+
+# 11h-5. Create bucket `routed-demo` (defaults to local/hot) and verify explain dry-run.
+http POST /api/buckets '{"name":"routed-demo","storage_class":"hot","backend":"local","max_bytes":1048576}'
+expect_code "POST /api/buckets routed-demo (default local/hot) -> 201" 201
+
+admin_http POST /admin/v1/routes/explain -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"bucket":"routed-demo","key":"nightly.bak","size":64,"content_type":"application/octet-stream","payload_kind":"backup"}'
+expect_code "POST /admin/v1/routes/explain backup -> 200" 200
+check "explain backup matched rule-a" '"rule_id":"rule-a"' "$BODY"
+check "explain backup routes to mount" '"backend":"mount"' "$BODY"
+check "explain backup routes to cold" '"storage_class":"cold"' "$BODY"
+
+# Priority tie-break: both rule-a and rule-b have priority 2; rule-a < rule-b lexicographically.
+admin_http POST /admin/v1/routes/explain -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"bucket":"routed-demo","key":"edge-tie.bak","size":16,"content_type":"application/octet-stream","payload_kind":"backup"}'
+expect_code "POST /admin/v1/routes/explain priority tie-break -> 200" 200
+check "explain priority tie-break picks rule-a over rule-b" '"rule_id":"rule-a"' "$BODY"
+
+# Edge key without payload_kind matches rule-b and surfaces preferred_node=node-1.
+admin_http POST /admin/v1/routes/explain -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"bucket":"routed-demo","key":"edge-pin.txt","size":16,"content_type":"text/plain"}'
+expect_code "POST /admin/v1/routes/explain edge prefix -> 200" 200
+check "explain edge prefix matched rule-b" '"rule_id":"rule-b"' "$BODY"
+check "explain edge prefix pins preferred_node node-1" '"preferred_node":"node-1"' "$BODY"
+
+# Disabled rule-z is skipped -> falls back to bucket default.
+admin_http POST /admin/v1/routes/explain -H "Authorization: Bearer $OP_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"bucket":"routed-demo","key":"scratch.tmp","size":16,"content_type":"text/plain","payload_kind":"temp"}'
+expect_code "POST /admin/v1/routes/explain disabled rule -> 200" 200
+check "explain disabled rule falls back (matched:false)" '"matched":false' "$BODY"
+check "explain disabled rule reason is bucket default" '"reason":"bucket default"' "$BODY"
+check "explain disabled rule keeps bucket backend local" '"backend":"local"' "$BODY"
+
+# 11h-6. Live decoupled uploads + preferred_node pinning + multipart + cutover.
+# Object A: no matching rule -> lands on bucket default (`local`).
+RT_A_BODY="plain-local-object-a"
+RT_A_LEN=$(printf '%s' "$RT_A_BODY" | wc -c | tr -d ' ')
+RT_A_SHA=$(sha_of "$RT_A_BODY")
+http POST /api/uploads "{\"bucket\":\"routed-demo\",\"key\":\"plain.txt\",\"size\":$RT_A_LEN,\"sha256\":\"$RT_A_SHA\",\"content_type\":\"text/plain\"}"
+expect_code "routed-demo upload A (bucket default) -> 201" 201
+check "upload A uses local backend" '"backend":"local"' "$BODY"
+check "upload A matched_rule_id is empty" '"matched_rule_id":""' "$BODY"
+RT_A_URL=$(url_field "$BODY" upload_url)
+put_raw "$RT_A_URL" "$RT_A_BODY"
+expect_code "PUT upload A -> 200" 200
+
+# Object B: client sends ONLY semantic payload_kind="backup" (never names mount!)
+# -> rule-a routes to mount/cold -> auction picks node-2 (only mounted node).
+RT_B_BODY="backup-payload-routed-to-mount-on-node-2"
+RT_B_LEN=$(printf '%s' "$RT_B_BODY" | wc -c | tr -d ' ')
+RT_B_SHA=$(sha_of "$RT_B_BODY")
+http POST /api/uploads "{\"bucket\":\"routed-demo\",\"key\":\"nightly.bak\",\"size\":$RT_B_LEN,\"sha256\":\"$RT_B_SHA\",\"content_type\":\"application/octet-stream\",\"payload_kind\":\"backup\"}"
+expect_code "routed-demo upload B (payload_kind=backup) -> 201" 201
+check "upload B routed to mount backend" '"backend":"mount"' "$BODY"
+check "upload B routed to cold storage_class" '"storage_class":"cold"' "$BODY"
+check "upload B reports matched_rule_id rule-a" '"matched_rule_id":"rule-a"' "$BODY"
+check "upload B placed on node-2 (mounted)" "\"node_id\":\"$NODE2_ID\"" "$BODY"
+RT_B_URL=$(url_field "$BODY" upload_url)
+put_raw "$RT_B_URL" "$RT_B_BODY"
+expect_code "PUT upload B to mount on node-2 -> 200" 200
+if [ -f "$MOUNT_DIR2/routed-demo/nightly.bak" ]; then
+  ok "upload B physically stored on node-2 mount ($MOUNT_DIR2/routed-demo/nightly.bak)"
+else
+  bad "upload B missing from node-2 mount at $MOUNT_DIR2/routed-demo/nightly.bak"
+fi
+http GET /api/objects/routed-demo/nightly.bak
+expect_code "GET metadata for upload B -> 200" 200
+check "upload B ObjectMeta records payload_kind backup" '"payload_kind":"backup"' "$BODY"
+check "upload B ObjectMeta records routed_by rule-a" '"routed_by":"rule-a"' "$BODY"
+
+# Object C: key_prefix="edge-" -> rule-b pins preferred_node="node-1" (even though
+# node-2 has 1MiB headroom vs node-1's 1KiB!).
+RT_C_BODY="edge-pin-node1"
+RT_C_LEN=$(printf '%s' "$RT_C_BODY" | wc -c | tr -d ' ')
+RT_C_SHA=$(sha_of "$RT_C_BODY")
+http POST /api/uploads "{\"bucket\":\"routed-demo\",\"key\":\"edge-pin.txt\",\"size\":$RT_C_LEN,\"sha256\":\"$RT_C_SHA\",\"content_type\":\"text/plain\"}"
+expect_code "routed-demo upload C (preferred_node=node-1) -> 201" 201
+check "upload C honored preferred_node=node-1" "\"node_id\":\"$NODE1_ID\"" "$BODY"
+check "upload C upload_url targets node-1 (:8096)" "$NODE1_BASE/u/" "$BODY"
+check "upload C reports matched_rule_id rule-b" '"matched_rule_id":"rule-b"' "$BODY"
+RT_C_URL=$(url_field "$BODY" upload_url)
+put_raw "$RT_C_URL" "$RT_C_BODY"
+expect_code "PUT upload C to pinned node-1 -> 200" 200
+
+# Object D: multipart upload honoring rule-a (payload_kind=backup -> mount on node-2).
+RT_MP_BODY="multipart-backup-routed-to-mount"
+RT_MP_LEN=$(printf '%s' "$RT_MP_BODY" | wc -c | tr -d ' ')
+RT_MP_SHA=$(sha_of "$RT_MP_BODY")
+http POST /api/multipart "{\"bucket\":\"routed-demo\",\"key\":\"mp-backup.bin\",\"content_type\":\"application/octet-stream\",\"expected_size\":$RT_MP_LEN,\"payload_kind\":\"backup\"}"
+expect_code "POST /api/multipart with payload_kind=backup -> 201" 201
+check "multipart routed to mount backend" '"backend":"mount"' "$BODY"
+check "multipart routed to cold storage_class" '"storage_class":"cold"' "$BODY"
+check "multipart reports matched_rule_id rule-a" '"matched_rule_id":"rule-a"' "$BODY"
+check "multipart placed on node-2" "\"node_id\":\"$NODE2_ID\"" "$BODY"
+RT_MP_UID=$(url_field "$BODY" upload_id)
+http POST "/api/multipart/$RT_MP_UID/parts" "{\"upload_id\":\"$RT_MP_UID\",\"part_number\":1,\"size\":$RT_MP_LEN,\"sha256\":\"$RT_MP_SHA\"}"
+expect_code "POST multipart routed part 1 ticket -> 201/200" 200
+RT_MP_PURL=$(url_field "$BODY" upload_url)
+put_raw "$RT_MP_PURL" "$RT_MP_BODY"
+expect_code "PUT multipart routed part 1 -> 200" 200
+http POST "/api/multipart/$RT_MP_UID/complete" "{\"upload_id\":\"$RT_MP_UID\",\"part_count\":1,\"total_size\":$RT_MP_LEN,\"sha256\":\"$RT_MP_SHA\"}"
+expect_code "POST multipart routed complete ticket -> 200" 200
+RT_MP_CURL=$(url_field "$BODY" complete_url)
+abs_call POST "$RT_MP_CURL"
+expect_code "POST multipart routed complete on node-2 -> 200" 200
+if [ -f "$MOUNT_DIR2/routed-demo/mp-backup.bin" ]; then
+  ok "multipart backup physically assembled on node-2 mount"
+else
+  bad "multipart backup missing from node-2 mount"
+fi
+
+# 11h-7. Live cutover: delete ALL routing rules, verify every previously routed
+# object (local, mount single-shot, pinned node-1, mount multipart) STILL downloads
+# with exact bytes and SHA-256!
+for rid in rule-a rule-b rule-z; do
+  admin_http DELETE "/admin/v1/routes/$rid" -H "Authorization: Bearer $OP_TOKEN"
+  expect_code "DELETE /admin/v1/routes/$rid -> 204" 204
+done
+admin_http GET /admin/v1/routes -H "Authorization: Bearer $OP_TOKEN"
+expect_code "GET /admin/v1/routes after cutover delete -> 200" 200
+check "route table empty after deleting all 3 rules" '"total":0' "$BODY"
+
+for pair in "plain.txt|$RT_A_BODY|$RT_A_SHA" "nightly.bak|$RT_B_BODY|$RT_B_SHA" "edge-pin.txt|$RT_C_BODY|$RT_C_SHA" "mp-backup.bin|$RT_MP_BODY|$RT_MP_SHA"; do
+  OBJ_K=$(printf '%s' "$pair" | cut -d'|' -f1)
+  OBJ_EXP=$(printf '%s' "$pair" | cut -d'|' -f2)
+  OBJ_SHA=$(printf '%s' "$pair" | cut -d'|' -f3)
+  http GET "/api/objects/routed-demo/$OBJ_K"
+  expect_code "post-cutover GET ticket for $OBJ_K -> 200" 200
+  DL_U=$(url_field "$BODY" download_url)
+  dl_get "$DL_U"
+  expect_code "post-cutover download $OBJ_K -> 200" 200
+  printf '%s' "$OBJ_EXP" > "$EXPECT_FILE"
+  if cmp -s "$TMP_BODY" "$EXPECT_FILE"; then
+    ok "post-cutover download $OBJ_K bytes match exact original"
+  else
+    bad "post-cutover download $OBJ_K byte mismatch"
+  fi
+  GOT_SHA=$(shasum -a 256 "$TMP_BODY" | cut -d' ' -f1)
+  check "post-cutover download $OBJ_K SHA-256 intact" "$OBJ_SHA" "$GOT_SHA"
+done
+
+# 11h-8. Activity ring + live WS AdminActivity frames for route mutations.
+admin_get -H "Authorization: Bearer $OP_TOKEN" "$BASE/admin/v1/activity"
+expect_code "GET /admin/v1/activity after route mutations -> 200" 200
+for rk in route_created route_patched route_deleted; do
+  if body_has "\"kind\":\"$rk\""; then
+    ok "activity ring recorded $rk"
+  else
+    bad "activity ring missing $rk"
+  fi
+done
+
+WS_RT_PY=$(mktemp /tmp/depot-smoke-wsrt.XXXXXX)
+cat > "$WS_RT_PY" <<'PYWSRT'
+import base64, json, os, socket, struct, sys, threading, time, urllib.request
+
+HOST = "127.0.0.1"
+PORT = 8095
+TOKEN = os.environ["WS_TOKEN"]
+TOPIC = "AdminActivity"
+
+def ws_connect(path):
+    s = socket.create_connection((HOST, PORT), timeout=5)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        "GET " + path + " HTTP/1.1\r\n"
+        "Host: " + HOST + ":" + str(PORT) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: " + key + "\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    s.sendall(req)
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return s, buf.split(b"\r\n\r\n", 1)[1]
+
+def send_text(s, text):
+    payload = text.encode("utf-8")
+    mask = os.urandom(4)
+    n = len(payload)
+    if n < 126:
+        hdr = struct.pack("!BB", 0x81, 0x80 | n)
+    else:
+        hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    s.sendall(hdr + mask + masked)
+
+def read_frame(s, extra):
+    buf = extra
+    def need(k):
+        nonlocal buf
+        while len(buf) < k:
+            chunk = s.recv(4096)
+            if not chunk:
+                return False
+            buf += chunk
+        return True
+    if not need(2):
+        return None, buf
+    b1, b2 = buf[0], buf[1]
+    ln = b2 & 0x7F
+    idx = 2
+    if ln == 126:
+        if not need(4):
+            return None, buf
+        ln = struct.unpack("!H", buf[2:4])[0]
+        idx = 4
+    elif ln == 127:
+        if not need(10):
+            return None, buf
+        ln = struct.unpack("!Q", buf[2:10])[0]
+        idx = 10
+    if not need(idx + ln):
+        return None, buf
+    data = buf[idx:idx + ln]
+    buf = buf[idx + ln:]
+    if (b1 & 0x0F) == 8:
+        return None, buf
+    return data.decode("utf-8", errors="replace"), buf
+
+s, extra = ws_connect("/admin/v1/ws?access_token=" + TOKEN)
+s.settimeout(5)
+send_text(s, json.dumps({"type": "subscribe", "topic": TOPIC}))
+sub_ack, extra = read_frame(s, extra)
+frames = []
+stop = threading.Event()
+def reader():
+    global extra
+    while not stop.is_set():
+        try:
+            f, extra = read_frame(s, extra)
+        except Exception:
+            break
+        if f is None:
+            break
+        frames.append(f)
+t = threading.Thread(target=reader)
+t.daemon = True
+t.start()
+
+hdrs = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+req1 = urllib.request.Request(
+    "http://%s:%d/admin/v1/routes" % (HOST, PORT),
+    data=json.dumps({"id": "ws-live-rule", "backend": "local", "storage_class": "hot"}).encode("utf-8"),
+    method="POST", headers=hdrs)
+urllib.request.urlopen(req1, timeout=5).read()
+req2 = urllib.request.Request(
+    "http://%s:%d/admin/v1/routes/ws-live-rule" % (HOST, PORT),
+    method="DELETE", headers={"Authorization": "Bearer " + TOKEN})
+urllib.request.urlopen(req2, timeout=5).read()
+
+deadline = time.time() + 5
+while time.time() < deadline:
+    joined = "\n".join(frames)
+    if '"kind":"route_created"' in joined and '"kind":"route_deleted"' in joined:
+        break
+    time.sleep(0.1)
+stop.set()
+s.close()
+joined = "\n".join(frames)
+ok1 = '"kind":"route_created"' in joined
+ok2 = '"kind":"route_deleted"' in joined
+print(("OK " if ok1 else "BAD ") + "WS AdminActivity streamed route_created live")
+print(("OK " if ok2 else "BAD ") + "WS AdminActivity streamed route_deleted live")
+sys.exit(0 if (ok1 and ok2) else 1)
+PYWSRT
+if WS_TOKEN="$OP_TOKEN" python3 "$WS_RT_PY" > /tmp/depot-smoke-wsrtout.$$ 2>&1; then
+  while IFS= read -r wsline; do
+    case "$wsline" in
+      OK\ *) ok "${wsline#OK }" ;;
+      *) : ;;
+    esac
+  done < /tmp/depot-smoke-wsrtout.$$
+else
+  WS_RT_BAD=0
+  while IFS= read -r wsline; do
+    case "$wsline" in
+      BAD\ *) bad "${wsline#BAD }"; WS_RT_BAD=$((WS_RT_BAD + 1)) ;;
+      OK\ *) ok "${wsline#OK }" ;;
+      *) : ;;
+    esac
+  done < /tmp/depot-smoke-wsrtout.$$
+  if [ "$WS_RT_BAD" -eq 0 ]; then
+    bad "WS routing probe failed: $(tr '\n' ' ' < /tmp/depot-smoke-wsrtout.$$ | cut -c1-160)"
+  fi
+fi
+rm -f /tmp/depot-smoke-wsrtout.$$ "$WS_RT_PY"
+
+# Stop the restarted node-2 cleanly before section 12.
+kill "$NODE2_PID" 2>/dev/null
+wait "$NODE2_PID" 2>/dev/null
+NODE2_PID=""
+
 # ── 12. Processes still healthy ─────────────────────────────────────────────
 if kill -0 "$GW_PID" 2>/dev/null; then
   ok "gateway process still running"

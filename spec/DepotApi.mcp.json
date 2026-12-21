@@ -1,6 +1,6 @@
 {
   "x-hale-surface": "DepotApi",
-  "x-hale-digest": "fnv1a64:760837d69c87f03d",
+  "x-hale-digest": "fnv1a64:584335c3be6b902a",
   "tools": [
     {
       "name": "StorageRouter__abort_multipart",
@@ -204,6 +204,9 @@
             "x-hale-type": "ByteCount",
             "x-hale-unit": "q(B)",
             "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "payload_kind": {
+            "type": "string"
           }
         },
         "required": [
@@ -213,6 +216,93 @@
         "description": "Request to create a multipart upload session."
       },
       "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__create_route",
+      "description": "Create one routing rule (validated; duplicate id is `409`, bad predicate is\n`422`). Held by the `admin` role only.\n\nrpc StorageRouter::create_route of DepotApi: returns RoutingRule; its failure is the handler error DepotError. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer",
+            "x-hale-type": "PriorityLevel",
+            "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "key_prefix": {
+            "type": "string"
+          },
+          "content_type_prefix": {
+            "type": "string"
+          },
+          "payload_kind": {
+            "type": "string"
+          },
+          "min_size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "max_size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "local",
+              "mount",
+              "object"
+            ],
+            "x-hale-type": "BackendKind",
+            "x-hale-variants": {
+              "Local": "local",
+              "Mount": "mount",
+              "Object": "object"
+            },
+            "x-hale-other": "Other",
+            "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+          },
+          "storage_class": {
+            "type": "string",
+            "enum": [
+              "hot",
+              "warm",
+              "cold"
+            ],
+            "x-hale-type": "StorageClass",
+            "x-hale-variants": {
+              "Hot": "hot",
+              "Warm": "warm",
+              "Cold": "cold"
+            }
+          },
+          "preferred_node": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "`POST /admin/v1/routes` body: the predicates and target plane of a new rule.\nSame fields and defaults as `RoutingRule` minus the server-managed timestamps."
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
     },
     {
       "name": "StorageRouter__delete_bucket",
@@ -251,6 +341,59 @@
       "x-hale-requires": []
     },
     {
+      "name": "StorageRouter__delete_route",
+      "description": "Delete one routing rule by id (`204`; `404` when absent). Held by the\n`admin` role only.\n\nrpc StorageRouter::delete_route of DepotApi: returns Empty; its failure is the handler error DepotError. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "`GET|PATCH|DELETE /admin/v1/routes/{id}` path binding."
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
+    },
+    {
+      "name": "StorageRouter__explain_route",
+      "description": "The `POST /admin/v1/routes/explain` dry run: resolve a candidate upload\nagainst the live rule set without minting a ticket. Held by the `admin`\nrole only.\n\nrpc StorageRouter::explain_route of DepotApi: returns RouteDecision; its failure is the handler error DepotError. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "x-hale-type": "ByteCount",
+            "x-hale-unit": "q(B)",
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "payload_kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket"
+        ],
+        "description": "`POST /admin/v1/routes/explain` body: a dry-run upload request — the bucket\nand key it would land on, its byte size, its content type and its semantic\npayload kind — evaluated against the live rule set without minting a ticket."
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
+    },
+    {
       "name": "StorageRouter__get_bucket",
       "description": "rpc StorageRouter::get_bucket of DepotApi: returns BucketConfig; its failure is the handler error DepotError. Requires no role; the server still authorizes every request.",
       "inputSchema": {
@@ -285,6 +428,25 @@
         ]
       },
       "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__get_route",
+      "description": "One routing rule by id (`404` when absent). Held by the `admin` role only.\n\nrpc StorageRouter::get_route of DepotApi: returns RoutingRule; its failure is the handler error DepotError. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "`GET|PATCH|DELETE /admin/v1/routes/{id}` path binding."
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
     },
     {
       "name": "StorageRouter__list_buckets",
@@ -322,6 +484,17 @@
         ]
       },
       "x-hale-requires": []
+    },
+    {
+      "name": "StorageRouter__list_routes",
+      "description": "The live routing-rule list, ascending by priority then id, plus the live\nrule count. Held by the `admin` role only.\n\nrpc StorageRouter::list_routes of DepotApi: returns RoutingRuleList. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
     },
     {
       "name": "StorageRouter__patch_bucket",
@@ -398,6 +571,178 @@
       "x-hale-requires": []
     },
     {
+      "name": "StorageRouter__patch_route",
+      "description": "Patch one routing rule (every field optional; an explicit empty string\nclears a predicate). Held by the `admin` role only.\n\nrpc StorageRouter::patch_route of DepotApi: returns RoutingRule; its failure is the handler error DepotError. Requires admin under the exposure's role source; the server still authorizes every request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-hale-type": "PriorityLevel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bucket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_type_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payload_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "min_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-hale-type": "ByteCount",
+                "x-hale-unit": "q(B)"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "max_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-hale-type": "ByteCount",
+                "x-hale-unit": "q(B)"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+          },
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "mount",
+                  "object"
+                ],
+                "x-hale-type": "BackendKind",
+                "x-hale-variants": {
+                  "Local": "local",
+                  "Mount": "mount",
+                  "Object": "object"
+                },
+                "x-hale-other": "Other",
+                "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+          },
+          "storage_class": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "hot",
+                  "warm",
+                  "cold"
+                ],
+                "x-hale-type": "StorageClass",
+                "x-hale-variants": {
+                  "Hot": "hot",
+                  "Warm": "warm",
+                  "Cold": "cold"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preferred_node": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "`PATCH /admin/v1/routes/{id}` body: the rule id plus optional fields to\nchange. Each optional field carries its `has_<field>` presence flag, so an\nempty string clears a predicate and an explicit `max_size: 0` removes the\nupper bound."
+      },
+      "x-hale-requires": [
+        "admin"
+      ]
+    },
+    {
       "name": "StorageRouter__recent_activity",
       "description": "The bounded recent-activity ring (newest 64 mutations) plus the lifetime\ntotal. Held by the `admin` role only.\n\nrpc StorageRouter::recent_activity of DepotApi: returns AdminActivityResp. Requires admin under the exposure's role source; the server still authorizes every request.",
       "inputSchema": {
@@ -430,6 +775,9 @@
             "type": "string"
           },
           "content_type": {
+            "type": "string"
+          },
+          "payload_kind": {
             "type": "string"
           },
           "idempotency_key": {

@@ -4,7 +4,7 @@
   "surfaces": [
     {
       "name": "DepotApi",
-      "digest": "fnv1a64:760837d69c87f03d",
+      "digest": "fnv1a64:584335c3be6b902a",
       "members": [
         {
           "name": "StorageRouter::abort_multipart",
@@ -101,7 +101,7 @@
         },
         {
           "name": "StorageRouter::admin_status_snapshot",
-          "digest": "fnv1a64:3dc3f1b53847a3b2",
+          "digest": "fnv1a64:8bfe8f7d901f75f6",
           "request": null,
           "response": {
             "$ref": "#/schemas/AdminStatusResp"
@@ -114,7 +114,7 @@
         },
         {
           "name": "StorageRouter::commit_upload",
-          "digest": "fnv1a64:f3af39ebde5bd02c",
+          "digest": "fnv1a64:9fd524e91f4b8dc3",
           "request": {
             "$ref": "#/schemas/CommitNotice"
           },
@@ -392,7 +392,7 @@
         },
         {
           "name": "StorageRouter::create_multipart",
-          "digest": "fnv1a64:f6fe4260342f466e",
+          "digest": "fnv1a64:1d0a135ec0ec9e97",
           "request": {
             "$ref": "#/schemas/MultipartCreateReq"
           },
@@ -482,6 +482,101 @@
           },
           "requires": [],
           "description": "Open a multipart upload session: validate bucket/key, gate quota on the\nexpected size, pick the winning node (placement auction, else the static\nfallback) and record the session in the bounded MultipartTable."
+        },
+        {
+          "name": "StorageRouter::create_route",
+          "digest": "fnv1a64:d53cab8e6c0ffbe4",
+          "request": {
+            "$ref": "#/schemas/CreateRoutingRule"
+          },
+          "response": {
+            "$ref": "#/schemas/RoutingRule"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [
+            "admin"
+          ],
+          "description": "Create one routing rule (validated; duplicate id is `409`, bad predicate is\n`422`). Held by the `admin` role only."
         },
         {
           "name": "StorageRouter::delete_bucket",
@@ -668,6 +763,196 @@
           "requires": []
         },
         {
+          "name": "StorageRouter::delete_route",
+          "digest": "fnv1a64:3b2d12695d785516",
+          "request": {
+            "$ref": "#/schemas/RoutingRuleKey"
+          },
+          "response": {
+            "$ref": "#/schemas/Empty"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [
+            "admin"
+          ],
+          "description": "Delete one routing rule by id (`204`; `404` when absent). Held by the\n`admin` role only."
+        },
+        {
+          "name": "StorageRouter::explain_route",
+          "digest": "fnv1a64:e8156b713c04aaa5",
+          "request": {
+            "$ref": "#/schemas/RouteExplainReq"
+          },
+          "response": {
+            "$ref": "#/schemas/RouteDecision"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [
+            "admin"
+          ],
+          "description": "The `POST /admin/v1/routes/explain` dry run: resolve a candidate upload\nagainst the live rule set without minting a ticket. Held by the `admin`\nrole only."
+        },
+        {
           "name": "StorageRouter::get_bucket",
           "digest": "fnv1a64:45d9e382dd2c9f8f",
           "request": {
@@ -761,7 +1046,7 @@
         },
         {
           "name": "StorageRouter::get_object",
-          "digest": "fnv1a64:f3f56a66d456e2d8",
+          "digest": "fnv1a64:9e5124b7e8622548",
           "request": {
             "$ref": "#/schemas/ObjectKeyReq"
           },
@@ -853,6 +1138,101 @@
           "description": "Read object metadata through MetaCache and mint a one-time signed GET URL\nto the node holding the blob."
         },
         {
+          "name": "StorageRouter::get_route",
+          "digest": "fnv1a64:7aa1b7b09734eed4",
+          "request": {
+            "$ref": "#/schemas/RoutingRuleKey"
+          },
+          "response": {
+            "$ref": "#/schemas/RoutingRule"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [
+            "admin"
+          ],
+          "description": "One routing rule by id (`404` when absent). Held by the `admin` role only."
+        },
+        {
           "name": "StorageRouter::list_buckets",
           "digest": "fnv1a64:1455aa770cc6db1e",
           "request": {
@@ -879,7 +1259,7 @@
         },
         {
           "name": "StorageRouter::list_objects",
-          "digest": "fnv1a64:307553befbe43f04",
+          "digest": "fnv1a64:85e54a1b3c8d4a48",
           "request": {
             "$ref": "#/schemas/BucketKey"
           },
@@ -889,6 +1269,19 @@
           "error": null,
           "requires": [],
           "description": "Route keeps `{name}` (locked); the request record must therefore carry a\n`name` field, so this adapter maps `BucketKey` -> `ObjectKeyReq` (key\nignored by the list)."
+        },
+        {
+          "name": "StorageRouter::list_routes",
+          "digest": "fnv1a64:60906f6a6db1cfac",
+          "request": null,
+          "response": {
+            "$ref": "#/schemas/RoutingRuleList"
+          },
+          "error": null,
+          "requires": [
+            "admin"
+          ],
+          "description": "The live routing-rule list, ascending by priority then id, plus the live\nrule count. Held by the `admin` role only."
         },
         {
           "name": "StorageRouter::patch_bucket",
@@ -983,6 +1376,101 @@
           "requires": []
         },
         {
+          "name": "StorageRouter::patch_route",
+          "digest": "fnv1a64:f82ddfab48a0fdbf",
+          "request": {
+            "$ref": "#/schemas/PatchRoutingRule"
+          },
+          "response": {
+            "$ref": "#/schemas/RoutingRule"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "NotFound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "NotFound"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Conflict": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Conflict"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Invalid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Invalid"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "QuotaExceeded": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "QuotaExceeded"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "BackendDown": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "BackendDown"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "Internal": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Internal"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "x-hale-type": "DepotError",
+            "x-hale-error-classes": {
+              "NotFound": "not_found",
+              "Conflict": "conflict"
+            }
+          },
+          "requires": [
+            "admin"
+          ],
+          "description": "Patch one routing rule (every field optional; an explicit empty string\nclears a predicate). Held by the `admin` role only."
+        },
+        {
           "name": "StorageRouter::recent_activity",
           "digest": "fnv1a64:c537e5ff33946195",
           "request": null,
@@ -997,7 +1485,7 @@
         },
         {
           "name": "StorageRouter::request_upload",
-          "digest": "fnv1a64:580c3dcfb172420f",
+          "digest": "fnv1a64:8147e285447addba",
           "request": {
             "$ref": "#/schemas/UploadTicketReq"
           },
@@ -1199,10 +1687,10 @@
   ],
   "exposures": [
     {
-      "exposure": "DepotApi@fnv1a64:760837d69c87f03d/web",
+      "exposure": "DepotApi@fnv1a64:584335c3be6b902a/web",
       "name": "web",
       "surface": "DepotApi",
-      "digest": "fnv1a64:760837d69c87f03d",
+      "digest": "fnv1a64:584335c3be6b902a",
       "listener": {
         "transport": "http",
         "address": ""
@@ -1429,6 +1917,11 @@
         },
         "ui_enabled": {
           "type": "boolean"
+        },
+        "routing_rules": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
         }
       },
       "required": [
@@ -1655,6 +2148,86 @@
         "name"
       ]
     },
+    "CreateRoutingRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "x-hale-type": "PriorityLevel",
+          "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key_prefix": {
+          "type": "string"
+        },
+        "content_type_prefix": {
+          "type": "string"
+        },
+        "payload_kind": {
+          "type": "string"
+        },
+        "min_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "max_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "preferred_node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "`POST /admin/v1/routes` body: the predicates and target plane of a new rule.\nSame fields and defaults as `RoutingRule` minus the server-managed timestamps."
+    },
     "DepotStats": {
       "type": "object",
       "properties": {
@@ -1869,6 +2442,9 @@
           "x-hale-type": "ByteCount",
           "x-hale-unit": "q(B)",
           "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "payload_kind": {
+          "type": "string"
         }
       },
       "required": [
@@ -1910,6 +2486,23 @@
           },
           "x-hale-other": "Other",
           "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "matched_rule_id": {
+          "type": "string"
         },
         "expires_at": {
           "type": "string",
@@ -2082,6 +2675,12 @@
         "node_url": {
           "type": "string"
         },
+        "payload_kind": {
+          "type": "string"
+        },
+        "routed_by": {
+          "type": "string"
+        },
         "created_at": {
           "type": "string",
           "format": "date-time",
@@ -2174,6 +2773,382 @@
         "name"
       ]
     },
+    "PatchRoutingRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-hale-type": "PriorityLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bucket": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content_type_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_size": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-hale-type": "ByteCount",
+              "x-hale-unit": "q(B)"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "max_size": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-hale-type": "ByteCount",
+              "x-hale-unit": "q(B)"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "local",
+                "mount",
+                "object"
+              ],
+              "x-hale-type": "BackendKind",
+              "x-hale-variants": {
+                "Local": "local",
+                "Mount": "mount",
+                "Object": "object"
+              },
+              "x-hale-other": "Other",
+              "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "hot",
+                "warm",
+                "cold"
+              ],
+              "x-hale-type": "StorageClass",
+              "x-hale-variants": {
+                "Hot": "hot",
+                "Warm": "warm",
+                "Cold": "cold"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preferred_node": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "`PATCH /admin/v1/routes/{id}` body: the rule id plus optional fields to\nchange. Each optional field carries its `has_<field>` presence flag, so an\nempty string clears a predicate and an explicit `max_size: 0` removes the\nupper bound."
+    },
+    "RouteDecision": {
+      "type": "object",
+      "properties": {
+        "matched": {
+          "type": "boolean"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "rule_name": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "x-hale-type": "PriorityLevel",
+          "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "preferred_node": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "matched"
+      ],
+      "description": "The resolution outcome for one upload request: which rule matched (or\n`matched = false` for the bucket default), and the plane the upload is\npinned to. `reason` explains the decision in operator-readable words."
+    },
+    "RouteExplainReq": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "payload_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bucket"
+      ],
+      "description": "`POST /admin/v1/routes/explain` body: a dry-run upload request — the bucket\nand key it would land on, its byte size, its content type and its semantic\npayload kind — evaluated against the live rule set without minting a ticket."
+    },
+    "RoutingRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "x-hale-type": "PriorityLevel",
+          "description": "Bounded mirror priority (`1` = urgent hot mirror .. `10` = cold background scrub;\nfits in u8 and rejects out-of-range values automatically during JSON decode)."
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "key_prefix": {
+          "type": "string"
+        },
+        "content_type_prefix": {
+          "type": "string"
+        },
+        "payload_kind": {
+          "type": "string"
+        },
+        "min_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "max_size": {
+          "type": "integer",
+          "x-hale-type": "ByteCount",
+          "x-hale-unit": "q(B)",
+          "description": "Exact byte quantity (signed 64-bit count in B — supports signed overwrite/delete\ndeltas and encodes as a plain JSON integer on the wire)."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "local",
+            "mount",
+            "object"
+          ],
+          "x-hale-type": "BackendKind",
+          "x-hale-variants": {
+            "Local": "local",
+            "Mount": "mount",
+            "Object": "object"
+          },
+          "x-hale-other": "Other",
+          "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "preferred_node": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-hale-type": "Time"
+        }
+      },
+      "required": [
+        "id",
+        "created_at",
+        "updated_at"
+      ],
+      "description": "One operator-declared routing rule: which predicates an upload must satisfy\n(`bucket` exact, `key_prefix` / `content_type_prefix` / `payload_kind` /\nsize bounds — an empty predicate matches anything) and the storage plane the\nmatched upload is pinned to (`backend`, `storage_class`, `preferred_node`).\n`enabled = false` keeps the rule for audit but excludes it from resolution.\nDocumented for the admin plane; `created_at` / `updated_at` are stamped by the\ngateway's catalog on create and patch."
+    },
+    "RoutingRuleKey": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "`GET|PATCH|DELETE /admin/v1/routes/{id}` path binding."
+    },
+    "RoutingRuleList": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "x-hale-type": "ItemCount",
+          "description": "Non-negative bucket / object counter (audited by `hale check --units`, fits in u32)."
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/schemas/RoutingRule"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "total"
+      ],
+      "description": "`GET /admin/v1/routes`: the bounded live rule list (ascending priority, then\nid) plus the total number of rules the catalog holds."
+    },
     "UploadTicketReq": {
       "type": "object",
       "properties": {
@@ -2193,6 +3168,9 @@
           "type": "string"
         },
         "content_type": {
+          "type": "string"
+        },
+        "payload_kind": {
           "type": "string"
         },
         "idempotency_key": {
@@ -2243,6 +3221,23 @@
           },
           "x-hale-other": "Other",
           "description": "Vendor-neutral storage backend selector. `@wire_case(snake)` gives wire values\n\"local\" / \"mount\" / \"object\"; unknown backend names (e.g. \"azureblob\") decode\nto `Other(name)` and re-encode to the identical wire string, so a Depot never\nrejects a peer's future backend."
+        },
+        "storage_class": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold"
+          ],
+          "x-hale-type": "StorageClass",
+          "x-hale-variants": {
+            "Hot": "hot",
+            "Warm": "warm",
+            "Cold": "cold"
+          }
+        },
+        "matched_rule_id": {
+          "type": "string"
         },
         "expires_at": {
           "type": "string",

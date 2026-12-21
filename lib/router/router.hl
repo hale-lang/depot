@@ -133,6 +133,13 @@ type MultipartSession {
     node_id: String;
     node_url: String;
     backend: proto::BackendKind;
+    /// The routed storage class of this session's upload (routing-v1): the
+    /// `RouteDecision.storage_class` in force when the session was created.
+    storage_class: proto::StorageClass;
+    /// The semantic payload kind the client named for this session ("" when none).
+    payload_kind: String;
+    /// The routing-rule id that placed this session's upload ("" on a bucket default).
+    routed_by: String;
     expires_at: Time;
     state: String;
 }
@@ -148,6 +155,35 @@ locus MultipartTable {
     }
 }
 
+// ── PendingRouteCache: routing provenance of one minted ticket ────────────────
+
+/// The routing provenance of ONE minted upload ticket: the storage class the
+/// upload was routed to (`storage_class`), the semantic `payload_kind` the client
+/// named and the id of the `RoutingRule` that placed it (`routed_by`, empty when
+/// no rule matched and the bucket default applied). A `commit_upload` looks the
+/// ticket up here to stamp `ObjectMeta.payload_kind` / `ObjectMeta.routed_by`
+/// with the plane the ticket was actually minted under — so a later rule change
+/// never rewrites the provenance of an object already committed.
+type PendingRoute {
+    ticket_id: String;
+    storage_class: proto::StorageClass;
+    payload_kind: String;
+    routed_by: String;
+}
+
+/// Bounded (LRU, 256 entries) table of the routing provenance of every recently
+/// minted upload ticket, keyed by `ticket_id`: `request_upload` and
+/// `complete_multipart` record one entry per ticket they mint and
+/// `commit_upload` recovers `(storage_class, payload_kind, routed_by)` by the
+/// receipt's `ticket_id`. An evicted or unknown ticket falls back to
+/// `(cfg.storage_class, "", "")`.
+@form(lru_cache, cap = 256)
+locus PendingRouteCache {
+    capacity {
+        pool entries of PendingRoute indexed_by ticket_id;
+    }
+}
+
 // ── The router ────────────────────────────────────────────────────────────────
 
 @sealed
@@ -157,6 +193,9 @@ locus StorageRouter {
         signer: tickets::TicketSigner = tickets::TicketSigner { };
         meta_cache: MetaCache = MetaCache { };
         idem: IdemCache = IdemCache { };
+        /// Routing provenance of recently minted tickets (routing-v1): the plane
+        /// each ticket was minted under, recovered by `commit_upload`.
+        pending_routes: PendingRouteCache = PendingRouteCache { };
         /// Owned placement auctioneer. Its default (empty `nats_url`) disables
         /// auctions and leaves the static `node_id` / `node_url` as the fallback,
         /// so broker-less unit tests stay green.
@@ -326,20 +365,53 @@ locus StorageRouter {
         return self.node_url;
     }
 
-    /// The node that will hold the next upload: when a broker is configured the
-    /// placement auction picks the winner (most headroom, then fewest transfers,
-    /// then smallest node id) and the winner's `transfer_url` is remembered; with
-    /// no broker the static `node_id` / `node_url` pair is the fallback.
+    /// The node that will hold the next upload, for a resolved `RouteDecision`:
+    /// when a broker is configured the placement auction picks the winner
+    /// (pinned to `decision.preferred_node` when the winning rule named one —
+    /// `run_auction_for` fails `BackendDown` when that node will not bid with
+    /// headroom) and the winner's `transfer_url` is remembered; with no broker a
+    /// `preferred_node` pin is honoured through the `NodeDirectory` (failing
+    /// `BackendDown` when the node is unknown) and otherwise the static
+    /// `node_id` / `node_url` pair is the fallback. The bid always carries
+    /// `decision.backend`, so the ticket is signed for the routed plane.
     fn pick_node(
-        req: proto::UploadTicketReq,
-        cfg: proto::BucketConfig
+        bucket: String,
+        key: String,
+        size: proto::ByteCount,
+        decision: proto::RouteDecision
     ) -> proto::PlacementBid fallible(proto::DepotError) {
         if !self.auctioneer.enabled() {
+            if len(decision.preferred_node) > 0 {
+                if !self.directory.has(decision.preferred_node) {
+                    fail proto::DepotError::BackendDown(
+                        "preferred node not known to the directory: " + decision.preferred_node,
+                    );
+                }
+                let e = self.directory.get(
+                    decision.preferred_node,
+                ) or fail proto::DepotError::Internal(
+                    "node directory read failed",
+                );
+                if len(e.transfer_url) == 0 {
+                    fail proto::DepotError::BackendDown(
+                        "preferred node has no transfer_url: " + decision.preferred_node,
+                    );
+                }
+                return proto::PlacementBid {
+                    auction_id: "",
+                    node_id: e.node_id,
+                    transfer_url: e.transfer_url,
+                    backend: decision.backend,
+                    free_bytes: 0KiB,
+                    reserved_bytes: 0KiB,
+                    active_transfers: 0,
+                };
+            }
             return proto::PlacementBid {
                 auction_id: "",
                 node_id: self.node_id,
                 transfer_url: self.node_url,
-                backend: cfg.backend,
+                backend: decision.backend,
                 free_bytes: 0KiB,
                 reserved_bytes: 0KiB,
                 active_transfers: 0,
@@ -347,16 +419,19 @@ locus StorageRouter {
         }
         self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
         let auction_id = f"auc-{self.node_id}-{std::process::pid()}-{Int(self.seq)}";
-        let bid = self.auctioneer.run_auction(proto::PlacementBidReq {
-            auction_id: auction_id,
-            bucket: req.bucket,
-            key: req.key,
-            backend: cfg.backend,
-            size: req.size,
-            storage_class: cfg.storage_class,
-            reply_to: "",
-            bid_ttl_ms: 2000,
-        }) or raise;
+        let bid = self.auctioneer.run_auction_for(
+            proto::PlacementBidReq {
+                auction_id: auction_id,
+                bucket: bucket,
+                key: key,
+                backend: decision.backend,
+                size: size,
+                storage_class: decision.storage_class,
+                reply_to: "",
+                bid_ttl_ms: 2000,
+            },
+            decision.preferred_node,
+        ) or raise;
         self.auctions_run = proto::ItemCount(Int(self.auctions_run) + 1) or clamp;
         self.remember_node(bid.node_id, bid.transfer_url);
         return bid;
@@ -472,9 +547,47 @@ locus StorageRouter {
             commits_recorded: self.commits_recorded,
             auctions_run: self.auctions_run,
             known_nodes: proto::ItemCount(self.directory.len()) or clamp,
+            routing_rules: self.catalog.route_count(),
             auth_required: auth_required,
             ui_enabled: ui_enabled,
         };
+    }
+
+    // ── PendingRouteCache: routing provenance of a minted ticket ──────────────
+    //
+    // One entry per minted upload / multipart-complete ticket, keyed by
+    // `ticket_id`: the plane the ticket was minted under. `commit_upload` reads
+    // it back by the receipt's `ticket_id`, so the committed object keeps the
+    // plane it actually landed on even after the rule set changes. The cache is
+    // a bounded LRU (256 entries); an evicted ticket falls back to
+    // `(cfg.storage_class, "", "")`.
+
+    /// Remember the routing provenance of one minted ticket.
+    @bounded_by(pending_routes)
+    fn remember_pending(r: PendingRoute) {
+        self.pending_routes.put(r);
+    }
+
+    /// The placeholder used when a receipt's ticket id is not in the cache.
+    fn default_pending(storage_class: proto::StorageClass) -> PendingRoute {
+        return PendingRoute {
+            ticket_id: "",
+            storage_class: storage_class,
+            payload_kind: "",
+            routed_by: "",
+        };
+    }
+
+    /// The routing provenance recovered for `ticket_id`, falling back to
+    /// `(cfg.storage_class, "", "")` when the ticket is unknown or has been
+    /// evicted from the bounded cache.
+    fn pending_route_for(ticket_id: String, cfg: proto::BucketConfig) -> PendingRoute {
+        if self.pending_routes.contains(ticket_id) {
+            return self.pending_routes.get(ticket_id) or self.default_pending(
+                cfg.storage_class,
+            );
+        }
+        return self.default_pending(cfg.storage_class);
     }
 
     fn list_buckets(req: proto::Empty) -> proto::BucketList {
@@ -501,6 +614,89 @@ locus StorageRouter {
         self.catalog.delete_bucket(req) or raise;
         self.record_activity("bucket_deleted", req.name, "", self.node_id, 0KiB);
         return proto::Empty { };
+    }
+
+    // ── Declarative admin routing plane (`/admin/v1/routes*`, routing-v1) ──────
+    //
+    // The catalog owns the rules (durable, in the same atomic snapshot as buckets
+    // and objects); the router is where the admin plane's declarative rows land.
+    // Every mutating row records a `route_created` / `route_patched` /
+    // `route_deleted` activity (so the live `AdminActivity` hub and the ring see
+    // it), and a rule's backend must be one the control plane can actually route
+    // (`backend_routable`) — an unknown backend is refused at the boundary rather
+    // than stored and failing later on the data path.
+
+    /// `GET /admin/v1/routes`: the live rule list, ascending by priority then id.
+    fn list_routes() -> proto::RoutingRuleList {
+        return self.catalog.list_routes();
+    }
+
+    /// `POST /admin/v1/routes` (201): validate the rule's backend is routable,
+    /// store it through the catalog (which validates every predicate, refuses a
+    /// duplicate id or a 65th rule, journals and snapshots), then record the
+    /// `route_created` activity.
+    fn create_route(
+        req: proto::CreateRoutingRule
+    ) -> proto::RoutingRule fallible(proto::DepotError) {
+        self.backend_routable(req.backend) or raise;
+        let rule = self.catalog.create_route(req) or raise;
+        self.record_activity("route_created", rule.bucket, rule.id, self.node_id, 0KiB);
+        return rule;
+    }
+
+    /// `GET /admin/v1/routes/{id}`: one rule by id (`404` when absent).
+    fn get_route(req: proto::RoutingRuleKey) -> proto::RoutingRule fallible(proto::DepotError) {
+        return self.catalog.get_route(req) or raise;
+    }
+
+    /// `PATCH /admin/v1/routes/{id}`: validate a supplied backend is routable,
+    /// apply the sparse patch through the catalog and record `route_patched`.
+    fn patch_route(
+        req: proto::PatchRoutingRule
+    ) -> proto::RoutingRule fallible(proto::DepotError) {
+        if req.has_backend {
+            self.backend_routable(req.backend) or raise;
+        }
+        let rule = self.catalog.patch_route(req) or raise;
+        self.record_activity("route_patched", rule.bucket, rule.id, self.node_id, 0KiB);
+        return rule;
+    }
+
+    /// `DELETE /admin/v1/routes/{id}` (204): drop the rule through the catalog
+    /// (`404` when absent) and record `route_deleted`.
+    fn delete_route(req: proto::RoutingRuleKey) -> proto::Empty fallible(proto::DepotError) {
+        let rule = self.catalog.get_route(req) or raise;
+        self.catalog.delete_route(req) or raise;
+        self.record_activity("route_deleted", rule.bucket, rule.id, self.node_id, 0KiB);
+        return proto::Empty { };
+    }
+
+    /// `POST /admin/v1/routes/explain`: the dry-run resolver. Validates the
+    /// request's bucket and `payload_kind`, loads the bucket's own plane as the
+    /// default, and resolves against the live rule set (never mints a ticket,
+    /// never touches quota). A rule matches only when every predicate it declares
+    /// holds; the enabled match with the lowest priority number wins, ties break
+    /// on the lexicographically smallest rule id, and no match falls back to the
+    /// bucket default (`matched: false`, reason `"bucket default"`).
+    fn explain_route(
+        req: proto::RouteExplainReq
+    ) -> proto::RouteDecision fallible(proto::DepotError) {
+        if !proto::validate_bucket_name(req.bucket) {
+            fail proto::DepotError::Invalid("invalid bucket name");
+        }
+        if !proto::validate_payload_kind(req.payload_kind) {
+            fail proto::DepotError::Invalid("payload_kind must be 0 or 1..64 chars of [a-z0-9._-]");
+        }
+        if req.size < 0KiB {
+            fail proto::DepotError::Invalid("size must be non-negative");
+        }
+        let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
+        return proto::resolve_route(
+            self.catalog.snapshot_routes(),
+            req,
+            cfg.backend,
+            cfg.storage_class,
+        );
     }
 
     /// Route keeps `{name}` (locked); the request record must therefore carry a
@@ -530,6 +726,11 @@ locus StorageRouter {
         if req.size < 0KiB {
             fail proto::DepotError::Invalid("size must be non-negative");
         }
+        if !proto::validate_payload_kind(req.payload_kind) {
+            fail proto::DepotError::Invalid(
+                "payload_kind must be 0 or 1..64 chars of [a-z0-9._-]",
+            );
+        }
         let id = proto::object_id(req.bucket, req.key);
         // Idempotency law: a repeated key is a Conflict, never a silent rewrite.
         if req.has_idempotency_key {
@@ -541,13 +742,30 @@ locus StorageRouter {
             }
         }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
-        self.backend_routable(cfg.backend) or raise;
+        // Routing-v1: resolve the live rule set against this upload. The client
+        // names only its semantic `payload_kind` — the rule (or the bucket
+        // default) picks the storage plane, and the client never names a backend.
+        let decision = proto::resolve_route(
+            self.catalog.snapshot_routes(),
+            proto::RouteExplainReq {
+                bucket: req.bucket,
+                key: req.key,
+                size: req.size,
+                content_type: req.content_type,
+                payload_kind: req.payload_kind,
+            },
+            cfg.backend,
+            cfg.storage_class,
+        );
+        self.backend_routable(decision.backend) or raise;
         // Quota gate BEFORE auctioning or minting: no URL is handed out for a
         // doomed upload, and no node wastes a reservation on one either.
         self.catalog.check_quota(req.bucket, req.key, req.size) or raise;
-        // Placement: scatter-gather the auction when a broker is configured; the
-        // static `node_id` / `node_url` is the fallback while auctions are off.
-        let winner = self.pick_node(req, cfg) or raise;
+        // Placement: scatter-gather the auction when a broker is configured (pinned
+        // to `decision.preferred_node` when the winning rule named a node); the
+        // static `node_id` / `node_url` (or the pinned directory node) is the
+        // fallback while auctions are off.
+        let winner = self.pick_node(req.bucket, req.key, req.size, decision) or raise;
         let expires_at = std::time::current() + self.ticket_ttl;
         let exp_unix = std::time::unix(expires_at);
         let ticket_id = self.next_ticket_id("up");
@@ -558,7 +776,7 @@ locus StorageRouter {
             req.size,
             req.sha256,
             req.content_type,
-            cfg.backend,
+            decision.backend,
             winner.node_id,
             exp_unix,
         );
@@ -570,7 +788,7 @@ locus StorageRouter {
             req.size,
             req.sha256,
             req.content_type,
-            cfg.backend,
+            decision.backend,
             winner.node_id,
             exp_unix,
             sig,
@@ -579,6 +797,14 @@ locus StorageRouter {
         if req.has_idempotency_key {
             self.idem.put(SeenPut { idempotency_key: req.idempotency_key, object_id: id });
         }
+        // Remember the plane this ticket was minted under, so the commit stamps
+        // the object's provenance from the ticket it actually redeemed.
+        self.remember_pending(PendingRoute {
+            ticket_id: ticket_id,
+            storage_class: decision.storage_class,
+            payload_kind: req.payload_kind,
+            routed_by: decision.rule_id,
+        });
         // Announce the award so the winner upgrades its tentative hold and every
         // loser releases its hold at once (this locus is the ONE publisher).
         if len(winner.auction_id) > 0 {
@@ -597,7 +823,9 @@ locus StorageRouter {
             method: "PUT",
             upload_url: url,
             node_id: winner.node_id,
-            backend: cfg.backend,
+            backend: decision.backend,
+            storage_class: decision.storage_class,
+            matched_rule_id: decision.rule_id,
             expires_at: expires_at,
         };
     }
@@ -624,7 +852,10 @@ locus StorageRouter {
             fail proto::DepotError::Invalid("commit receipt expired");
         }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: notice.bucket }) or raise;
-        self.backend_routable(cfg.backend) or raise;
+        // The receipt's OWN backend is what the node actually wrote the blob with:
+        // a routing rule may have routed this ticket away from the bucket's default
+        // backend, so `cfg.backend` must NOT be checked here.
+        self.backend_routable(notice.backend) or raise;
         // Re-check quota at commit time: the bucket cap may have moved since mint.
         self.catalog.check_quota(notice.bucket, notice.key, notice.size) or raise;
         let keyreq = proto::ObjectKeyReq { bucket: notice.bucket, key: notice.key };
@@ -633,6 +864,10 @@ locus StorageRouter {
         // Resolve the holding node's base URL from the NodeDirectory (the node that
         // won the auction), falling back to the static `node_url`.
         let node_url = self.node_base(notice.node_id);
+        // Recover the routing provenance the ticket was minted under (the plane
+        // the rule placed it on), falling back to the bucket default when the
+        // ticket is unknown or evicted from the bounded cache.
+        let pr = self.pending_route_for(notice.ticket_id, cfg);
         let meta = proto::ObjectMeta {
             id: proto::object_id(notice.bucket, notice.key),
             bucket: notice.bucket,
@@ -643,6 +878,8 @@ locus StorageRouter {
             backend: notice.backend,
             node_id: notice.node_id,
             node_url: node_url,
+            payload_kind: pr.payload_kind,
+            routed_by: pr.routed_by,
             created_at: created,
             updated_at: now,
         };
@@ -651,6 +888,8 @@ locus StorageRouter {
         self.commits_recorded = proto::ItemCount(Int(self.commits_recorded) + 1) or clamp;
         self.record_activity("put", notice.bucket, notice.key, notice.node_id, notice.size);
         // Lateral publication: the router is the ONE publisher of ObjectChanged.
+        // The replication priority / target delay follow the routed storage class,
+        // not the bucket's default class.
         proto::ObjectChanged <- proto::ObjectEvent {
             bucket: notice.bucket,
             key: notice.key,
@@ -658,8 +897,8 @@ locus StorageRouter {
             backend: notice.backend,
             size: notice.size,
             sha256: notice.sha256,
-            priority: self.event_priority(cfg.storage_class),
-            target_delay: self.event_target_delay(cfg.storage_class),
+            priority: self.event_priority(pr.storage_class),
+            target_delay: self.event_target_delay(pr.storage_class),
         };
         return meta;
     }
@@ -787,18 +1026,32 @@ locus StorageRouter {
         if req.expected_size < 0KiB {
             fail proto::DepotError::Invalid("expected_size must be non-negative");
         }
+        if !proto::validate_payload_kind(req.payload_kind) {
+            fail proto::DepotError::Invalid(
+                "payload_kind must be 0 or 1..64 chars of [a-z0-9._-]",
+            );
+        }
         let cfg = self.catalog.get_bucket(proto::BucketKey { name: req.bucket }) or raise;
-        self.backend_routable(cfg.backend) or raise;
+        // Routing-v1: a multipart session is routed exactly like a single-shot
+        // upload — the rule (or bucket default) picks the plane from the semantic
+        // `payload_kind` and the declared size, never from a client-named backend.
+        let decision = proto::resolve_route(
+            self.catalog.snapshot_routes(),
+            proto::RouteExplainReq {
+                bucket: req.bucket,
+                key: req.key,
+                size: req.expected_size,
+                content_type: req.content_type,
+                payload_kind: req.payload_kind,
+            },
+            cfg.backend,
+            cfg.storage_class,
+        );
+        self.backend_routable(decision.backend) or raise;
         // Quota gate BEFORE minting anything: no session is opened for a doomed
         // upload and no node wastes a reservation on one.
         self.catalog.check_quota(req.bucket, req.key, req.expected_size) or raise;
-        let winner = self.pick_node(proto::UploadTicketReq {
-            bucket: req.bucket,
-            key: req.key,
-            size: req.expected_size,
-            sha256: "",
-            content_type: req.content_type,
-        }, cfg) or raise;
+        let winner = self.pick_node(req.bucket, req.key, req.expected_size, decision) or raise;
         let upload_id = self.next_upload_id();
         let expires_at = std::time::current() + self.ticket_ttl;
         let base = self.base_no_slash(winner.transfer_url);
@@ -810,7 +1063,10 @@ locus StorageRouter {
             expected_size: req.expected_size,
             node_id: winner.node_id,
             node_url: base,
-            backend: cfg.backend,
+            backend: decision.backend,
+            storage_class: decision.storage_class,
+            payload_kind: req.payload_kind,
+            routed_by: decision.rule_id,
             expires_at: expires_at,
             state: "active",
         });
@@ -827,7 +1083,9 @@ locus StorageRouter {
             key: req.key,
             node_id: winner.node_id,
             node_url: base,
-            backend: cfg.backend,
+            backend: decision.backend,
+            storage_class: decision.storage_class,
+            matched_rule_id: decision.rule_id,
             expires_at: expires_at,
         };
     }
@@ -931,6 +1189,15 @@ locus StorageRouter {
         url += "&exp=" + to_string(exp_unix);
         url += "&sig=" + proto::url_encode_query(sig);
         self.tickets_minted = proto::ItemCount(Int(self.tickets_minted) + 1) or clamp;
+        // Remember the routing provenance of THIS complete ticket (the session's
+        // own plane), so the node's commit receipt recovers the same provenance
+        // the session was opened under.
+        self.remember_pending(PendingRoute {
+            ticket_id: ticket_id,
+            storage_class: s.storage_class,
+            payload_kind: s.payload_kind,
+            routed_by: s.routed_by,
+        });
         self.multipart.set(MultipartSession {
             upload_id: s.upload_id,
             bucket: s.bucket,
@@ -940,6 +1207,9 @@ locus StorageRouter {
             node_id: s.node_id,
             node_url: s.node_url,
             backend: s.backend,
+            storage_class: s.storage_class,
+            payload_kind: s.payload_kind,
+            routed_by: s.routed_by,
             expires_at: s.expires_at,
             state: "completed",
         });
@@ -1082,6 +1352,24 @@ api DepotApi {
     /// The bounded recent-activity ring (newest 64 mutations) plus the lifetime
     /// total. Held by the `admin` role only.
     rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin];
+    /// The live routing-rule list, ascending by priority then id, plus the live
+    /// rule count. Held by the `admin` role only.
+    rpc StorageRouter::list_routes at "GET /admin/v1/routes" requires: [admin];
+    /// Create one routing rule (validated; duplicate id is `409`, bad predicate is
+    /// `422`). Held by the `admin` role only.
+    rpc StorageRouter::create_route at "POST /admin/v1/routes" status: 201 requires: [admin];
+    /// The `POST /admin/v1/routes/explain` dry run: resolve a candidate upload
+    /// against the live rule set without minting a ticket. Held by the `admin`
+    /// role only.
+    rpc StorageRouter::explain_route at "POST /admin/v1/routes/explain" requires: [admin];
+    /// One routing rule by id (`404` when absent). Held by the `admin` role only.
+    rpc StorageRouter::get_route at "GET /admin/v1/routes/{id}" requires: [admin];
+    /// Patch one routing rule (every field optional; an explicit empty string
+    /// clears a predicate). Held by the `admin` role only.
+    rpc StorageRouter::patch_route at "PATCH /admin/v1/routes/{id}" requires: [admin];
+    /// Delete one routing rule by id (`204`; `404` when absent). Held by the
+    /// `admin` role only.
+    rpc StorageRouter::delete_route at "DELETE /admin/v1/routes/{id}" status: 204 requires: [admin];
     rpc StorageRouter::create_multipart at "POST /api/multipart" status: 201;
     rpc StorageRouter::sign_multipart_part at "POST /api/multipart/{upload_id}/parts";
     rpc StorageRouter::complete_multipart at "POST /api/multipart/{upload_id}/complete";

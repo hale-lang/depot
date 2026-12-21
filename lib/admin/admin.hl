@@ -333,6 +333,8 @@ locus DepotMetrics {
             .set(std::math::int_to_float(st.auctions_run));
         std::metrics::gauge(reg, "known_nodes", std::metrics::labels_empty())
             .set(std::math::int_to_float(st.known_nodes));
+        std::metrics::gauge(reg, "routing_rules", std::metrics::labels_empty())
+            .set(std::math::int_to_float(st.routing_rules));
         return reg.render();
     }
 }

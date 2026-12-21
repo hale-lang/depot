@@ -80,6 +80,8 @@ type ObjectMeta {
     backend: BackendKind `json:"backend"`;
     node_id: String = "node-1" `json:"node_id"`;
     node_url: String = "http://127.0.0.1:8096" `json:"node_url"`;
+    payload_kind: String = "" `json:"payload_kind"`;
+    routed_by: String = "" `json:"routed_by"`;
     created_at: Time `json:"created_at"`;
     updated_at: Time `json:"updated_at"`;
 }
@@ -99,6 +101,7 @@ type UploadTicketReq {
     size: ByteCount `json:"size"`;
     sha256: String `json:"sha256"`;
     content_type: String = "application/octet-stream" `json:"content_type"`;
+    payload_kind: String = "" `json:"payload_kind"`;
     idempotency_key?: String;
 }
 
@@ -108,6 +111,8 @@ type UploadTicketResp {
     upload_url: String `json:"upload_url"`;
     node_id: String `json:"node_id"`;
     backend: BackendKind `json:"backend"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    matched_rule_id: String = "" `json:"matched_rule_id"`;
     expires_at: Time `json:"expires_at"`;
 }
 
@@ -259,6 +264,7 @@ type AdminStatusResp {
     known_nodes: ItemCount `json:"known_nodes"`;
     auth_required: Bool `json:"auth_required"`;
     ui_enabled: Bool `json:"ui_enabled"`;
+    routing_rules: ItemCount = 0 `json:"routing_rules"`;
 }
 
 /// One recent control-plane mutation as the operator admin plane records it:
@@ -289,6 +295,116 @@ type AdminActivityResp {
 topic AdminActivity {
     payload: ActivityEntry;
     subject: "depot.admin.activity";
+}
+
+// ── Admin-Configured Payload Routing (routing-v1) ─────────────────────────────
+// Operators declare `RoutingRule`s that decouple a client's *semantic* payload
+// kind (`payload_kind`) from whichever storage plane is currently active. The
+// gateway resolves an upload request against the live rule set and pins the
+// chosen backend / storage class / node; the client never names a backend.
+//
+// Rules are ordered by `priority` (lowest number wins, so 1 = most preferred)
+// and tie-break on the lexicographically smallest rule id, so the resolution is
+// deterministic for every caller that saw the same live rule set.
+
+/// One operator-declared routing rule: which predicates an upload must satisfy
+/// (`bucket` exact, `key_prefix` / `content_type_prefix` / `payload_kind` /
+/// size bounds — an empty predicate matches anything) and the storage plane the
+/// matched upload is pinned to (`backend`, `storage_class`, `preferred_node`).
+/// `enabled = false` keeps the rule for audit but excludes it from resolution.
+/// Documented for the admin plane; `created_at` / `updated_at` are stamped by the
+/// gateway's catalog on create and patch.
+type RoutingRule {
+    id: String `json:"id"`;
+    name: String = "" `json:"name"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    enabled: Bool = true `json:"enabled"`;
+    bucket: String = "" `json:"bucket"`;
+    key_prefix: String = "" `json:"key_prefix"`;
+    content_type_prefix: String = "" `json:"content_type_prefix"`;
+    payload_kind: String = "" `json:"payload_kind"`;
+    min_size: ByteCount = 0KiB `json:"min_size"`;
+    max_size: ByteCount = 0KiB `json:"max_size"`;
+    backend: BackendKind = BackendKind::Local `json:"backend"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    preferred_node: String = "" `json:"preferred_node"`;
+    created_at: Time `json:"created_at"`;
+    updated_at: Time `json:"updated_at"`;
+}
+
+/// `POST /admin/v1/routes` body: the predicates and target plane of a new rule.
+/// Same fields and defaults as `RoutingRule` minus the server-managed timestamps.
+type CreateRoutingRule {
+    id: String `json:"id"`;
+    name: String = "" `json:"name"`;
+    priority: PriorityLevel = 5 `json:"priority"`;
+    enabled: Bool = true `json:"enabled"`;
+    bucket: String = "" `json:"bucket"`;
+    key_prefix: String = "" `json:"key_prefix"`;
+    content_type_prefix: String = "" `json:"content_type_prefix"`;
+    payload_kind: String = "" `json:"payload_kind"`;
+    min_size: ByteCount = 0KiB `json:"min_size"`;
+    max_size: ByteCount = 0KiB `json:"max_size"`;
+    backend: BackendKind = BackendKind::Local `json:"backend"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    preferred_node: String = "" `json:"preferred_node"`;
+}
+
+/// `PATCH /admin/v1/routes/{id}` body: the rule id plus optional fields to
+/// change. Each optional field carries its `has_<field>` presence flag, so an
+/// empty string clears a predicate and an explicit `max_size: 0` removes the
+/// upper bound.
+type PatchRoutingRule {
+    id: String `json:"id"`;
+    name?: String;
+    priority?: PriorityLevel;
+    enabled?: Bool;
+    bucket?: String;
+    key_prefix?: String;
+    content_type_prefix?: String;
+    payload_kind?: String;
+    min_size?: ByteCount;
+    max_size?: ByteCount;
+    backend?: BackendKind;
+    storage_class?: StorageClass;
+    preferred_node?: String;
+}
+
+/// `GET|PATCH|DELETE /admin/v1/routes/{id}` path binding.
+type RoutingRuleKey {
+    id: String `json:"id"`;
+}
+
+/// `GET /admin/v1/routes`: the bounded live rule list (ascending priority, then
+/// id) plus the total number of rules the catalog holds.
+type RoutingRuleList {
+    total: ItemCount `json:"total"`;
+    rules: bounded[RoutingRule; 64] `json:"rules"`;
+}
+
+/// `POST /admin/v1/routes/explain` body: a dry-run upload request — the bucket
+/// and key it would land on, its byte size, its content type and its semantic
+/// payload kind — evaluated against the live rule set without minting a ticket.
+type RouteExplainReq {
+    bucket: String `json:"bucket"`;
+    key: String = "" `json:"key"`;
+    size: ByteCount = 0KiB `json:"size"`;
+    content_type: String = "application/octet-stream" `json:"content_type"`;
+    payload_kind: String = "" `json:"payload_kind"`;
+}
+
+/// The resolution outcome for one upload request: which rule matched (or
+/// `matched = false` for the bucket default), and the plane the upload is
+/// pinned to. `reason` explains the decision in operator-readable words.
+type RouteDecision {
+    matched: Bool `json:"matched"`;
+    rule_id: String = "" `json:"rule_id"`;
+    rule_name: String = "" `json:"rule_name"`;
+    priority: PriorityLevel = 10 `json:"priority"`;
+    backend: BackendKind = BackendKind::Local `json:"backend"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    preferred_node: String = "" `json:"preferred_node"`;
+    reason: String = "" `json:"reason"`;
 }
 
 // ── Domain error (auto HTTP status mapping via @not_found / @conflict) ─────────
@@ -410,6 +526,233 @@ fn choose_winning_bid(
     }
     if !found {
         fail DepotError::BackendDown("no eligible storage node bid");
+    }
+    return best;
+}
+
+// ── Pure routing resolution (no state, no I/O) ────────────────────────────────
+// The gateway calls these with the live rule snapshot the catalog hands out.
+// Nothing here reads a clock, a socket or a file, so `resolve_route` is a total
+// function of (rules, request, bucket default) — the same inputs always pick the
+// same plane, which is what makes the dry-run `explain` endpoint trustworthy.
+
+/// Structural copy of one `RoutingRule` (explicit field-by-field copy keeps the
+/// hot-path copy audit clean when the catalog snapshots or reorders rules).
+fn route_copy(r: RoutingRule) -> RoutingRule {
+    return RoutingRule {
+        id: r.id,
+        name: r.name,
+        priority: r.priority,
+        enabled: r.enabled,
+        bucket: r.bucket,
+        key_prefix: r.key_prefix,
+        content_type_prefix: r.content_type_prefix,
+        payload_kind: r.payload_kind,
+        min_size: r.min_size,
+        max_size: r.max_size,
+        backend: r.backend,
+        storage_class: r.storage_class,
+        preferred_node: r.preferred_node,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    };
+}
+
+/// True when `c` may begin a routing-rule id or payload kind: `[a-z0-9]`.
+fn is_lower_alnum(c: Int) -> Bool {
+    return (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+/// True when `c` may continue a routing-rule id or payload kind: `[a-z0-9._-]`.
+fn is_rule_tail(c: Int) -> Bool {
+    return is_lower_alnum(c) || c == 46 || c == 95 || c == 45;
+}
+
+/// Routing-rule id: 2..64 chars, begins with `[a-z0-9]`, continues with
+/// `[a-z0-9._-]`. The literal `"explain"` is refused because it collides with
+/// the `POST /admin/v1/routes/explain` dry-run path.
+fn validate_rule_id(id: String) -> Bool {
+    if id == "explain" {
+        return false;
+    }
+    let n = id.cp_count();
+    if n < 2 || n > 64 {
+        return false;
+    }
+    for i in 0..n {
+        let c = id.cp_at(i);
+        if i == 0 {
+            if !is_lower_alnum(c) {
+                return false;
+            }
+        } else if !is_rule_tail(c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Semantic payload kind: empty (no kind declared) OR 1..64 chars beginning with
+/// `[a-z0-9]` and continuing with `[a-z0-9._-]`.
+fn validate_payload_kind(k: String) -> Bool {
+    let n = k.cp_count();
+    if n == 0 {
+        return true;
+    }
+    if n > 64 {
+        return false;
+    }
+    for i in 0..n {
+        let c = k.cp_at(i);
+        if i == 0 {
+            if !is_lower_alnum(c) {
+                return false;
+            }
+        } else if !is_rule_tail(c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// True when one routing rule accepts the explained request: the rule must be
+/// enabled, and every predicate it declares must hold — exact `bucket`,
+/// `key_prefix` / `content_type_prefix` prefixes, exact `payload_kind`,
+/// `req.size >= rule.min_size`, and (when `max_size > 0KiB`) `req.size <=
+/// rule.max_size`. An empty predicate is unconstrained.
+fn rule_matches(rule: RoutingRule, req: RouteExplainReq) -> Bool {
+    if !rule.enabled {
+        return false;
+    }
+    if len(rule.bucket) > 0 && rule.bucket != req.bucket {
+        return false;
+    }
+    if len(rule.key_prefix) > 0 && !req.key.starts_with(rule.key_prefix) {
+        return false;
+    }
+    if len(rule.content_type_prefix) > 0 && !req.content_type.starts_with(rule.content_type_prefix)
+    {
+        return false;
+    }
+    if len(rule.payload_kind) > 0 && rule.payload_kind != req.payload_kind {
+        return false;
+    }
+    if req.size < rule.min_size {
+        return false;
+    }
+    if rule.max_size > 0KiB && req.size > rule.max_size {
+        return false;
+    }
+    return true;
+}
+
+/// Resolve one upload request against the live rule set: the winning rule is the
+/// enabled match with the lowest `priority` number; a tie on priority breaks to
+/// the lexicographically smallest rule id, so resolution is deterministic. When
+/// no rule matches, the decision falls back to the bucket default and reports
+/// `matched = false` with reason `"bucket default"`.
+fn resolve_route(
+    rules: bounded[RoutingRule; 64],
+    req: RouteExplainReq,
+    default_backend: BackendKind,
+    default_class: StorageClass
+) -> RouteDecision {
+    let mut found = false;
+    let mut best_id: String = "";
+    let mut best_name: String = "";
+    let mut best_priority: PriorityLevel = 10;
+    let mut best_backend: BackendKind = default_backend;
+    let mut best_class: StorageClass = default_class;
+    let mut best_node: String = "";
+    for r in rules {
+        if !rule_matches(r, req) {
+            continue;
+        }
+        let mut wins = !found;
+        if found {
+            if Int(r.priority) < Int(best_priority) {
+                wins = true;
+            } else if Int(r.priority) == Int(best_priority) && str_less(r.id, best_id) {
+                wins = true;
+            }
+        }
+        if wins {
+            found = true;
+            best_id = r.id;
+            best_name = r.name;
+            best_priority = r.priority;
+            best_backend = r.backend;
+            best_class = r.storage_class;
+            best_node = r.preferred_node;
+        }
+    }
+    if !found {
+        return RouteDecision {
+            matched: false,
+            rule_id: "",
+            rule_name: "",
+            priority: 10,
+            backend: default_backend,
+            storage_class: default_class,
+            preferred_node: "",
+            reason: "bucket default",
+        };
+    }
+    return RouteDecision {
+        matched: true,
+        rule_id: best_id,
+        rule_name: best_name,
+        priority: best_priority,
+        backend: best_backend,
+        storage_class: best_class,
+        preferred_node: best_node,
+        reason: "matched rule " + best_id,
+    };
+}
+
+/// Preferred-node-aware winner selection. With an empty `preferred_node` this is
+/// exactly `choose_winning_bid`. Otherwise the auction is pinned: only bids from
+/// that node are eligible, and such a bid must still carry a non-empty
+/// `transfer_url` and enough headroom (`free_bytes - reserved_bytes >=
+/// required_size`). When the pinned node did not bid, or bid too low, the
+/// selection fails `BackendDown` rather than quietly placing the object on a
+/// different node — a routing rule's node pin is a promise, not a hint.
+fn choose_winning_bid_for(
+    bids: bounded[PlacementBid; 32],
+    required: ByteCount,
+    preferred_node: String
+) -> PlacementBid fallible(DepotError) {
+    if len(preferred_node) == 0 {
+        return choose_winning_bid(bids, required) or raise;
+    }
+    let mut found = false;
+    let mut best = PlacementBid {
+        auction_id: "",
+        node_id: "",
+        transfer_url: "",
+        backend: BackendKind::Local,
+        free_bytes: 0KiB,
+        reserved_bytes: 0KiB,
+        active_transfers: 0,
+    };
+    for b in bids {
+        if b.node_id != preferred_node {
+            continue;
+        }
+        if len(b.transfer_url) == 0 {
+            continue;
+        }
+        let headroom = b.free_bytes - b.reserved_bytes;
+        if headroom < required {
+            continue;
+        }
+        if !found || bid_better(b, best) {
+            best = b;
+            found = true;
+        }
+    }
+    if !found {
+        fail DepotError::BackendDown("preferred node did not bid with sufficient headroom");
     }
     return best;
 }
@@ -581,6 +924,7 @@ type MultipartCreateReq {
     key: String `json:"key"`;
     content_type: String = "application/octet-stream" `json:"content_type"`;
     expected_size: ByteCount = 0KiB `json:"expected_size"`;
+    payload_kind: String = "" `json:"payload_kind"`;
 }
 
 /// Response after creating a multipart upload session.
@@ -591,6 +935,8 @@ type MultipartCreateResp {
     node_id: String `json:"node_id"`;
     node_url: String `json:"node_url"`;
     backend: BackendKind `json:"backend"`;
+    storage_class: StorageClass = StorageClass::Hot `json:"storage_class"`;
+    matched_rule_id: String = "" `json:"matched_rule_id"`;
     expires_at: Time `json:"expires_at"`;
 }
 

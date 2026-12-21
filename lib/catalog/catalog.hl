@@ -8,7 +8,7 @@ import "../../proto" as proto;
 // ── Journal record: audit of every catalog mutation ───────────────────────────
 
 type JournalEntry {
-    kind: String `json:"kind"`; // "create_bucket" | "patch_bucket" | "delete_bucket" | "put" | "delete"
+    kind: String `json:"kind"`; // "create_bucket" | "patch_bucket" | "delete_bucket" | "put" | "delete" | "route_created" | "route_patched" | "route_deleted"
     target: String `json:"target"`; // bucket name, or canonical object id
     delta_bytes: proto::ByteCount `json:"delta_bytes"`; // net bytes: +delta on put, -size on delete, 0KiB on bucket ops
     at: Time `json:"at"`;
@@ -30,6 +30,7 @@ type CatalogSnapshot {
     bytes_removed: proto::ByteCount = 0KiB `json:"bytes_removed"`;
     buckets: bounded[proto::BucketConfig; 64] `json:"buckets"`;
     objects: bounded[proto::ObjectMeta; 1024] `json:"objects"`;
+    routes: bounded[proto::RoutingRule; 64] `json:"routes"`;
 }
 
 // ── @form collections (bounded arenas inside the catalog locus) ───────────────
@@ -48,11 +49,33 @@ locus ObjectTable {
     }
 }
 
+@form(hashmap)
+locus RouteTable {
+    capacity {
+        pool entries of proto::RoutingRule indexed_by id;
+    }
+}
+
 @form(vec)
 locus CatalogJournal {
     capacity {
         heap items of JournalEntry;
     }
+}
+
+/// Deterministic routing-rule ordering for the admin list: ascending `priority`
+/// (1 = most preferred) then lexicographically ascending `id`.
+fn route_before(a: proto::RoutingRule, b: proto::RoutingRule) -> Bool {
+    if Int(a.priority) != Int(b.priority) {
+        return Int(a.priority) < Int(b.priority);
+    }
+    return proto::str_less(a.id, b.id);
+}
+
+/// Placeholder for `or { fallback }` dispositions on routing-rule reads.
+fn dummy_rule() -> proto::RoutingRule {
+    let now = std::time::current();
+    return proto::RoutingRule { id: "", created_at: now, updated_at: now };
 }
 
 /// `mkdir -p` equivalent: `std::io::fs::mkdir` is a single-level POSIX mkdir.
@@ -88,6 +111,7 @@ locus BucketCatalog {
         bytes_removed: proto::ByteCount = 0KiB;
         buckets: BucketTable = BucketTable { };
         objects: ObjectTable = ObjectTable { };
+        routes: RouteTable = RouteTable { };
         journal: CatalogJournal = CatalogJournal { };
         // Lazy-load latch: the snapshot is read on the FIRST public call, never in
         // `birth()`. `spec/api.md § Serving` requires a locus that hosts an
@@ -131,6 +155,9 @@ locus BucketCatalog {
                 for m in snap.objects {
                     self.objects.set(m);
                 }
+                for r in snap.routes {
+                    self.routes.set(proto::route_copy(r));
+                }
                 self.total_used = snap.total_used;
                 self.bytes_added = snap.bytes_added;
                 self.bytes_removed = snap.bytes_removed;
@@ -154,6 +181,11 @@ locus BucketCatalog {
             for m in self.objects.entries {
                 snap.objects.push(m) or fail proto::DepotError::Internal(
                     "object snapshot overflow",
+                );
+            }
+            for r in self.routes.entries {
+                snap.routes.push(r) or fail proto::DepotError::Internal(
+                    "route snapshot overflow",
                 );
             }
             let payload = CatalogSnapshot::to_json(snap);
@@ -262,6 +294,240 @@ locus BucketCatalog {
         self.journalize("delete_bucket", req.name, 0KiB);
         self.save() or raise;
         return proto::Empty { };
+    }
+
+    // ── Routing-rule control plane (routing-v1) ───────────────────────────────
+    // Operators declare `proto::RoutingRule`s that decouple a client's semantic
+    // payload kind from the storage plane currently active. The catalog is the
+    // single store for those rules: they persist in the same atomic snapshot as
+    // buckets and objects, so a restart keeps the live cutover in force.
+
+    /// The `.Other(name)` arm for a routing rule's backend: the admin boundary
+    /// refuses an unknown backend instead of storing it and failing later.
+    fn unknown_backend(name: String) -> Bool fallible(proto::DepotError) {
+        fail proto::DepotError::Invalid(f"unknown backend: {name}");
+    }
+
+    /// Whether a routing rule may pin a backend kind: exhaustive over
+    /// `proto::BackendKind` (no wildcard arm).
+    fn backend_known(kind: proto::BackendKind) -> Bool fallible(proto::DepotError) {
+        return match kind {
+            .Local -> true,
+            .Mount -> true,
+            .Object -> true,
+            .Other(name) -> {
+                let _ = self.unknown_backend(name) or raise;
+                return false;
+            },
+        };
+    }
+
+    /// Predicates and bounds a rule must satisfy before it may be stored:
+    /// rule id, payload kind, optional bucket name, size bounds, backend kind.
+    fn check_rule_fields(
+        id: String,
+        bucket: String,
+        payload_kind: String,
+        min_size: proto::ByteCount,
+        max_size: proto::ByteCount,
+        backend: proto::BackendKind
+    ) -> Bool fallible(proto::DepotError) {
+        if !proto::validate_rule_id(id) {
+            fail proto::DepotError::Invalid("rule id must be 2..64 chars of [a-z0-9._-]");
+        }
+        if !proto::validate_payload_kind(payload_kind) {
+            fail proto::DepotError::Invalid("payload_kind must be 0 or 1..64 chars of [a-z0-9._-]");
+        }
+        if len(bucket) > 0 && !proto::validate_bucket_name(bucket) {
+            fail proto::DepotError::Invalid("invalid bucket predicate");
+        }
+        if min_size < 0KiB || max_size < 0KiB {
+            fail proto::DepotError::Invalid("size bounds must be non-negative");
+        }
+        if max_size > 0KiB && min_size > max_size {
+            fail proto::DepotError::Invalid("min_size must not exceed max_size");
+        }
+        return self.backend_known(backend) or raise;
+    }
+
+    /// Create one routing rule: validates every predicate, refuses a duplicate
+    /// id or a 65th rule, journals the change and writes the snapshot.
+    fn create_route(
+        req: proto::CreateRoutingRule
+    ) -> proto::RoutingRule fallible(proto::DepotError) {
+        self.ensure_loaded();
+        let _ = self.check_rule_fields(
+            req.id,
+            req.bucket,
+            req.payload_kind,
+            req.min_size,
+            req.max_size,
+            req.backend,
+        ) or raise;
+        if self.routes.has(req.id) {
+            fail proto::DepotError::Conflict("routing rule already exists");
+        }
+        if self.routes.len() >= 64 {
+            fail proto::DepotError::Conflict("routing rule table is full");
+        }
+        let now = std::time::current();
+        let rule = proto::RoutingRule {
+            id: req.id,
+            name: req.name,
+            priority: req.priority,
+            enabled: req.enabled,
+            bucket: req.bucket,
+            key_prefix: req.key_prefix,
+            content_type_prefix: req.content_type_prefix,
+            payload_kind: req.payload_kind,
+            min_size: req.min_size,
+            max_size: req.max_size,
+            backend: req.backend,
+            storage_class: req.storage_class,
+            preferred_node: req.preferred_node,
+            created_at: now,
+            updated_at: now,
+        };
+        self.routes.set(rule);
+        self.journalize("route_created", req.id, 0KiB);
+        self.save() or raise;
+        return rule;
+    }
+
+    /// Read one routing rule by id (`NotFound` when absent).
+    fn get_route(req: proto::RoutingRuleKey) -> proto::RoutingRule fallible(proto::DepotError) {
+        self.ensure_loaded();
+        return self.routes.get(req.id) or fail proto::DepotError::NotFound(
+            "routing rule not found",
+        );
+    }
+
+    /// The live rule list, ordered ascending by `priority` then lexicographically
+    /// by `id` (a bounded selection pass over fresh copies, so the snapshot handed
+    /// to the resolver is deterministic and independent of table iteration order).
+    @bounded_by(routes)
+    fn list_routes() -> proto::RoutingRuleList {
+        self.ensure_loaded();
+        let mut arr: bounded[proto::RoutingRule; 64] = [];
+        for r in self.routes.entries {
+            arr.push(proto::route_copy(r)) or discard;
+        }
+        let n = arr.count();
+        let mut i = 0;
+        while i < n {
+            let mut mi = i;
+            let mut best = arr.at(i) or dummy_rule();
+            let mut j = i + 1;
+            while j < n {
+                let cand = arr.at(j) or dummy_rule();
+                if route_before(cand, best) {
+                    best = cand;
+                    mi = j;
+                }
+                j += 1;
+            }
+            if mi != i {
+                let cur = arr.at(i) or dummy_rule();
+                let swap = arr.at(mi) or dummy_rule();
+                arr.set(i, swap) or discard;
+                arr.set(mi, cur) or discard;
+            }
+            i += 1;
+        }
+        let mut out = proto::RoutingRuleList {
+            total: proto::ItemCount(self.routes.len()) or clamp,
+        };
+        for r in arr {
+            out.rules.push(proto::route_copy(r)) or discard;
+        }
+        return out;
+    }
+
+    /// Apply a sparse patch to one routing rule: every supplied field is
+    /// validated against the same rules as `create_route`, an explicit empty
+    /// string clears a predicate and `max_size: 0KiB` removes the upper bound.
+    fn patch_route(req: proto::PatchRoutingRule) -> proto::RoutingRule fallible(proto::DepotError) {
+        self.ensure_loaded();
+        let mut cur = self.routes.get(req.id) or fail proto::DepotError::NotFound(
+            "routing rule not found",
+        );
+        if req.has_name {
+            cur.name = req.name;
+        }
+        if req.has_priority {
+            cur.priority = req.priority;
+        }
+        if req.has_enabled {
+            cur.enabled = req.enabled;
+        }
+        if req.has_bucket {
+            cur.bucket = req.bucket;
+        }
+        if req.has_key_prefix {
+            cur.key_prefix = req.key_prefix;
+        }
+        if req.has_content_type_prefix {
+            cur.content_type_prefix = req.content_type_prefix;
+        }
+        if req.has_payload_kind {
+            cur.payload_kind = req.payload_kind;
+        }
+        if req.has_min_size {
+            cur.min_size = req.min_size;
+        }
+        if req.has_max_size {
+            cur.max_size = req.max_size;
+        }
+        if req.has_backend {
+            cur.backend = req.backend;
+        }
+        if req.has_storage_class {
+            cur.storage_class = req.storage_class;
+        }
+        if req.has_preferred_node {
+            cur.preferred_node = req.preferred_node;
+        }
+        let _ = self.check_rule_fields(
+            cur.id,
+            cur.bucket,
+            cur.payload_kind,
+            cur.min_size,
+            cur.max_size,
+            cur.backend,
+        ) or raise;
+        cur.updated_at = std::time::current();
+        self.routes.set(cur);
+        self.journalize("route_patched", req.id, 0KiB);
+        self.save() or raise;
+        return cur;
+    }
+
+    /// Remove one routing rule by id (`NotFound` when absent).
+    fn delete_route(req: proto::RoutingRuleKey) -> proto::Empty fallible(proto::DepotError) {
+        self.ensure_loaded();
+        self.routes.remove(req.id) or fail proto::DepotError::NotFound("routing rule not found");
+        self.journalize("route_deleted", req.id, 0KiB);
+        self.save() or raise;
+        return proto::Empty { };
+    }
+
+    /// Number of routing rules the catalog holds (the `depot_routing_rules`
+    /// metric and the admin status snapshot read this).
+    fn route_count() -> proto::ItemCount {
+        self.ensure_loaded();
+        return proto::ItemCount(self.routes.len()) or clamp;
+    }
+
+    /// Fresh copies of every live routing rule, for the resolver's `resolve_route`
+    /// (never exposes the table itself: `@sealed` confinement).
+    @bounded_by(routes)
+    fn snapshot_routes() -> bounded[proto::RoutingRule; 64] {
+        self.ensure_loaded();
+        let mut out: bounded[proto::RoutingRule; 64] = [];
+        for r in self.routes.entries {
+            out.push(proto::route_copy(r)) or discard;
+        }
+        return out;
     }
 
     // ── Quota gate ────────────────────────────────────────────────────────────

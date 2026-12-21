@@ -265,6 +265,99 @@ main locus AuctionTest {
         };
         std::test::assert_eq_str(none_tag, "backend_down", "ineligible bids fail BackendDown");
 
+        // ── Preferred-node pinning (routing-v1) ────────────────────────────────
+        // An empty pin delegates to the plain auction winner.
+        let mut pinned_src: bounded[proto::PlacementBid; 32] = [];
+        pinned_src.push(bid_of("a-2", "node-1", "http://n1:8096", 1KiB, 0KiB, 0)) or discard;
+        pinned_src.push(bid_of("a-2", "node-2", "http://n2:8097", 4KiB, 0KiB, 2)) or discard;
+        let unpinned = self.auctioneer.decide_for(pinned_src, 1KiB, "") or dummy_bid();
+        std::test::assert_eq_str(
+            unpinned.node_id,
+            "node-2",
+            "an empty preferred_node delegates to choose_winning_bid",
+        );
+
+        // A pinned node wins even though another node has more headroom: the pin
+        // is a promise, not a hint.
+        let mut pin_hit_src: bounded[proto::PlacementBid; 32] = [];
+        pin_hit_src.push(bid_of("a-2", "node-1", "http://n1:8096", 1KiB, 0KiB, 0)) or discard;
+        pin_hit_src.push(bid_of("a-2", "node-2", "http://n2:8097", 4KiB, 0KiB, 2)) or discard;
+        let pin_hit = self.auctioneer.decide_for(pin_hit_src, 1KiB, "node-1") or dummy_bid();
+        std::test::assert_eq_str(
+            pin_hit.node_id,
+            "node-1",
+            "the pinned node wins despite another bid's larger headroom",
+        );
+        std::test::assert_eq_str(
+            pin_hit.transfer_url,
+            "http://n1:8096",
+            "the pinned winner carries its own transfer_url",
+        );
+
+        // Pinned node absent from the bid set -> BackendDown (never a silent
+        // placement onto a different node).
+        let mut pin_miss_src: bounded[proto::PlacementBid; 32] = [];
+        pin_miss_src.push(bid_of("a-2", "node-2", "http://n2:8097", 4KiB, 0KiB, 2)) or discard;
+        let mut pin_miss_tag = "ok";
+        let mut pin_miss_msg = "";
+        let _ = self.auctioneer.decide_for(pin_miss_src, 1KiB, "node-1") or {
+            pin_miss_tag = tag_of(err);
+            pin_miss_msg = msg_of(err);
+            dummy_bid()
+        };
+        std::test::assert_eq_str(
+            pin_miss_tag,
+            "backend_down",
+            "an absent pinned node fails BackendDown",
+        );
+        std::test::assert_eq_str(
+            pin_miss_msg,
+            "preferred node did not bid with sufficient headroom",
+            "the pinned-node refusal names the reason",
+        );
+
+        // Pinned node bid but with too little headroom -> the same BackendDown.
+        let mut pin_low_src: bounded[proto::PlacementBid; 32] = [];
+        pin_low_src.push(bid_of("a-2", "node-1", "http://n1:8096", 512B, 0KiB, 0)) or discard;
+        pin_low_src.push(bid_of("a-2", "node-2", "http://n2:8097", 4KiB, 0KiB, 2)) or discard;
+        let mut pin_low_tag = "ok";
+        let _ = self.auctioneer.decide_for(pin_low_src, 1KiB, "node-1") or {
+            pin_low_tag = tag_of(err);
+            dummy_bid()
+        };
+        std::test::assert_eq_str(
+            pin_low_tag,
+            "backend_down",
+            "a pinned bid with insufficient headroom is refused",
+        );
+
+        // Pinned node bid with an empty transfer_url cannot receive a ticket.
+        let mut pin_url_src: bounded[proto::PlacementBid; 32] = [];
+        pin_url_src.push(bid_of("a-2", "node-1", "", 8KiB, 0KiB, 0)) or discard;
+        let mut pin_url_tag = "ok";
+        let _ = self.auctioneer.decide_for(pin_url_src, 1KiB, "node-1") or {
+            pin_url_tag = tag_of(err);
+            dummy_bid()
+        };
+        std::test::assert_eq_str(
+            pin_url_tag,
+            "backend_down",
+            "a pinned bid with an empty transfer_url is ineligible",
+        );
+
+        // The broker-less path pins the same way: run_auction_for refuses before
+        // dialling, whether or not a node is pinned.
+        let mut for_off_tag = "ok";
+        let _ = self.auctioneer.run_auction_for(req_of("a-off-2", 1KiB), "node-1") or {
+            for_off_tag = tag_of(err);
+            dummy_bid()
+        };
+        std::test::assert_eq_str(
+            for_off_tag,
+            "backend_down",
+            "run_auction_for with no broker is BackendDown",
+        );
+
         // ── Award publish over the bus, observed through NatsFake ─────────────
         // The auctioneer is the ONE publisher of `proto::PlacementAward`: the
         // bound topic's adapter hands it to `NatsOutbound` and the fake keeps it

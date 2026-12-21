@@ -35,12 +35,26 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
   role `admin` — the deployment answers the membership question the `requires:` rows ask), `StaticUi` (pure
   static file resolver with traversal rejection) and `DepotMetrics` (Prometheus text exposition).
 - **Declarative admin surface:** `api DepotApi` declares `GET /admin/v1/status`, `GET /admin/v1/nodes` and
-  `GET /admin/v1/activity` as ordinary rows carrying `requires: [admin]`; the gateway's `http::Rest` names
+  `GET /admin/v1/activity` as ordinary rows carrying `requires: [admin]`, plus the six routing-v1 rows
+  (`GET/POST /admin/v1/routes`, `GET/PATCH/DELETE /admin/v1/routes/{id}`, `POST /admin/v1/routes/explain`) with
+  the same `requires: [admin]`; the gateway's `http::Rest` names
   `principals: OperatorBearer`, `roles: AdminRoles` and `anonymous: "public"`, so the compiler enforces the gate
   (`403` for an anonymous caller whose `public` principal holds no `admin` role, `401` for a bad bearer, `200`
   for an operator bearer). The one live feed is the mounted `ws::Hub` at `/admin/v1/ws`, whose
   `proto::AdminActivity` binding carries the same `requires: [admin]`, `bound: 64`, `on_full: drop_old`. The
   redundant `/admin/v1/events` SSE endpoint is **removed**.
+- **Admin-configured payload routing (`routing-v1`):** an operator declares `proto::RoutingRule`s (match
+  predicates `bucket` / `key_prefix` / `content_type_prefix` / `payload_kind` / `min_size`..`max_size`; target
+  `backend` / `storage_class` / `preferred_node`; `priority` 1..10, `enabled`) that decouple a client's
+  *semantic* `payload_kind` from whichever storage plane is currently active. Resolution is pure and
+  deterministic (`proto::resolve_route` — lowest priority wins, ties on the lexicographically smallest rule id,
+  disabled rules skipped, no match = `matched: false` with `reason: "bucket default"`), so
+  `POST /admin/v1/routes/explain` is a true dry run. Uploads and multipart sessions resolve against the live
+  rule set, pin the plane (`preferred_node` through `proto::choose_winning_bid_for` when auctions run, else
+  the `NodeDirectory`), and the committed `ObjectMeta` records `payload_kind` and `routed_by` while keeping its
+  own `backend` / `node_url` — so cutting a payload kind to a different plane leaves objects already committed
+  on the old one downloadable. The operator console draws the rule table, the new-rule form and the Explain
+  dry-run at `/routes`.
 - **Single-origin gateway (`:8095`):** `/healthz` (always open) and `/metrics` (Prometheus `text/plain;
   version=0.0.4`) plus the `StaticUi` SPA remain what `DepotFallback` serves — **only** those, with zero auth or
   secret handles — while every `/admin/v1/*` path and every `/api/*` path is a declarative `DepotApi` row walked
@@ -60,8 +74,8 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
   `[dna.secrets.operator-token]` (`kind = "drawn"`, `readers = ["gateway"]`, `person = "read"`) — the gateway reads
   the vault slot `HALE_SECRET_OPERATOR_TOKEN` directly into the `std::secret::Credential` that `OperatorBearer`
   holds.
-- **8-seed test matrix + 232 live E2E checks:** `proto`, `tickets`, `catalog`, `backends`, `placement`, `router`,
-  `nodestore`, `admin`; `smoke_e2e.sh` now asserts **232 passed, 0 failed**.
+- **8-seed test matrix + live E2E checks:** `proto`, `tickets`, `catalog`, `backends`, `placement`, `router`,
+  `nodestore`, `admin`; `smoke_e2e.sh` runs the live suite to **0 failed** (its own run log prints the total).
 
 > **Single Source of Truth for Architectural Laws:** Do NOT copy architectural claims into prose or inline binary
 > blocks — every law is declared once in [`policy/law.hl`](./policy/law.hl) (`hale doc ./policy`) and enforced
@@ -80,7 +94,11 @@ Layer 0 (pure Σ-proto):  proto/        Compile-time units (`ByteCount`), bounde
                                        `PriorityLevel`), `@wire_case` enums, `x?: T`, presigned ticket
                                        wire records, placement auction wire records (`PlacementBidReq`,
                                        `PlacementBid`, `PlacementAwarded`, `BidReply`), the pure scorer
-                                       `choose_winning_bid`, topics `ObjectChanged` / `PlacementAward` /
+                                       `choose_winning_bid` + `choose_winning_bid_for`, routing-v1 records
+                                       (`RoutingRule` / `CreateRoutingRule` / `PatchRoutingRule` /
+                                       `RoutingRuleList` / `RouteExplainReq` / `RouteDecision`) and the pure
+                                       `validate_rule_id` / `validate_payload_kind` / `rule_matches` /
+                                       `resolve_route`, topics `ObjectChanged` / `PlacementAward` /
                                        `BidRequested` / `BidOffered`, SHA-256 + canonical payloads
                          policy/       Shared constitutions (`DepotBase extends std::law::Standard`
                                        -> `DepotGatewayLaw`, `DepotNodeLaw`) + `net_g`
@@ -88,7 +106,8 @@ Layer 1 (domain Σ):      tickets/      @sealed TicketSigner (HMAC-SHA256 via st
                                        @sealed TicketGate (signer + single-use UsedTickets LRU),
                                        RFC 3986 upload/download URL builders, commit receipts
                          catalog/      @sealed BucketCatalog (@form(hashmap), @form(vec) journal,
-                                       `ByteCount` conservation closure, atomic save)
+                                       `ByteCount` conservation closure, atomic save, routed
+                                       `RouteTable` CRUD)
                          backends/     @sealed LocalBackend, @sealed MountBackend (sentinel + same-mount
                                        `.staging/`), @sealed ObjectBackend (AWS SigV4 + std::secret::Credential);
                                        string AND binary (`put_bytes`/`get_bytes`) I/O
@@ -150,12 +169,14 @@ declarations into their fleet topology!
 - `BucketKey`: `name`.
 - `ObjectMeta`: `id` (canonical `"<bucket>/<key>"`), `bucket`, `key`, `size`, `sha256`, `content_type`,
   `backend`, **`node_id: String = "node-1"`** (the storage node holding the blob), **`node_url: String =
-  "http://127.0.0.1:8096"`** (the base URL of that node, so a download always targets it), `created_at`,
-  `updated_at`.
+  "http://127.0.0.1:8096"`** (the base URL of that node, so a download always targets it), the routing
+  provenance `payload_kind: String = ""` and `routed_by: String = ""` (the semantic kind the client named and
+  the rule id that placed the blob), `created_at`, `updated_at`.
 - `ObjectKeyReq`: `bucket`, `key`.
 - `UploadTicketReq`: `bucket`, `key`, `size: ByteCount`, `sha256`, `content_type = "application/octet-stream"`,
-  `idempotency_key?`.
-- `UploadTicketResp`: `ticket_id`, `method` (`"PUT"`), `upload_url`, `node_id`, `backend`, `expires_at: Time`.
+  `payload_kind: String = ""`, `idempotency_key?`.
+- `UploadTicketResp`: `ticket_id`, `method` (`"PUT"`), `upload_url`, `node_id`, `backend`,
+  `storage_class: StorageClass = Hot`, `matched_rule_id: String = ""`, `expires_at: Time`.
 - `CommitNotice`: `ticket_id`, `bucket`, `key`, `size`, `sha256`, `content_type`, `backend`, `node_id`,
   `exp_unix: Int`, `sig: String` (the node's HMAC receipt back to the gateway).
 - `DownloadTicketResp`: `meta: ObjectMeta`, `method` (`"GET"`), `download_url`, `ticket_id`, `node_id`,
@@ -177,6 +198,34 @@ declarations into their fleet topology!
 - `ObjectList`: `bucket`, `total`, `objects: bounded[ObjectMeta; 256]`.
 - `DepotStats` (pure control plane): `buckets`, `objects`, `total_bytes`, `default_node_id`, `default_node_url`,
   `tickets_minted`, `commits_recorded`, `auctions_run: ItemCount = 0`.
+- **Admin-Configured Payload Routing (`routing-v1`) wire records:**
+  - `RoutingRule`: `id`, `name = ""`, `priority: PriorityLevel = 5`, `enabled: Bool = true`, the match
+    predicates `bucket = ""`, `key_prefix = ""`, `content_type_prefix = ""`, `payload_kind = ""`,
+    `min_size: ByteCount = 0KiB`, `max_size: ByteCount = 0KiB`, the target plane `backend: BackendKind = Local`,
+    `storage_class: StorageClass = Hot`, `preferred_node = ""`, and the server-managed `created_at` /
+    `updated_at`.
+  - `CreateRoutingRule`: the same fields and defaults without the timestamps. `PatchRoutingRule`: `id` plus
+    every field as `x?: T` (so `has_<field>` flags an explicit empty string = clear the predicate, `max_size: 0`
+    = no upper bound). `RoutingRuleKey`: `id`. `RoutingRuleList`: `total: ItemCount`, `rules: bounded[RoutingRule; 64]`.
+  - `RouteExplainReq`: `bucket`, `key = ""`, `size: ByteCount = 0KiB`, `content_type =
+    "application/octet-stream"`, `payload_kind = ""` — a dry-run upload request.
+  - `RouteDecision`: `matched: Bool`, `rule_id = ""`, `rule_name = ""`, `priority: PriorityLevel = 10`,
+    `backend: BackendKind = Local`, `storage_class: StorageClass = Hot`, `preferred_node = ""`, `reason = ""`.
+- `AdminStatusResp` gains the additive `routing_rules: ItemCount = 0` gauge; `MultipartCreateReq` gains
+  `payload_kind: String = ""` and `MultipartCreateResp` gains `storage_class: StorageClass = Hot` +
+  `matched_rule_id: String = ""`.
+- **Pure routing helpers:** `validate_rule_id(id) -> Bool` (2..64 chars, `[a-z0-9]` first, then
+  `[a-z0-9._-]`, and the literal `explain` is reserved for the dry-run path), `validate_payload_kind(k) -> Bool`
+  (empty, or 1..64 chars in the same alphabet), `route_copy(r) -> RoutingRule` (explicit field-by-field copy so
+  the catalog's selection pass raises no hot-path copy finding), `rule_matches(rule, req) -> Bool` (`enabled`
+  AND every non-empty predicate: exact `bucket`, `starts_with` on `key_prefix` / `content_type_prefix`, exact
+  `payload_kind`, `req.size >= min_size`, and `req.size <= max_size` only when `max_size > 0KiB`), and
+  `resolve_route(rules, req, default_backend, default_class) -> RouteDecision` — lowest `priority` number wins,
+  ties break on the lexicographically smallest rule id (`str_less`), disabled rules never match, and with no
+  match it returns `matched: false` with `reason: "bucket default"` echoing the bucket's own plane.
+  `choose_winning_bid_for(bids, required, preferred_node) -> PlacementBid fallible(DepotError)` delegates to
+  `choose_winning_bid` when `preferred_node` is empty and otherwise restricts to that node's bid with
+  sufficient headroom, failing `BackendDown` when it is absent.
 - `Empty { }`
 - `DepotError`: `@not_found NotFound(String)`, `@conflict Conflict(String)`, `Invalid(String)`,
   `QuotaExceeded(String)`, `BackendDown(String)`, `Internal(String)`.
@@ -204,7 +253,11 @@ declarations into their fleet topology!
   `sha256_hex` known vectors, `sha256_bytes_hex`, `validate_sha256_hex`, `url_encode_query` (`/` -> `%2F`,
   space -> `%20`, `+` -> `%2B`), `@wire_case` enum `parse`/`name`, `PatchBucket` `api_decode`, canonical payloads,
   and the auction scorer (`choose_winning_bid` headroom filtering, tie-breaking on `active_transfers` then
-  `node_id`, ineligible bids with an empty `transfer_url`, and the zero-bid `BackendDown` failure).
+  `node_id`, ineligible bids with an empty `transfer_url`, and the zero-bid `BackendDown` failure). The
+  routing-v1 block covers `validate_rule_id` / `validate_payload_kind` accept/reject tables, `route_copy`
+  fidelity, `rule_matches` per predicate and conjunction, `resolve_route` priority order / id tie-break /
+  disabled-rule skip / bucket-default fallback, `choose_winning_bid_for` pinned hit and pinned miss, and the
+  wire defaults + PATCH presence flags of every new record.
 
 ### 2. `policy/` (Layer 0 — Shared Constitution; imports ONLY `../proto`)
 - `group net_g = { std::http::* };` — the HTTP surface (`request`/`get`/`post`/`Client` plus the inbound server
@@ -285,8 +338,23 @@ Imports `../proto`. Must NEVER touch `std::http::*` or `std::secret::*`.
     `check_quota(bucket, key, new_size)` (accounts for overwriting an existing key), `record_put(meta)`,
     `get_object`, `list_objects`, `record_delete`, `stats()` -> `CatalogCounts` (buckets/objects/total_bytes),
     `object_count()`.
+  - **Routing rule storage (`routing-v1`):** `@form(hashmap)` `RouteTable` (`pool entries of proto::RoutingRule
+    indexed_by id;`) plus a `routes: RouteTable` param; the snapshot persists and reloads the rule set
+    atomically (copies go through `proto::route_copy` so no hot-path copy finding is raised). CRUD methods
+    (all latching `ensure_loaded()` first): `create_route(req) -> RoutingRule` (validates the id via
+    `proto::validate_rule_id`, `payload_kind` via `proto::validate_payload_kind`, the bucket when non-empty,
+    `min_size`/`max_size` non-negative and `min_size <= max_size` when `max_size > 0KiB`, and refuses an
+    unknown backend kind; `409 Conflict` on a duplicate id or a 65th rule — the table is capped at 64 —
+    journals `route_created`), `get_route(key) -> RoutingRule` (`404` missing), `list_routes() ->
+    RoutingRuleList` (ascending `priority` then lexicographic id, via a bounded selection pass with
+    `proto::route_copy`, zero bare `@unbounded`), `patch_route(req) -> RoutingRule` (same validation; `404`
+    missing; an explicit empty string clears a predicate and `max_size: 0` removes the upper bound; journals
+    `route_patched`), `delete_route(key) -> Empty` (`404` missing; journals `route_deleted`), `route_count() ->
+    ItemCount`, and `snapshot_routes() -> bounded[RoutingRule; 64]` for the router's resolver.
 - Tests in `catalog/tests/catalog_test.hl`: bucket CRUD, `PatchBucket` optional fields, quota enforcement +
-  overwrite delta math, non-empty bucket delete rejection, persistence reload with `dissolve()` temp cleanup.
+  overwrite delta math, non-empty bucket delete rejection, persistence reload with `dissolve()` temp cleanup,
+  and the routing table (CRUD, reload persistence, validation failures, sorted listing, clearing predicates
+  through PATCH).
 
 ### 5. `backends/` (Layer 1 — `@sealed` Storage Drivers: `Local`, `Mount`, `Object`)
 Imports `../proto`. **Both string AND binary-safe I/O** — the node's `NodeHttp` transfer routes use the binary
@@ -341,13 +409,19 @@ Imports ONLY `../proto` and the vendored NATS client (`../vendor/pond/realtime/n
     client, bumps `auctions_run`, and returns `decide(bids, req.size)`.
   - `decide(bids, required) -> PlacementBid fallible(DepotError)`: delegates to the pure
     `proto::choose_winning_bid` (`BackendDown("no eligible storage node bid")` when nobody qualifies).
+  - `decide_for(bids, required, preferred_node) -> PlacementBid fallible(DepotError)`: the routing-v1
+    pin — delegates to `proto::choose_winning_bid_for`, so a rule naming a `preferred_node` only considers
+    that node's bid with sufficient headroom and fails `BackendDown` when it did not bid.
+  - `run_auction_for(req, preferred_node) -> PlacementBid fallible(DepotError)`: the same scatter-gather with
+    the preferred node threaded through (`run_auction(req)` delegates to `self.run_auction_for(req, "")`).
   - `publish_award(ev: proto::PlacementAwarded)`: `proto::PlacementAward <- ev;` — the gateway's
     `nats::NatsAdapter` binding carries it to the nodes, where the winner upgrades its tentative hold and every
     loser releases its hold at once.
   - Broker errors fail `BackendDown("placement broker unreachable: <detail>")` and are recorded in `last_error`.
   - Observability seam: `auctions_run_count()`.
 - Tests in `placement/tests/placement_test.hl` (no live broker required — `nats::NatsFake`): auction scoring,
-  headroom filtering, tie-breaking, zero-bid `BackendDown`, and a broker-less `enabled() == false` auctioneer.
+  headroom filtering, tie-breaking, zero-bid `BackendDown`, a broker-less `enabled() == false` auctioneer, and
+  `decide_for` pinned hit and miss.
 
 ### 7. `router/` (Layer 1 — `@sealed` Control-Plane Policy Router + `api DepotApi`)
 Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `../backends` import, no storage drivers**.
@@ -359,6 +433,9 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
   node the control plane has seen win an auction, plus the static fallback node seeded in `birth()`. It is the
   ONLY place a `node_id` is turned back into a transfer URL. `StorageRouter` also exposes the pure admin queries `list_nodes() -> proto::AdminNodesResp` (copying each entry through a helper to avoid a
   hot-path copy) and `admin_status(auth_required, ui_enabled) -> proto::AdminStatusResp`.
+- **`PendingRouteCache`** — `@form(lru_cache, cap = 256)` of `PendingRoute { ticket_id, storage_class,
+  payload_kind, routed_by }`, so a `commit_upload` (or a multipart complete) recovers the routed plane the
+  ticket was minted under and stamps `payload_kind` / `routed_by` onto `ObjectMeta`.
 - `@sealed locus StorageRouter`:
   - Owns `catalog: catalog::BucketCatalog`, `signer: tickets::TicketSigner`, `meta_cache`, `idem`,
     `auctioneer: placement::Auctioneer = placement::Auctioneer { }` (its empty-`nats_url` default disables
@@ -370,19 +447,38 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
   - `bus { publish proto::ObjectChanged; }` — the ONE publisher fleet-wide.
   - `on_failure(c: catalog::BucketCatalog, err: ClosureViolation) { restart(c) for 3; }`
   - `backend_routable(kind)` — exhaustive `match` on `BackendKind` (`.Other(name)` -> `BackendDown`), no wildcard.
+  - **Routing rule admin methods (`routing-v1`)** on the same locus: `list_routes() -> RoutingRuleList`,
+    `create_route(req) -> RoutingRule` (validates `backend_routable` and records a `route_created` activity),
+    `get_route(key) -> RoutingRule`, `patch_route(req) -> RoutingRule` (validates `backend_routable` when
+    `req.has_backend` is set, records `route_patched`), `delete_route(key) -> Empty` (`route_deleted`), and
+    `explain_route(req) -> RouteDecision` — validates the bucket and `payload_kind`, loads the bucket config,
+    and resolves via `proto::resolve_route(self.catalog.snapshot_routes(), req, cfg.backend,
+    cfg.storage_class)`. `admin_status` reports `routing_rules: self.catalog.route_count()`.
+  - **`pick_node(bucket, key, size, decision)`** — the routed plane: with the auctioneer enabled it calls
+    `self.auctioneer.run_auction_for(bid_req, decision.preferred_node)` with `decision.backend` /
+    `decision.storage_class` and remembers the winner; with the auctioneer disabled it honors
+    `decision.preferred_node` through `self.directory` (failing `BackendDown` when the node is unknown) and
+    otherwise takes the static fallback with `decision.backend`.
   - **`POST /api/uploads`** (`request_upload`, `status: 201`) -> `UploadTicketResp`: validates bucket/key/
-    sha256/size, rejects duplicate `idempotency_key` (`409 Conflict`), looks up the bucket (`404`), rejects
-    `.Other(name)` (`BackendDown`), gates `catalog.check_quota` **BEFORE** auctioning (`422 QuotaExceeded`),
-    records the idempotency key. When `auctioneer.enabled()`, it runs the scatter-gather auction
-    (`auction_id`, `bucket`, `key`, `backend`, `size`, `storage_class`), records the winner's
-    `(node_id, transfer_url)` in `NodeDirectory`, mints the one-time signed `PUT` URL targeting the winner's
-    `transfer_url` with the winner's `node_id`, publishes `proto::PlacementAward` (`auction_id`,
-    `winner_node_id`, `ticket_id`, `size`, `ticket_ttl_secs`), and bumps `auctions_run`. With no broker it
-    falls back to the static `node_id` / `node_url`. A zero-bid auction fails `BackendDown` (`503`).
+    sha256/size and `req.payload_kind` (`proto::validate_payload_kind`), computes the `RouteDecision` via
+    `proto::resolve_route(self.catalog.snapshot_routes(), …, cfg.backend, cfg.storage_class)`, checks
+    `self.backend_routable(decision.backend)`, rejects duplicate `idempotency_key` (`409 Conflict`), looks up
+    the bucket (`404`), gates `catalog.check_quota` **BEFORE** auctioning (`422 QuotaExceeded`), records the
+    idempotency key. It then calls `pick_node` with the decision, mints the one-time signed `PUT` URL
+    targeting the winner's `transfer_url` signed for `decision.backend`, publishes `proto::PlacementAward`
+    (`auction_id`, `winner_node_id`, `ticket_id`, `size`, `ticket_ttl_secs`), bumps `auctions_run` when an
+    auction ran, stores a `PendingRoute` in `self.pending_routes`, and returns `UploadTicketResp` carrying
+    `storage_class` and `matched_rule_id`. `create_multipart` does the same (and remembers its `PendingRoute`
+    for `complete_multipart`). A zero-bid auction fails `BackendDown` (`503`).
   - **`POST /api/commits`** (`commit_upload`, `200`) -> `ObjectMeta`: verifies the node's HMAC receipt via
     `TicketSigner::verify_commit` + expiry, re-checks quota, resolves `node_url` for the receipt's `node_id`
-    from `NodeDirectory` (falling back to `self.node_url`) onto `ObjectMeta`, calls `catalog.record_put(meta)`,
-    updates `MetaCache`, publishes `proto::ObjectChanged` (`kind: "put"`), returns `ObjectMeta`.
+    from `NodeDirectory` (falling back to `self.node_url`) onto `ObjectMeta`, checks
+    `self.backend_routable(notice.backend)` (the receipt's own backend — **not** `cfg.backend`), recovers
+    `(storage_class, payload_kind, routed_by)` from `self.pending_routes` by `notice.ticket_id` (falling back
+    to `(cfg.storage_class, "", "")`), stamps `payload_kind` / `routed_by` onto `ObjectMeta`, calls
+    `catalog.record_put(meta)`, updates `MetaCache`, publishes `proto::ObjectChanged` (`kind: "put"`), returns
+    `ObjectMeta`. Because the stamp follows the receipt, an object committed under an earlier rule keeps the
+    plane it actually landed on and downloads from that node after the rule changes.
   - **`GET /api/objects/{bucket}/{key}`** (`get_object`, `200`) -> `DownloadTicketResp`: read-through
     `MetaCache`, mints a one-time signed `GET` URL aimed at the exact node holding the blob
     (`meta.node_url`, else the directory's URL for `meta.node_id`, else the static `node_url`).
@@ -394,14 +490,26 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
     `GET /api/buckets/{name}/objects`.
   - Test seams: `cache_hit_count`, `cache_miss_count`, `idem_len`, `tickets_minted_count`,
     `commits_recorded_count`.
-- `api DepotApi` (11 routes, served by the gateway over `http::Rest`):
-  `GET /api/stats`, `GET /api/buckets`, `POST /api/buckets` (201), `GET /api/buckets/{name}`,
-  `PATCH /api/buckets/{name}`, `DELETE /api/buckets/{name}` (204), `GET /api/buckets/{name}/objects`,
-  `POST /api/uploads` (201), `POST /api/commits`, `GET /api/objects/{bucket}/{key}`,
-  `DELETE /api/objects/{bucket}/{key}` (204).
+- `api DepotApi` (served by the gateway over `http::Rest`):
+  the 11 object/bucket rows — `GET /api/stats`, `GET /api/buckets`, `POST /api/buckets` (201),
+  `GET /api/buckets/{name}`, `PATCH /api/buckets/{name}`, `DELETE /api/buckets/{name}` (204),
+  `GET /api/buckets/{name}/objects`, `POST /api/uploads` (201), `POST /api/commits`,
+  `GET /api/objects/{bucket}/{key}`, `DELETE /api/objects/{bucket}/{key}` (204) — the four multipart rows
+  (`POST /api/multipart` 201, `POST /api/multipart/{upload_id}/parts`,
+  `POST /api/multipart/{upload_id}/complete`, `DELETE /api/multipart/{upload_id}`), the three admin snapshot
+  rows (`GET /admin/v1/status`, `GET /admin/v1/nodes`, `GET /admin/v1/activity` — all `requires: [admin]`), and
+  the **six routing-v1 rows**, each carrying `requires: [admin]`:
+  `GET /admin/v1/routes` (`list_routes`), `POST /admin/v1/routes` (`create_route`, `status: 201`),
+  `GET /admin/v1/routes/{id}` (`get_route`), `PATCH /admin/v1/routes/{id}` (`patch_route`),
+  `DELETE /admin/v1/routes/{id}` (`delete_route`, `status: 204`) and `POST /admin/v1/routes/explain`
+  (`explain_route`).
 - Tests in `router/tests/router_test.hl`: upload ticket minting (quota gate before mint, duplicate idempotency
   409, `.Other(name)` BackendDown), commit receipt verification + `ObjectChanged` "put", download ticket minting
-  with MetaCache read-through, delete + `ObjectChanged` "deleted", cache hit/miss counters, 404s.
+  with MetaCache read-through, delete + `ObjectChanged` "deleted", cache hit/miss counters, 404s, the routing
+  CRUD and `explain_route`, single-shot and multipart routing override of the bucket default, `preferred_node`
+  pinning, and the live cutover (object A committed under `local` before a rule, that rule routing new uploads
+  to `mount`, object B committed under `mount`, both A and B minting downloads aimed at their original
+  backends/nodes).
 
 ### 7. `nodestore/` (Layer 1 — Storage-Node Engine + One-Time Transfer HTTP Surface)
 Imports ONLY `../proto`, `../backends`, `../tickets`. Split from `node/main.hl` for fast unit tests.
@@ -471,11 +579,13 @@ Imports `../proto` only — no catalog, no drivers, no `main locus`. Four focuse
   `ui_dir` is unset or the asset is missing. Bodies are `Bytes`, so NUL-bearing assets survive.
 - **`DepotMetrics`**: `render(st: proto::AdminStatusResp) -> String` builds the Prometheus text exposition
   (`std::metrics::Registry { namespace: "depot" }`) with `depot_buckets`, `depot_objects`, `depot_total_bytes`,
-  `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` — served as
+  `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` and the
+  routing gauge `depot_routing_rules` (from `st.routing_rules`) — served as
   `text/plain; version=0.0.4; charset=utf-8`.
 - Tests in `admin/tests/admin_test.hl`: bearer dev-open vs `401` (missing / wrong) when a token is set, `StaticUi`
   (`index.html`, `/assets/app.js` immutable header, binary `.woff2` with embedded NULs, SPA fallback
-  `/buckets/123` -> `index.html`, `/../etc/passwd` -> `400`, missing asset -> `404`), and the Prometheus render.
+  `/buckets/123` -> `index.html`, `/../etc/passwd` -> `400`, missing asset -> `404`), and the Prometheus render
+  including `depot_routing_rules`.
 
 ### 8. `gateway/` (Layer 2 — Binary #1: `main locus DepotGateway`, the control plane)
 Imports `../proto`, `../policy`, `../catalog`, `../tickets`, `../router`, `../placement`, `../admin` — **ZERO
@@ -492,12 +602,15 @@ when set, else `std::secret::Credential { vault: std::env::var("HALE_SECRET_OPER
   `GET` path that is not `/api/*` or `/admin/*`, the static SPA UI resolved by `StaticUi` — binary-safe
   (`send_fd` + `close_fd` with `takeover_raw: true`) so `.woff2`/`.png` assets keep their NUL bytes. `404`
   otherwise.
-- **The admin plane is declarative:** `api DepotApi` carries three rows in addition to the `/api/*` rows —
-  `rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin]`,
+- **The admin plane is declarative:** `api DepotApi` carries three snapshot rows in addition to the `/api/*`
+  rows — `rpc StorageRouter::admin_status_snapshot at "GET /admin/v1/status" requires: [admin]`,
   `rpc StorageRouter::list_nodes at "GET /admin/v1/nodes" requires: [admin]` and
-  `rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin]` — and `StorageRouter`
-  carries the read-only config params `auth_required: Bool = false` / `ui_enabled: Bool = false` so the status
-  row reports the same booleans `/metrics` renders. The one live feed is the mounted `ws::Hub` at
+  `rpc StorageRouter::recent_activity at "GET /admin/v1/activity" requires: [admin]` — plus the six routing-v1
+  rows, each `requires: [admin]`: `GET /admin/v1/routes`, `POST /admin/v1/routes` (`status: 201`),
+  `GET /admin/v1/routes/{id}`, `PATCH /admin/v1/routes/{id}`, `DELETE /admin/v1/routes/{id}` (`status: 204`)
+  and `POST /admin/v1/routes/explain`. `StorageRouter` carries the read-only config params
+  `auth_required: Bool = false` / `ui_enabled: Bool = false` so the status row reports the same booleans
+  `/metrics` renders. The one live feed is the mounted `ws::Hub` at
   `/admin/v1/ws`, whose `bindings` row `proto::AdminActivity: self.hub requires: [admin], bound: 64,
   on_full: drop_old;` carries the same role gate. The redundant `/admin/v1/events` SSE endpoint (and
   `std::http::SseWriter` with it) is **removed**.
@@ -587,7 +700,7 @@ DEPOT_TICKET_SECRET=... DEPOT_NATS_URL=nats://127.0.0.1:4222 \
   DEPOT_GATEWAY_URL=http://127.0.0.1:8095 DEPOT_NODE_ID=node-1 ./node/node &
 ```
 
-`sh smoke_e2e.sh` runs the live end-to-end suite (**232 assertions, 232 passed / 0 failed**) against the real
+`sh smoke_e2e.sh` runs the live end-to-end suite (every assertion passed, **0 failed**) against the real
 binaries and an ephemeral NATS broker: health & stats on `:8095`, `:8096` and `:8097`; bucket CRUD;
 `POST /api/uploads` -> direct raw `PUT` to the winning node's `upload_url` -> catalog lists the object; upload
 replay `410`, tampered sig/params `403`, wrong size/sha256 `400`, pre-upload quota `422`, duplicate
@@ -601,6 +714,25 @@ answering `403` anonymously, `401` to a wrong bearer and `200` to the operator b
 `/admin/v1/ws` as the one live feed; unauthenticated Prometheus `/metrics`; and the single-origin static SPA UI:
 `/` and SPA fallback as `text/html` `no-cache`, `/assets/*` immutable and byte-exact including embedded NULs,
 `404` on a missing asset, `400` on path traversal).
+
+The routing-v1 section of the same suite drives the six `/admin/v1/routes*` rows through the declarative
+`requires: [admin]` gate (`403` anonymous, `401` bad bearer, `200`/`201`/`204` operator bearer), the CRUD
+lifecycle (create, list sorted by priority, get, patch, `409` duplicate, `422` invalid `min_size > max_size`,
+delete), the `POST /admin/v1/routes/explain` dry run (predicate matching, priority tie-break, disabled rule
+skipped, bucket fallback), and the live cutover: bucket defaults to `local`, object A lands on `local`, an admin
+rule routing `payload_kind: "backup"` to `mount` (plus a rule pinning `node-1` / `node-2`) routes object B —
+uploaded without a client-named backend — to `mount` with `matched_rule_id` and a `routed_by` / `payload_kind`
+stamped `ObjectMeta`; multipart honors the same rule; and **both** object A (on `local`) and object B (on
+`mount`) download with exact SHA-256 and bytes after the rule changed. The live WS `AdminActivity` publishes
+`route_created` / `route_patched` / `route_deleted`, and `/metrics` exposes `depot_routing_rules`.
+
+The checked-in operator console (`ui/`) is a zero-build, CSP-safe ES module (every node built with
+`createElement` + `textContent`, zero `innerHTML`, zero inline `<script>` or handler attributes) with five
+views: overview (KPIs incl. `routes`, live WS badge and activity stream), buckets & objects (bucket CRUD,
+quota gauges, object browser showing `backend` / `routed by` / `payload kind`, presigned upload with an
+optional semantic `payload kind`, download, delete), **routing** (active rule table with toggle/edit/delete,
+new-rule form, Explain dry-run panel), nodes (roster + live `/node/stats` probe) and activity (replay + live
+stream with a kind filter carrying `route_created` / `route_patched` / `route_deleted`).
 
 ---
 

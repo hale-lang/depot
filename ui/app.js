@@ -324,7 +324,7 @@ const live = {
 
 // ── Routing ─────────────────────────────────────────────────────────────────
 
-const ROUTES = ['/', '/buckets', '/nodes', '/activity'];
+const ROUTES = ['/', '/buckets', '/routes', '/nodes', '/activity'];
 
 function currentRoute() {
   const p = location.pathname.replace(/\/+$/, '') || '/';
@@ -373,6 +373,7 @@ async function renderOverview(canvas) {
   const cards = [
     ['buckets', '—'], ['objects', '—'], ['stored', '—'],
     ['tickets', '—'], ['commits', '—'], ['nodes', '—'],
+    ['routes', '—'],
   ];
   const values = {};
   for (const [label, v] of cards) {
@@ -403,6 +404,7 @@ async function renderOverview(canvas) {
     values.tickets.textContent = s.tickets_minted;
     values.commits.textContent = s.commits_recorded;
     values.nodes.textContent = s.known_nodes;
+    values.routes.textContent = s.routing_rules === undefined || s.routing_rules === null ? '0' : s.routing_rules;
     const gw = document.getElementById('ev-gateway');
     if (gw) gw.textContent = `${s.service} ${s.version}`;
     auth.required = !!s.auth_required;
@@ -479,7 +481,14 @@ async function renderBuckets(canvas) {
   const objLabel = el('span', 'view-note', 'select a bucket');
   objHead.appendChild(objLabel);
   const objTable = el('table', 'data');
+  const objHeadRow = document.createElement('thead');
+  const objHtr = document.createElement('tr');
+  for (const h of ['key', 'size', 'node', 'backend', 'routed by', 'payload kind', 'sha256', 'actions']) {
+    objHtr.appendChild(el('th', null, h));
+  }
+  objHeadRow.appendChild(objHtr);
   const objBody = el('tbody');
+  objTable.appendChild(objHeadRow);
   objTable.appendChild(objBody);
   objPanel.appendChild(objHead);
   objPanel.appendChild(document.createElement('hr')).className = 'panel-rule';
@@ -497,10 +506,22 @@ async function renderBuckets(canvas) {
   const fileInput = document.createElement('input');
   fileInput.type = 'file';
   pickField.appendChild(fileInput);
+  // Semantic payload kind: the client names what the payload *is* ("backup",
+  // "media", "log"), never which storage plane is active — the live routing
+  // rules decide the backend. Left empty, the bucket default applies.
+  const kindField = el('div', 'field');
+  kindField.appendChild(el('label', null, 'payload kind (optional)'));
+  const kindInput = el('input');
+  kindInput.type = 'text';
+  kindInput.placeholder = 'backup';
+  kindInput.autocomplete = 'off';
+  kindInput.spellcheck = false;
+  kindField.appendChild(kindInput);
   const upBtn = el('button', null, 'upload');
   upBtn.type = 'button';
   uploadRow.appendChild(fileField);
   uploadRow.appendChild(pickField);
+  uploadRow.appendChild(kindField);
   uploadRow.appendChild(upBtn);
   objPanel.appendChild(uploadRow);
 
@@ -656,7 +677,7 @@ async function renderBuckets(canvas) {
       if (!data.objects || data.objects.length === 0) {
         const tr = document.createElement('tr');
         const td = el('td', 'table-empty', 'bucket is empty');
-        td.colSpan = 5;
+        td.colSpan = 8;
         tr.appendChild(td);
         objBody.appendChild(tr);
         return;
@@ -666,7 +687,10 @@ async function renderBuckets(canvas) {
         tr.appendChild(el('td', null, o.key));
         tr.appendChild(el('td', null, bytes(o.size)));
         tr.appendChild(el('td', null, o.node_id));
-        tr.appendChild(el('td', null, o.sha256.slice(0, 16) + '…'));
+        tr.appendChild(el('td', null, o.backend || '—'));
+        tr.appendChild(el('td', null, o.routed_by || '—'));
+        tr.appendChild(el('td', null, o.payload_kind || '—'));
+        tr.appendChild(el('td', null, String(o.sha256 || '').slice(0, 16) + '…'));
         const actTd = el('td');
         const dlBtn = el('button', 'ghost tiny', 'download');
         dlBtn.type = 'button';
@@ -721,20 +745,26 @@ async function renderBuckets(canvas) {
     const file = fileInput.files && fileInput.files[0];
     if (!file) { toast('choose a file first', 'bad'); return; }
     const key = keyInput.value.trim() || file.name;
+    // The payload kind is the client's *semantic* label for the bytes; it never
+    // names a storage plane. Left empty, it is omitted so the bucket default
+    // applies (the gateway's `UploadTicketReq.payload_kind` defaults to "").
+    const payloadKind = kindInput.value.trim();
     try {
       const buf = await file.arrayBuffer();
       const digest = await crypto.subtle.digest('SHA-256', buf);
       const hex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, '0')).join('');
+      const reqBody = {
+        bucket: selected,
+        key,
+        size: buf.byteLength,
+        sha256: hex,
+        content_type: file.type || 'application/octet-stream',
+      };
+      if (payloadKind) reqBody.payload_kind = payloadKind;
       const ticket = await apiJson('/api/uploads', {
         method: 'POST',
-        body: JSON.stringify({
-          bucket: selected,
-          key,
-          size: buf.byteLength,
-          sha256: hex,
-          content_type: file.type || 'application/octet-stream',
-        }),
+        body: JSON.stringify(reqBody),
       });
       const put = await fetch(ticket.upload_url, {
         method: ticket.method || 'PUT',
@@ -742,7 +772,9 @@ async function renderBuckets(canvas) {
         headers: { 'Content-Type': file.type || 'application/octet-stream' },
       });
       if (!put.ok) throw new Error('node answered ' + put.status);
-      toast(`uploaded ${key} (${bytes(buf.byteLength)})`, 'ok');
+      const routed = ticket.matched_rule_id ? ` via rule ${ticket.matched_rule_id}` : '';
+      const plane = ticket.backend ? ` → ${ticket.backend}` : '';
+      toast(`uploaded ${key} (${bytes(buf.byteLength)})${plane}${routed}`, 'ok');
       await loadObjects();
       await loadBuckets();
     } catch (e) {
@@ -767,6 +799,410 @@ async function renderBuckets(canvas) {
   upBtn.addEventListener('click', uploadObject);
 
   await loadBuckets();
+  viewCleanup = () => {};
+}
+
+// ── View: routing (admin-configured payload routing) ────────────────────────
+//
+// The Routing tab fronts the six declarative `/admin/v1/routes*` rows of
+// `DepotApi` (each carrying `requires: [admin]`):
+//
+//   GET    /admin/v1/routes             list every rule (ascending priority, then id)
+//   POST   /admin/v1/routes             create a rule (201)
+//   GET    /admin/v1/routes/{id}        one rule
+//   PATCH  /admin/v1/routes/{id}        patch a rule (toggle, edit, clear a predicate)
+//   DELETE /admin/v1/routes/{id}        delete a rule (204)
+//   POST   /admin/v1/routes/explain     dry-run: which rule wins for one upload
+//
+// A rule decouples a client's *semantic* `payload_kind` from whichever storage
+// plane is currently active: the operator pins `backend` / `storage_class` and
+// optionally `preferred_node`, and uploads are routed live without the client
+// ever naming a backend. Everything below is createElement + textContent only.
+
+const BACKEND_VALUES = ['local', 'mount', 'object'];
+const STORAGE_CLASS_VALUES = ['hot', 'warm', 'cold'];
+
+function fieldText(labelText, placeholder, value) {
+  const f = el('div', 'field');
+  f.appendChild(el('label', null, labelText));
+  const input = el('input');
+  input.type = 'text';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  if (placeholder !== undefined && placeholder !== null) input.placeholder = String(placeholder);
+  if (value !== undefined && value !== null && value !== '') input.value = String(value);
+  f.appendChild(input);
+  return { field: f, input };
+}
+
+function fieldNumber(labelText, value) {
+  const f = el('div', 'field');
+  f.appendChild(el('label', null, labelText));
+  const input = el('input');
+  input.type = 'number';
+  input.autocomplete = 'off';
+  if (value !== undefined && value !== null && value !== '') input.value = String(value);
+  f.appendChild(input);
+  return { field: f, input };
+}
+
+function fieldSelect(labelText, values, value, blankLabel) {
+  const f = el('div', 'field');
+  f.appendChild(el('label', null, labelText));
+  const sel = document.createElement('select');
+  if (blankLabel !== undefined) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = blankLabel;
+    sel.appendChild(o);
+  }
+  for (const v of values) {
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = v;
+    sel.appendChild(o);
+  }
+  if (value !== undefined && value !== null && value !== '') sel.value = String(value);
+  else if (blankLabel !== undefined) sel.value = '';
+  f.appendChild(sel);
+  return { field: f, sel };
+}
+
+function fieldCheck(labelText, checked) {
+  const f = el('div', 'field');
+  f.appendChild(el('label', null, labelText));
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = !!checked;
+  f.appendChild(box);
+  return { field: f, box };
+}
+
+// Compact predicate summary for the rules table: only the predicates the rule
+// actually constrains, or "any" when the rule matches every upload.
+function predicateSummary(r) {
+  const parts = [];
+  if (r.bucket) parts.push('bucket=' + r.bucket);
+  if (r.key_prefix) parts.push('key=' + r.key_prefix + '*');
+  if (r.content_type_prefix) parts.push('ct=' + r.content_type_prefix + '*');
+  if (r.payload_kind) parts.push('kind=' + r.payload_kind);
+  const min = Number(r.min_size) || 0;
+  const max = Number(r.max_size) || 0;
+  if (min > 0 || max > 0) {
+    if (max > 0) parts.push(`${bytes(min)}..${bytes(max)}`);
+    else parts.push(`>= ${bytes(min)}`);
+  }
+  return parts.length ? parts.join(' · ') : 'any';
+}
+
+// Compact target-plane summary: backend / storage class, plus the pinned node
+// when the rule names one.
+function targetSummary(r) {
+  let s = (r.backend || 'local') + ' / ' + (r.storage_class || 'hot');
+  if (r.preferred_node) s += ' @ ' + r.preferred_node;
+  return s;
+}
+
+async function renderRouting(canvas) {
+  setTitle('routing');
+
+  // ── Panel 1: the live rule table ─────────────────────────────────────────
+  const rulesPanel = el('section', 'panel');
+  const rulesHead = el('div', 'panel-head');
+  rulesHead.appendChild(el('div', 'panel-title', 'active routing rules'));
+  const rulesNote = el('span', 'view-note', '');
+  rulesHead.appendChild(rulesNote);
+  const refreshBtn = el('button', 'ghost tiny', 'refresh');
+  refreshBtn.type = 'button';
+  rulesHead.appendChild(refreshBtn);
+  const rulesTable = el('table', 'data');
+  const rulesThead = document.createElement('thead');
+  const rulesHtr = document.createElement('tr');
+  for (const h of ['priority', 'rule', 'match predicates', 'target plane', 'state', 'actions']) {
+    rulesHtr.appendChild(el('th', null, h));
+  }
+  rulesThead.appendChild(rulesHtr);
+  const rulesBody = document.createElement('tbody');
+  rulesTable.appendChild(rulesThead);
+  rulesTable.appendChild(rulesBody);
+  rulesPanel.appendChild(rulesHead);
+  rulesPanel.appendChild(document.createElement('hr')).className = 'panel-rule';
+  rulesPanel.appendChild(rulesTable);
+
+  // ── Panel 2: new routing rule ────────────────────────────────────────────
+  const newPanel = el('section', 'panel');
+  newPanel.appendChild(el('div', 'panel-title', 'new routing rule'));
+  const newForm = el('div', 'form-row');
+  const fId = fieldText('rule id', 'backup-to-mount', '');
+  const fName = fieldText('name', 'backups → mount', '');
+  const fPrio = fieldNumber('priority (1..10)', '5');
+  const fBucket = fieldText('bucket (optional)', 'media', '');
+  const fKey = fieldText('key prefix (optional)', 'backups/', '');
+  const fCt = fieldText('content-type prefix (optional)', 'application/x-tar', '');
+  const fKind = fieldText('payload kind (optional)', 'backup', '');
+  const fMin = fieldNumber('min size (bytes, optional)', '0');
+  const fMax = fieldNumber('max size (bytes, optional)', '0');
+  const fBackend = fieldSelect('backend', BACKEND_VALUES, 'local', null);
+  const fClass = fieldSelect('storage class', STORAGE_CLASS_VALUES, 'hot', null);
+  const fNode = fieldText('preferred node (optional)', 'node-1', '');
+  const fEnabled = fieldCheck('enabled', true);
+  const createBtn = el('button', null, 'create rule');
+  createBtn.type = 'button';
+  for (const f of [fId, fName, fPrio, fBucket, fKey, fCt, fKind, fMin, fMax,
+                   fBackend, fClass, fNode, fEnabled]) {
+    newForm.appendChild(f.field);
+  }
+  newForm.appendChild(createBtn);
+  newPanel.appendChild(newForm);
+
+  // ── Panel 3: explain dry-run ─────────────────────────────────────────────
+  const explainPanel = el('section', 'panel');
+  explainPanel.appendChild(el('div', 'panel-title', 'explain route (dry-run)'));
+  const explainForm = el('div', 'form-row');
+  const fXBucket = fieldText('bucket', 'media', '');
+  const fXKey = fieldText('key (optional)', 'backups/daily.tar', '');
+  const fXSize = fieldNumber('size (bytes, optional)', '0');
+  const fXCt = fieldText('content type (optional)', 'application/octet-stream', '');
+  const fXKind = fieldText('payload kind (optional)', 'backup', '');
+  const explainBtn = el('button', null, 'explain');
+  explainBtn.type = 'button';
+  for (const f of [fXBucket, fXKey, fXSize, fXCt, fXKind]) explainForm.appendChild(f.field);
+  explainForm.appendChild(explainBtn);
+  explainPanel.appendChild(explainForm);
+  explainPanel.appendChild(document.createElement('hr')).className = 'panel-rule';
+  const explainOut = el('div', null);
+  explainOut.appendChild(el('span', 'badge quiet', 'not evaluated'));
+  explainPanel.appendChild(explainOut);
+
+  mount(canvas, rulesPanel, newPanel, explainPanel);
+
+  function numberOrZero(input) {
+    const raw = String(input.value || '').trim();
+    if (raw === '') return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
+  }
+
+  // Toggle a rule's enabled flag: a `{id, enabled}` PATCH against the row.
+  async function toggleRule(r) {
+    try {
+      await apiJson('/admin/v1/routes/' + encodeURIComponent(r.id), {
+        method: 'PATCH',
+        body: JSON.stringify({ id: r.id, enabled: !r.enabled }),
+      });
+      toast(`rule ${r.id} ${!r.enabled ? 'enabled' : 'disabled'}`, 'ok');
+      await loadRules();
+    } catch (e) { toast('toggle rule failed: ' + e.message, 'bad'); }
+  }
+
+  async function deleteRule(r) {
+    try {
+      await apiJson('/admin/v1/routes/' + encodeURIComponent(r.id), { method: 'DELETE' });
+      toast(`deleted rule ${r.id}`, 'ok');
+      await loadRules();
+    } catch (e) { toast('delete rule failed: ' + e.message, 'bad'); }
+  }
+
+  // Inline edit row: the gateway's `PatchRoutingRule` carries every field as an
+  // optional (`x?: T`), so the row is prefilled with the rule's current values
+  // and the patch carries the whole record: changing a value edits it, and
+  // emptying a predicate field clears it (the empty string is a real PATCH,
+  // not "unchanged").
+  function toggleEdit(ruleRow, r) {
+    const next = ruleRow.nextElementSibling;
+    if (next && next.dataset && next.dataset.editRow === r.id) { next.remove(); return; }
+    const tr = document.createElement('tr');
+    tr.dataset.editRow = r.id;
+    const td = el('td');
+    td.colSpan = 6;
+    const form = el('div', 'form-row');
+    const eName = fieldText('name', '', r.name || '');
+    const ePrio = fieldNumber('priority (1..10)', r.priority);
+    const eBucket = fieldText('bucket', '', r.bucket || '');
+    const eKey = fieldText('key prefix', '', r.key_prefix || '');
+    const eCt = fieldText('content-type prefix', '', r.content_type_prefix || '');
+    const eKind = fieldText('payload kind', '', r.payload_kind || '');
+    const eMin = fieldNumber('min size (bytes)', r.min_size || 0);
+    const eMax = fieldNumber('max size (bytes)', r.max_size || 0);
+    const eBackend = fieldSelect('backend', BACKEND_VALUES, r.backend || 'local', null);
+    const eClass = fieldSelect('storage class', STORAGE_CLASS_VALUES, r.storage_class || 'hot', null);
+    const eNode = fieldText('preferred node', '', r.preferred_node || '');
+    const eEnabled = fieldCheck('enabled', r.enabled);
+    const applyBtn = el('button', null, 'apply patch');
+    applyBtn.type = 'button';
+    applyBtn.addEventListener('click', async () => {
+      const body = {
+        id: r.id,
+        name: eName.input.value.trim(),
+        priority: numberOrZero(ePrio.input) || 1,
+        enabled: !!eEnabled.box.checked,
+        bucket: eBucket.input.value.trim(),
+        key_prefix: eKey.input.value.trim(),
+        content_type_prefix: eCt.input.value.trim(),
+        payload_kind: eKind.input.value.trim(),
+        min_size: numberOrZero(eMin.input),
+        max_size: numberOrZero(eMax.input),
+        backend: eBackend.sel.value,
+        storage_class: eClass.sel.value,
+        preferred_node: eNode.input.value.trim(),
+      };
+      try {
+        await apiJson('/admin/v1/routes/' + encodeURIComponent(r.id), {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        });
+        toast(`patched rule ${r.id}`, 'ok');
+        await loadRules();
+      } catch (e) { toast('patch rule failed: ' + e.message, 'bad'); }
+    });
+    for (const f of [eName, ePrio, eBucket, eKey, eCt, eKind, eMin, eMax,
+                     eBackend, eClass, eNode, eEnabled]) {
+      form.appendChild(f.field);
+    }
+    form.appendChild(applyBtn);
+    td.appendChild(form);
+    tr.appendChild(td);
+    ruleRow.parentNode.insertBefore(tr, ruleRow.nextSibling);
+  }
+
+  async function loadRules() {
+    try {
+      const data = await apiJson('/admin/v1/routes');
+      clear(rulesBody);
+      const rules = data.rules || [];
+      rulesNote.textContent = `${data.total === undefined ? rules.length : data.total} rule(s)`;
+      if (rules.length === 0) {
+        const tr = document.createElement('tr');
+        const td = el('td', 'table-empty', 'no routing rules — every upload takes its bucket default');
+        td.colSpan = 6;
+        tr.appendChild(td);
+        rulesBody.appendChild(tr);
+        return;
+      }
+      for (const r of rules) {
+        const tr = document.createElement('tr');
+        tr.appendChild(el('td', null, r.priority));
+        const nameTd = el('td');
+        nameTd.appendChild(el('div', null, r.id));
+        if (r.name) nameTd.appendChild(el('div', 'view-note', r.name));
+        tr.appendChild(nameTd);
+        tr.appendChild(el('td', null, predicateSummary(r)));
+        tr.appendChild(el('td', null, targetSummary(r)));
+        const stateTd = el('td');
+        stateTd.appendChild(el('span', 'badge ' + (r.enabled ? 'ok' : 'quiet'), r.enabled ? 'enabled' : 'disabled'));
+        tr.appendChild(stateTd);
+        const actTd = el('td');
+        const togBtn = el('button', 'ghost tiny', r.enabled ? 'disable' : 'enable');
+        togBtn.type = 'button';
+        togBtn.addEventListener('click', () => toggleRule(r));
+        const editBtn = el('button', 'ghost tiny', 'edit');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => toggleEdit(tr, r));
+        const delBtn = el('button', 'danger tiny', 'delete');
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', () => deleteRule(r));
+        actTd.appendChild(togBtn);
+        actTd.appendChild(document.createTextNode(' '));
+        actTd.appendChild(editBtn);
+        actTd.appendChild(document.createTextNode(' '));
+        actTd.appendChild(delBtn);
+        tr.appendChild(actTd);
+        rulesBody.appendChild(tr);
+      }
+    } catch (e) {
+      clear(rulesBody);
+      const tr = document.createElement('tr');
+      const td = el('td', 'table-empty', 'routes unavailable: ' + (e.message || e));
+      td.colSpan = 6;
+      tr.appendChild(td);
+      rulesBody.appendChild(tr);
+    }
+  }
+
+  createBtn.addEventListener('click', async () => {
+    const id = fId.input.value.trim();
+    if (!id) { toast('rule id required', 'bad'); return; }
+    const prio = numberOrZero(fPrio.input) || 5;
+    const body = {
+      id,
+      name: fName.input.value.trim(),
+      priority: prio,
+      enabled: !!fEnabled.box.checked,
+      bucket: fBucket.input.value.trim(),
+      key_prefix: fKey.input.value.trim(),
+      content_type_prefix: fCt.input.value.trim(),
+      payload_kind: fKind.input.value.trim(),
+      min_size: numberOrZero(fMin.input),
+      max_size: numberOrZero(fMax.input),
+      backend: fBackend.sel.value,
+      storage_class: fClass.sel.value,
+      preferred_node: fNode.input.value.trim(),
+    };
+    try {
+      await apiJson('/admin/v1/routes', { method: 'POST', body: JSON.stringify(body) });
+      fId.input.value = '';
+      fName.input.value = '';
+      toast(`created rule ${id}`, 'ok');
+      await loadRules();
+    } catch (e) { toast('create rule failed: ' + e.message, 'bad'); }
+  });
+
+  explainBtn.addEventListener('click', async () => {
+    const bucket = fXBucket.input.value.trim();
+    if (!bucket) { toast('bucket required for explain', 'bad'); return; }
+    const body = {
+      bucket,
+      key: fXKey.input.value.trim(),
+      size: numberOrZero(fXSize.input),
+      content_type: fXCt.input.value.trim() || 'application/octet-stream',
+      payload_kind: fXKind.input.value.trim(),
+    };
+    try {
+      const d = await apiJson('/admin/v1/routes/explain', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      clear(explainOut);
+      const head = el('div', 'form-row');
+      const status = el('span', 'badge ' + (d.matched ? 'ok' : 'quiet'),
+        d.matched ? 'matched' : 'bucket default');
+      head.appendChild(status);
+      if (d.matched) {
+        head.appendChild(el('span', 'badge info', `rule ${d.rule_id || '—'}`));
+        if (d.rule_name) head.appendChild(el('span', null, d.rule_name));
+        head.appendChild(el('span', null, `priority ${d.priority}`));
+      } else {
+        head.appendChild(el('span', null, 'no rule matched — the bucket default applies'));
+      }
+      explainOut.appendChild(head);
+      const rows = el('table', 'data');
+      const tb = document.createElement('tbody');
+      const lines = [
+        ['matched', d.matched ? 'true' : 'false'],
+        ['rule id', d.matched ? (d.rule_id || '—') : '—'],
+        ['rule name', d.matched ? (d.rule_name || '—') : '—'],
+        ['priority', d.matched ? String(d.priority) : '—'],
+        ['backend', d.backend || '—'],
+        ['storage class', d.storage_class || '—'],
+        ['preferred node', d.preferred_node || '—'],
+        ['reason', d.reason || '—'],
+      ];
+      for (const [k, v] of lines) {
+        const tr = document.createElement('tr');
+        tr.appendChild(el('td', null, k));
+        tr.appendChild(el('td', null, v));
+        tb.appendChild(tr);
+      }
+      rows.appendChild(tb);
+      explainOut.appendChild(rows);
+    } catch (e) {
+      clear(explainOut);
+      explainOut.appendChild(el('span', 'badge bad', 'explain failed: ' + (e.message || e)));
+    }
+  });
+
+  refreshBtn.addEventListener('click', loadRules);
+  await loadRules();
   viewCleanup = () => {};
 }
 
@@ -867,7 +1303,8 @@ async function renderActivity(canvas) {
   const filter = el('select');
   filter.id = 'activity-filter';
   for (const k of ['', 'put', 'deleted', 'bucket_created', 'bucket_patched', 'bucket_deleted',
-                   'multipart_created', 'multipart_aborted']) {
+                   'multipart_created', 'multipart_aborted',
+                   'route_created', 'route_patched', 'route_deleted']) {
     const opt = document.createElement('option');
     opt.value = k;
     opt.textContent = k || 'all kinds';
@@ -899,8 +1336,8 @@ async function renderActivity(canvas) {
     tr.appendChild(el('td', null, entry.seq));
     const kindTd = document.createElement('td');
     const cls = entry.kind === 'put' ? 'ok'
-      : entry.kind === 'deleted' || entry.kind === 'bucket_deleted' ? 'bad'
-      : entry.kind.startsWith('multipart') ? 'info' : 'warn';
+      : entry.kind === 'deleted' || entry.kind === 'bucket_deleted' || entry.kind === 'route_deleted' ? 'bad'
+      : entry.kind.startsWith('multipart') || entry.kind.startsWith('route_') ? 'info' : 'warn';
     kindTd.appendChild(el('span', 'badge ' + cls, entry.kind));
     tr.appendChild(kindTd);
     tr.appendChild(el('td', null, entry.bucket));
@@ -970,6 +1407,7 @@ async function render() {
 
   try {
     if (route === '/buckets') await renderBuckets(canvas);
+    else if (route === '/routes') await renderRouting(canvas);
     else if (route === '/nodes') await renderNodes(canvas);
     else if (route === '/activity') await renderActivity(canvas);
     else await renderOverview(canvas);

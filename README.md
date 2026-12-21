@@ -1,6 +1,6 @@
 # `depot` — Object Storage for the Hale Ecosystem
 
-> **Depot (pre-1.0) — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus a declarative operator admin plane (`DepotApi` rows at `/admin/v1/{status,nodes,activity}` carrying `requires: [admin]`, enforced by `OperatorBearer` + `AdminRoles`), a mounted `ws::Hub` live feed at `/admin/v1/ws`, Prometheus `/metrics`, a single-origin static SPA UI, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
+> **Depot (pre-1.0) — a control-plane gateway and per-host storage nodes, joined by one-time HMAC-signed presigned transfer URLs and a NATS placement auction, plus a declarative operator admin plane (`DepotApi` rows at `/admin/v1/{status,nodes,activity}` and `/admin/v1/routes*` carrying `requires: [admin]`, enforced by `OperatorBearer` + `AdminRoles`), admin-configured payload routing (typed `RoutingRule` CRUD + explain dry-run that decouple a semantic `payload_kind` from the active storage plane), a mounted `ws::Hub` live feed at `/admin/v1/ws`, Prometheus `/metrics`, a single-origin static SPA UI with a `/routes` operator view, and a `[dna]` Habitat organism manifest — built in Hale's `%DESIGN v1` layered locus tower with compiler-proven architectural laws.**
 
 `depot` serves two intentional purposes at once:
 
@@ -58,7 +58,8 @@ unmounted share ever trick a service into filling the host's root disk.
   `Authorization: Bearer <token>` gate), `AdminRoles` (a `std::api::RoleSource` for the role `admin`), plus
   `StaticUi` (pure static file resolver with path-traversal rejection) and `DepotMetrics` (Prometheus text
   exposition). The admin plane is **declarative, not hand-routed**: `api DepotApi` declares the rows
-  `GET /admin/v1/status`, `GET /admin/v1/nodes` and `GET /admin/v1/activity` with `requires: [admin]`, and the
+  `GET /admin/v1/status`, `GET /admin/v1/nodes` and `GET /admin/v1/activity`, plus the six `/admin/v1/routes*`
+  routing rows, all with `requires: [admin]`, and the
   gateway's single `http::Rest` exposure names `principals: OperatorBearer` and `roles: AdminRoles` — so the
   compiler enforces the gate (`403` for an anonymous caller, `401` for a bad bearer, `200` for an operator
   bearer). The one live feed is the mounted `ws::Hub` at `/admin/v1/ws`, whose `proto::AdminActivity` binding
@@ -67,6 +68,21 @@ unmounted share ever trick a service into filling the host's root disk.
   auth or secret handles. A single-origin zero-build operator console (`ui/`) is served when
   `DEPOT_UI_DIR=./ui`. `hale.toml` carries the `[dna]` organism manifest so Depot runs both standalone and
   inside a Habitat.
+- **Admin-configured payload routing (`routing-v1`):** `proto::RoutingRule` (predicates `bucket`,
+  `key_prefix`, `content_type_prefix`, `payload_kind`, `min_size` / `max_size`; target `backend`,
+  `storage_class`, `preferred_node`; `priority` 1..10 with `enabled`) is a declarative admin resource:
+  `api DepotApi` carries six more `requires: [admin]` rows — `GET/POST /admin/v1/routes`,
+  `GET/PATCH/DELETE /admin/v1/routes/{id}` and `POST /admin/v1/routes/explain` — backed by a bounded
+  `RouteTable` in the catalog (journalled snapshots, `409` duplicate id, `422` invalid predicates/sizes).
+  Resolution is pure and deterministic (`proto::resolve_route`: lowest priority wins, ties break on the
+  lexicographically smallest rule id, disabled rules are skipped, fallback is `matched: false` with
+  `reason: "bucket default"`), so `POST /admin/v1/routes/explain` is a true dry run. An upload's
+  `payload_kind` is a **semantic** label that never names a backend: the live rule set decides the plane,
+  `preferred_node` pins the bidder (`proto::choose_winning_bid_for` in the auction path, `NodeDirectory`
+  when the auctioneer is off), and the committed `ObjectMeta` records the `payload_kind` and the
+  `routed_by` rule while keeping its own `backend` / `node_url` — so cutting a payload kind over to a
+  different plane leaves every object already committed on the old one downloadable. The operator console
+  draws the rule table, the new-rule form and the Explain dry-run at `/routes`.
 
 ---
 
@@ -77,26 +93,33 @@ Layer 0 (pure Σ-proto)  proto/        Compile-time units (`ByteCount`), bounded
                                       `PriorityLevel`), `@wire_case` enums, `x?: T`, presigned ticket wire
                                       records (`UploadTicketReq/Resp`, `CommitNotice`, `DownloadTicketResp`,
                                       `NodeStats`), placement auction wire records (`PlacementBidReq`,
-                                      `PlacementBid`, `PlacementAwarded`, `BidReply`), SHA-256, canonical
-                                      signing payloads, the pure scorer `choose_winning_bid`, and the topics
-                                      `ObjectChanged`, `PlacementAward`, `BidRequested`, `BidOffered`
+                                      `PlacementBid`, `PlacementAwarded`, `BidReply`), routing wire records
+                                      (`RoutingRule`, `CreateRoutingRule`, `PatchRoutingRule`,
+                                      `RoutingRuleList`, `RouteExplainReq`, `RouteDecision`), SHA-256,
+                                      canonical signing payloads, the pure scorers `choose_winning_bid` /
+                                      `choose_winning_bid_for` and the routing resolver `resolve_route` /
+                                      `rule_matches` / `validate_rule_id` / `validate_payload_kind`, and the
+                                      topics `ObjectChanged`, `PlacementAward`, `BidRequested`, `BidOffered`
                         policy/       Shared architectural constitutions (`DepotBase extends std::law::Standard`
                                       -> `DepotGatewayLaw`, `DepotNodeLaw`) + shared `net_g`
 
 Layer 1 (domain Σ)      lib/tickets/  @sealed TicketSigner (HMAC-SHA256 via `std::secret::Signer`),
                                       @sealed TicketGate (signer + single-use UsedTickets LRU), RFC 3986
                                       upload/download URL builders, commit receipts
-                        lib/catalog/  @sealed BucketCatalog (@form(hashmap) buckets & objects, @form(vec)
-                                      journal, `ByteCount` conservation closure, atomic save)
+                        lib/catalog/  @sealed BucketCatalog (@form(hashmap) buckets, objects & the bounded
+                                      RouteTable, @form(vec) journal, `ByteCount` conservation closure,
+                                      atomic save, route CRUD + journalling)
                         lib/backends/ @sealed LocalBackend, @sealed MountBackend (sentinel + .staging/),
                                       @sealed ObjectBackend (AWS SigV4 + `std::secret::Credential`);
                                       string AND binary (`put_bytes`/`get_bytes`) I/O
                         lib/placement/ @sealed Auctioneer — the NATS scatter-gather placement auction
                                       (`NatsClient` + `new_inbox()`, bounded 32-bid window, `bid_window_ms`),
                                       the ONE publisher of `proto::PlacementAward`
-                        lib/router/   @sealed StorageRouter (@form(lru_cache) meta + idempotency caches,
-                                      auctioneer, bounded `NodeDirectory` (node_id -> transfer_url),
-                                      quota gate before mint, on_failure restart, bus publisher, api DepotApi)
+                        lib/router/   @sealed StorageRouter (@form(lru_cache) meta + idempotency + pending-route
+                                      caches, auctioneer, bounded `NodeDirectory` (node_id -> transfer_url),
+                                      quota gate before mint, live routing rules (`list/create/get/patch/
+                                      delete/explain`), preferred_node pinning, on_failure restart,
+                                      bus publisher, api DepotApi)
                         lib/nodestore/ @sealed NodeEngine (three drivers, TicketGate, AuditRing ring buffer,
                                       ReplicationQueue heap, bounded `ReservationTable` holds, ObjectChanged /
                                       PlacementAward subscriber) + @sealed NodeHttp (`std::http::Handler`:
@@ -120,13 +143,13 @@ Layer 3 (Multi-Σ)       fleet/        fleet locus DepotFleet (1× gateway + 2×
 
 | Seed | Layer | Key Hale Constructs | Gate |
 |---|---|---|---|
-| `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, ticket + auction wire records, four `topic`s, `choose_winning_bid`, SHA-256 + canonical payloads | `hale check --units` · `hale test` |
+| `proto/` | 0 (`Σ-proto`) | `ByteCount` (`quantity Int in B`), `ItemCount`, `PriorityLevel`, `@wire_case(snake)`, `x?: T`, ticket + auction + routing wire records (`RoutingRule`, `RouteDecision`, …), four `topic`s, `choose_winning_bid` / `choose_winning_bid_for`, `resolve_route` / `rule_matches` / `validate_rule_id` / `validate_payload_kind`, SHA-256 + canonical payloads | `hale check --units` · `hale test` |
 | `policy/` | 0 (`Law`) | `DepotBase extends std::law::Standard`, `DepotGatewayLaw`, `DepotNodeLaw`, shared `net_g` | `hale doc ./policy` · `hale check --matrix .` |
 | `lib/tickets/` | 1 (`Σ`) | `@sealed`, `std::secret::Signer`, `@form(lru_cache)` single-use tickets, RFC 3986 URL builders | `hale check` · `hale test` |
-| `lib/catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)`, `@form(vec)`, `ByteCount` `closure`, atomic JSON save | `hale check` · `hale test` |
+| `lib/catalog/` | 1 (`Σ`) | `@sealed`, `@form(hashmap)` (`BucketTable`, `ObjectTable`, bounded `RouteTable`), `@form(vec)`, `ByteCount` `closure`, atomic JSON save, route CRUD + journalling | `hale check` · `hale test` |
 | `lib/backends/` | 1 (`Σ`) | `@sealed`, mount sentinel, `.staging/` rename, binary `put_bytes`/`get_bytes`, AWS SigV4 (`reveal_text()` + `std::hex::encode`) | `hale check` · `hale test` |
 | `lib/placement/` | 1 (`Σ`) | `@sealed`, `nats::NatsClient` + `new_inbox()`, bounded bid window, `proto::PlacementAward` publisher, broker-less `enabled()` fallback | `hale check` · `hale test` |
-| `lib/router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)`, bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers) | `hale check` · `hale test` |
+| `lib/router/` | 1 (`Σ`) | `@sealed`, `@form(lru_cache)` (`MetaCache`, `IdemCache`, `PendingRouteCache`), bounded `NodeDirectory`, auction-before-mint, `on_failure`, `bus publish`, `api DepotApi` (no drivers), live rule resolution on upload/multipart, `preferred_node` pinning | `hale check` · `hale test` |
 | `lib/nodestore/` | 1 (`Σ`) | `@sealed`, `@form(ring_buffer)`, `@form(heap)` (`Duration`), bounded `ReservationTable` holds, `bus subscribe`, `std::http::Handler` (`body_bytes`, raw response) | `hale check` · `hale test` |
 | `lib/admin/` | 1 (`Σ`) | `@sealed` `OperatorBearer` (`BearerSource`), `@sealed` `AdminRoles` (`RoleSource`, role `admin`), `@sealed` `StaticUi` (SPA fallback, traversal `400`), `@sealed` `DepotMetrics` (`std::metrics::Registry` Prometheus text) | `hale check` · `hale test` |
 | `apps/gateway/` | 2 (`Σ.root`) | `main locus`, `adopt DepotGatewayLaw`, `http::Rest` (`roles:`, `principals:`, `hubs:`) + `fallback:` (`/healthz`, `/metrics`, `StaticUi` + `takeover_raw`), declarative `DepotApi` admin rows with `requires: [admin]`, one `GatewayFront` edge locus, `nats::NatsAdapter` bindings, pinned `NatsConn` | `hale check --matrix .` · `hale verify` (`0 findings`) |
@@ -210,10 +233,10 @@ Depot is held to the DNA Architectural Engineering Standard on Hale `v0.53.0`:
   `auth_required`. `DepotFallback` (the `http::Rest` `fallback:` handler) holds **zero** auth or secret handles:
   the bearer and role checks belong to the `principals:` / `roles:` seams the exposure names, and the exported
   `spec/` bundle carries the `requires: [admin]` + role `admin` declarations.
-- **Declarative admin surface:** `/admin/v1/{status,nodes,activity}` are `api DepotApi` rows with
-  `requires: [admin]`, and the mounted `ws::Hub` names the same role on its `proto::AdminActivity` binding.
-  There is no hand-rolled admin router and no SSE endpoint: the redundant `/admin/v1/events` stream is removed
-  and `/admin/v1/ws` is the single live feed.
+- **Declarative admin surface:** `/admin/v1/{status,nodes,activity}` and the six `/admin/v1/routes*` routing
+  rows are `api DepotApi` rows with `requires: [admin]`, and the mounted `ws::Hub` names the same role on its
+  `proto::AdminActivity` binding. There is no hand-rolled admin router and no SSE endpoint: the redundant
+  `/admin/v1/events` stream is removed and `/admin/v1/ws` is the single live feed.
 - **Zero bare `@unbounded`:** every bounded allocation the analyzer flags is either moved into a per-iteration
   scratch helper or carries an explicit `@bounded_by(<input>)` proof, so `hale verify` reports `0 findings` on
   both `apps/gateway` and `apps/node` and no bare `@unbounded` remains anywhere in `apps/`, `lib/`, `proto/`,
@@ -430,10 +453,11 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   the suite asserts the declarative `requires: [admin]` gate on `/admin/v1/status`, `/admin/v1/nodes` and
   `/admin/v1/activity` — `403` for an anonymous caller (the `public` principal holds no `admin` role), `401` for
   a wrong bearer (`OperatorBearer` rejects it), then `200` with the operator bearer — `AdminStatusResp`
-  (`auth_required: true`, `ui_enabled: true`, accurate counters, `known_nodes`), `AdminNodesResp` (listing
-  `node-1` with `last_seen`) and `AdminActivityResp` (the bounded ring); unauthenticated `GET /metrics` returns
-  Prometheus `text/plain` carrying `depot_buckets`, `depot_objects`, `depot_total_bytes`, `depot_tickets_minted`,
-  `depot_commits_recorded`, `depot_auctions_run` and `depot_known_nodes`; and the single-origin static SPA UI
+  (`auth_required: true`, `ui_enabled: true`, accurate counters, `known_nodes`, `routing_rules`), `AdminNodesResp`
+  (listing `node-1` with `last_seen`) and `AdminActivityResp` (the bounded ring); unauthenticated `GET /metrics`
+  returns Prometheus `text/plain` carrying `depot_buckets`, `depot_objects`, `depot_total_bytes`,
+  `depot_tickets_minted`, `depot_commits_recorded`, `depot_auctions_run`, `depot_known_nodes` and
+  `depot_routing_rules`; and the single-origin static SPA UI
   serves `GET /` and the SPA route `/buckets/view` as `text/html` (`Cache-Control: no-cache`),
   `/assets/app.js` and `/assets/font.woff2` with `Cache-Control: public, max-age=31536000, immutable` (the
   `.woff2` byte-exact, embedded NULs surviving), `404` for a missing asset, and rejects `/../etc/passwd` path
@@ -443,10 +467,10 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   `AdminActivity`, and a live bucket create + object put on `:8095` pushes `bucket_created`
   and `put` event frames over the open socket; the node answers `OPTIONS /u/test` with `204` +
   `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods`; and a gateway booted with
-  `DEPOT_UI_DIR=./ui` serves the checked-in console (`/`, `/buckets`, `/styles.css`, `/app.js` -> `200` with the
-  expected content types, carbon Hale UI Kit tokens, the `/admin/v1/ws` client, one `<script src>` and zero
-  inline handlers). There is **no** `/admin/v1/events` SSE endpoint any more: the mounted hub is the one live
-  feed.
+  `DEPOT_UI_DIR=./ui` serves the checked-in console (`/`, `/buckets`, `/routes`, `/styles.css`, `/app.js` ->
+  `200` with the expected content types, carbon Hale UI Kit tokens, the `/admin/v1/ws` client, one
+  `<script src>` and zero inline handlers). There is **no** `/admin/v1/events` SSE endpoint any more: the
+  mounted hub is the one live feed.
 - **Operational & Habitat polish (§11f):** `--help` / `-h` on both binaries exits 0 and documents every flag; the
   gateway help lists no `--operator-token` (the bearer comes only from the sealed env/vault credential); a
   gateway and a node booted strictly through CLI flags on scratch ports (`--nats ""`, conflicting `DEPOT_*` env
@@ -454,6 +478,17 @@ capacity `1KiB`) and `node-2` on `:8097` (local ready, mount **mounted**, capaci
   CLI-named node identity and capacity, and exit 0 within 5s of `SIGTERM` with `shutdown complete` logged; plus
   `sh -n apps/node/install.sh`, the `install --plan` dry-run (exit 0, no host mutation) and
   `docker compose -f docker-compose.yml config -q`.
+- **Admin-configured payload routing:** the suite drives the six `/admin/v1/routes*` rows through the
+  declarative `requires: [admin]` gate (`403` anonymous, `401` bad bearer, `200`/`201`/`204` operator bearer),
+  the CRUD lifecycle (create, list sorted by priority, get, patch, `409` duplicate, `422` invalid
+  `min_size > max_size`, delete), the `POST /admin/v1/routes/explain` dry run (predicate matching, priority
+  tie-break, disabled rule skipped, bucket fallback), and the live cutover: with the bucket defaulting to
+  `local`, object A lands on `local`; an admin rule routing `payload_kind: "backup"` to `mount` (and a second
+  rule pinning a `preferred_node`) then routes object B — uploaded with no backend named — to `mount` with
+  `matched_rule_id` and a `routed_by` / `payload_kind`-stamped `ObjectMeta`; multipart honors the same rule;
+  and **both** object A (on `local`) and object B (on `mount`) download with exact SHA-256 and bytes after the
+  rule changed. The live WS `AdminActivity` publishes `route_created` / `route_patched` / `route_deleted` and
+  `/metrics` exposes `depot_routing_rules`.
 - **DNA standard gates:** `smoke_e2e.sh` also checks the committed `spec/` bundle never drifts
   (`hale api export --surface DepotApi --check spec ./apps/gateway`), asserts zero bare `@unbounded` across
   `apps/`, `lib/`, `proto/`, `policy/` and `fleet/`, and boots a live Habitat local-vault gateway
@@ -476,6 +511,12 @@ declarative `DepotApi` row, never by the fallback.
 | `GET /admin/v1/status` | `DepotApi` row `requires: [admin]` | `AdminStatusResp`: the counters plus `auth_required`, `ui_enabled`, `known_nodes`. Refused anonymously (`403`, the `public` principal holds no `admin` role) and refused to a wrong bearer (`401`, `OperatorBearer` rejects it) when a token is configured; dev-open when no token is configured |
 | `GET /admin/v1/nodes` | `DepotApi` row `requires: [admin]` | `AdminNodesResp`: every known storage node (`node_id`, `transfer_url`, `last_seen`) + `total` |
 | `GET /admin/v1/activity` | `DepotApi` row `requires: [admin]` | `AdminActivityResp`: the bounded recent-activity ring (`entries` + lifetime `total`) |
+| `GET /admin/v1/routes` | `DepotApi` row `requires: [admin]` | `RoutingRuleList`: every declared rule ascending by `priority`, then rule id, plus `total` (`403` anonymous, `401` bad bearer, `200` operator bearer) |
+| `POST /admin/v1/routes` | `DepotApi` row `requires: [admin]` | `201` -> `RoutingRule` (stamps `created_at` / `updated_at`, journals `route_created`); `409` duplicate id or a 65th rule, `422` invalid rule id / `payload_kind` / `min_size > max_size` / unknown backend |
+| `GET /admin/v1/routes/{id}` | `DepotApi` row `requires: [admin]` | `RoutingRule` (`404` unknown id) |
+| `PATCH /admin/v1/routes/{id}` | `DepotApi` row `requires: [admin]` | `RoutingRule` — every field is optional (`x?: T`), so an explicit empty string clears a predicate and `max_size: 0` removes the upper bound; journals `route_patched` |
+| `DELETE /admin/v1/routes/{id}` | `DepotApi` row `requires: [admin]` | `204` (`404` unknown id); journals `route_deleted` |
+| `POST /admin/v1/routes/explain` | `DepotApi` row `requires: [admin]` | `RouteDecision` dry run for one would-be upload (`bucket`, `key`, `size`, `content_type`, `payload_kind`): `matched`, `rule_id`, `rule_name`, `priority`, target `backend` / `storage_class` / `preferred_node`, `reason` — no ticket minted |
 | `ws /admin/v1/ws?access_token=…` | mounted `ws::Hub` (`requires: [admin]` on `proto::AdminActivity`) | The one live admin feed: `ws::Hub` mounted on the `http::Rest` exposure via `hubs:`, `bound: 64`, `on_full: drop_old`. A client sends `{"type":"subscribe","topic":"AdminActivity"}`; a missing/wrong token is refused with `{"type":"refusal","refusal":{"kind":"unauthenticated",…}}` and a principal without `admin` with a `forbidden` refusal. Server pushes `{"type":"event","topic":…,"seq":N,"payload":<ActivityEntry>}` per recorded mutation |
 | `GET /`, `/buckets/*`, `/styles.css`, `/app.js`, `/assets/*` | `DepotFallback` + `StaticUi` | Single-origin static UI when `DEPOT_UI_DIR` is set (e.g. `DEPOT_UI_DIR=./ui` for the checked-in console): `/` and non-API/non-admin extension-less paths fall back to `index.html` (`Cache-Control: no-cache`), `/assets/*` is served `public, max-age=31536000, immutable`, binary-safe via `takeover_raw` + `send_fd` (`400` on path traversal, `404` on a missing asset or an unset `DEPOT_UI_DIR`) |
 | `GET /api/stats` | `StorageRouter` | Catalog counts + `default_node_id`, `default_node_url`, `tickets_minted`, `commits_recorded`, `auctions_run` |
@@ -491,9 +532,41 @@ declarative `DepotApi` row, never by the fallback.
 | `DELETE /api/objects/{bucket}/{key}` | `StorageRouter` | Delete object metadata (`204`; node purges the blob asynchronously) |
 
 > The former `/admin/v1/events` SSE stream is **removed**: `ws::Hub` at `/admin/v1/ws` is the single live feed,
-> and the three snapshot rows answer the rest. `hale api export --surface DepotApi --out spec ./apps/gateway`
-> emits the three admin rows with their `requires: [admin]` + role `admin` declarations into the committed
-> `spec/` bundle.
+> and the snapshot + routing rows answer the rest. `hale api export --surface DepotApi --out spec ./apps/gateway`
+> emits every admin row — the three snapshots and the six `/admin/v1/routes*` rows — with their
+> `requires: [admin]` + role `admin` declarations into the committed `spec/` bundle.
+
+#### Admin-configured payload routing (`routing-v1`)
+
+An operator declares a `RoutingRule` that decouples a client's *semantic* `payload_kind` from the storage plane
+that is currently active: the rule's predicates (`bucket`, `key_prefix`, `content_type_prefix`, `payload_kind`,
+`min_size`..`max_size`; an empty predicate matches anything) decide the match, and the rule's target
+(`backend`, `storage_class`, optional `preferred_node`) decides the plane. Rules resolve deterministically —
+lowest `priority` number wins (1 = most preferred), ties break on the lexicographically smallest rule id, and
+`enabled: false` keeps a rule for audit but never matches; with no match the bucket's own default applies
+(`matched: false`, `reason: "bucket default"`). A client upload names only `payload_kind`; it never names a
+backend, so cutting a payload kind to another plane is a rule change, not a client change.
+
+```sh
+# create a rule (requires: [admin]; duplicate id -> 409, min_size > max_size -> 422)
+curl -s -X POST http://127.0.0.1:8095/admin/v1/routes \
+  -H "Authorization: Bearer $OP" -H 'Content-Type: application/json' \
+  -d '{"id":"backup-to-mount","name":"backups -> mount","priority":1,"payload_kind":"backup",
+       "backend":"mount","storage_class":"hot","preferred_node":"node-2"}'
+
+# dry-run: which rule wins for one would-be upload (mints no ticket, moves no bytes)
+curl -s -X POST http://127.0.0.1:8095/admin/v1/routes/explain \
+  -H "Authorization: Bearer $OP" -H 'Content-Type: application/json' \
+  -d '{"bucket":"media","key":"backups/daily.tar","size":1500,"payload_kind":"backup"}'
+
+# the console draws the same surface at /routes (rule table, new-rule form, Explain dry-run)
+```
+
+The committed `ObjectMeta` records the routing provenance (`payload_kind`, `routed_by`) alongside the `backend`
+and `node_url` it actually landed on, so objects committed before a rule change keep downloading from their
+original plane. The full walkthrough — CRUD, `explain`, priority tie-break, disabled rules, live cutover,
+`preferred_node` pinning, multipart, WS `route_created`/`route_patched`/`route_deleted` and
+`depot_routing_rules` — is the routing section of `smoke_e2e.sh`.
 
 **Storage node (default `127.0.0.1:8096`)** — owns the drivers, the blob bytes and its reservation holds:
 
@@ -535,6 +608,13 @@ admin API + Prometheus `/metrics`, and Habitat `[dna]` seam). The three pre-`1.0
 3. **Operational & Habitat polish — DONE:** CLI flags that beat `DEPOT_*` env vars, non-secret startup logging,
    graceful `SIGTERM` shutdown, `docker-compose.yml` + `Dockerfile`, and the `[dna.host.node]` Habitat per-host
    node declaration backed by `apps/node/install.sh`.
+
+**Admin-configured payload routing (`routing-v1`) — DONE:** typed `RoutingRule` CRUD plus the `explain`
+dry-run on six declarative `requires: [admin]` `DepotApi` rows (`/admin/v1/routes*`), a semantic
+`payload_kind` that decouples clients from whichever storage plane is active (live upload and multipart
+cutover with `preferred_node` pinning), the CSP-safe `/routes` console view (rule table, new-rule form,
+Explain dry run) and the root docs that describe it. Older objects keep downloading from the plane they were
+committed to; the rule set only decides where *new* uploads go.
 
 Post-`1.0` (explicitly out of scope for `1.0`): active multi-replica tiering/bit-rot scrubbing, multi-gateway HA
 catalog clustering (Postgres/JetStream), and multi-DC sync.

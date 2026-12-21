@@ -4,16 +4,24 @@
 // claims (sealing, edge-never-bypasses-router to the catalog, the gateway makes
 // ZERO outbound HTTP calls, edge-never-touches-secrets, single ObjectChanged
 // publisher), serves `router::DepotApi` over `http::Rest` on 127.0.0.1:8095 —
-// including the three declarative admin rows (`/admin/v1/status`,
-// `/admin/v1/nodes`, `/admin/v1/activity`) whose `requires: [admin]` gate is
-// carried by the exposure's own `principals:` (`admin::OperatorBearer`) and
-// `roles:` (`admin::AdminRoles`), plus the mounted `ws::Hub` live feed at
-// `/admin/v1/ws` — with the pure edge `DepotFallback` (`/healthz`, `/metrics`,
-// `StaticUi` SPA) on the same port, and
+// including the three declarative admin snapshot rows (`/admin/v1/status`,
+// `/admin/v1/nodes`, `/admin/v1/activity`) and the six routing-v1 admin rows
+// (`/admin/v1/routes`, `/admin/v1/routes/{id}`, `/admin/v1/routes/explain`) whose
+// `requires: [admin]` gate is carried by the exposure's own `principals:`
+// (`admin::OperatorBearer`) and `roles:` (`admin::AdminRoles`), plus the mounted
+// `ws::Hub` live feed at `/admin/v1/ws` — with the pure edge `DepotFallback`
+// (`/healthz`, `/metrics`, `StaticUi` SPA) on the same port, and
 // carries `proto::ObjectChanged` and `proto::PlacementAward` over NATS
 // (`nats::NatsConn` placed `pinned` with `nats::NatsAdapter` bindings) — no unix
 // bus socket, no boot-order coupling. There is NO `/admin/v1/events` SSE
 // endpoint: the mounted hub is the one live feed.
+//
+// Routing-v1: an upload names only its semantic `payload_kind`; `StorageRouter`
+// resolves it against the operator's live `RoutingRule` set (lowest priority
+// number wins, ties to the smallest rule id, bucket default when nothing
+// matches), so an operator can cut new uploads over to another storage plane or
+// pin them to a node without clients naming a backend. Objects already committed
+// keep the plane and node they landed on and keep downloading from it.
 //
 // The gateway owns NO storage drivers and NO blob bytes: it holds bucket/object
 // metadata, scatter-gathers a placement auction over NATS (`placement::Auctioneer`)

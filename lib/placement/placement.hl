@@ -64,13 +64,15 @@ locus Auctioneer {
         return len(self.nats_url) > 0;
     }
 
-    /// Scatter-gather one placement auction: publish the bid request with a fresh
-    /// reply inbox, collect the node bids until the bid window closes (at most 32),
-    /// unsubscribe and close the client, then pick the winner.
-    ///
-    /// The request's own `reply_to` is ignored: the Auctioneer always mints the
-    /// inbox it listens on, so no caller can point replies somewhere else.
-    fn run_auction(req: proto::PlacementBidReq) -> proto::PlacementBid fallible(proto::DepotError) {
+    /// Run one placement auction pinned to `preferred_node` (empty = unpinned).
+    /// With an empty pin this is exactly `run_auction`; otherwise only that
+    /// node's bid may win, and an absent or under-provisioned bid fails
+    /// `BackendDown` rather than placing the object on another node — a routing
+    /// rule's node pin is a promise, not a hint.
+    fn run_auction_for(
+        req: proto::PlacementBidReq,
+        preferred_node: String
+    ) -> proto::PlacementBid fallible(proto::DepotError) {
         if !self.enabled() {
             fail proto::DepotError::BackendDown("no placement broker configured");
         }
@@ -135,7 +137,27 @@ locus Auctioneer {
         c.unsub(sid) or discard;
         c.close();
         self.auctions_run = proto::ItemCount(Int(self.auctions_run) + 1) or clamp;
-        return self.decide(bids, req.size) or raise;
+        return self.decide_for(bids, req.size, preferred_node) or raise;
+    }
+
+    /// Pick the winner for a pinned (`preferred_node` non-empty) or unpinned
+    /// auction. Delegates to the pure `proto::choose_winning_bid_for`.
+    fn decide_for(
+        bids: bounded[proto::PlacementBid; 32],
+        required: proto::ByteCount,
+        preferred_node: String
+    ) -> proto::PlacementBid fallible(proto::DepotError) {
+        return proto::choose_winning_bid_for(bids, required, preferred_node) or raise;
+    }
+
+    /// Scatter-gather one placement auction: publish the bid request with a fresh
+    /// reply inbox, collect the node bids until the bid window closes (at most 32),
+    /// unsubscribe and close the client, then pick the winner.
+    ///
+    /// The request's own `reply_to` is ignored: the Auctioneer always mints the
+    /// inbox it listens on, so no caller can point replies somewhere else.
+    fn run_auction(req: proto::PlacementBidReq) -> proto::PlacementBid fallible(proto::DepotError) {
+        return self.run_auction_for(req, "") or raise;
     }
 
     /// Pick the winner from the bids collected inside the bid window: the most

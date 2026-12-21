@@ -38,6 +38,12 @@ fn dummy_bucket() -> proto::BucketConfig {
     return proto::BucketConfig { name: "", created_at: now, updated_at: now };
 }
 
+/// Placeholder routing rule for `or { tag = ...; <dummy> }` dispositions.
+fn dummy_rule() -> proto::RoutingRule {
+    let now = std::time::current();
+    return proto::RoutingRule { id: "", created_at: now, updated_at: now };
+}
+
 fn dummy_meta() -> proto::ObjectMeta {
     let now = std::time::current();
     return proto::ObjectMeta {
@@ -302,4 +308,355 @@ fn main() {
     let corrupt = catalog::BucketCatalog { data_file: bad_file };
     std::test::assert_eq_int(Int(corrupt.object_count()), 0, "corrupt snapshot starts empty");
     std::io::fs::unlink(bad_file) or discard;
+
+    // ── 8. Routing-rule CRUD (routing-v1) ────────────────────────────────────
+    // A fresh catalog with its own snapshot file, so the counts above stay
+    // untouched: rules persist in the same atomic snapshot as buckets.
+    let rfile = f"{dir}/routes.json";
+    let rcat = catalog::BucketCatalog { data_file: rfile };
+
+    std::test::assert_eq_int(Int(rcat.route_count()), 0, "a fresh catalog has no rules");
+
+    // Create: defaults flow through (priority 5, enabled true, local/hot, no pin).
+    let r1 = rcat.create_route(proto::CreateRoutingRule {
+        id: "backup-nightly",
+        name: "Nightly backups",
+        payload_kind: "backup",
+        backend: proto::BackendKind::Mount,
+        storage_class: proto::StorageClass::Warm,
+    }) or raise;
+    std::test::assert_eq_str(r1.id, "backup-nightly", "created rule id round-trips");
+    std::test::assert_eq_str(r1.name, "Nightly backups", "created rule name");
+    std::test::assert_eq_int(Int(r1.priority), 5, "default priority is 5");
+    std::test::assert(r1.enabled, "a rule is enabled by default");
+    std::test::assert_eq_str(r1.payload_kind, "backup", "payload_kind predicate stored");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(r1.backend),
+        "mount",
+        "rule backend stored",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(r1.storage_class),
+        "warm",
+        "rule storage class stored",
+    );
+    std::test::assert(r1.created_at == r1.updated_at, "create stamps both timestamps");
+
+    // Bucket-scoped rule with size bounds and a node pin.
+    let r2 = rcat.create_route(proto::CreateRoutingRule {
+        id: "logs-cold",
+        name: "Cold logs",
+        priority: 2,
+        enabled: true,
+        bucket: "beta",
+        key_prefix: "logs/",
+        content_type_prefix: "application/json",
+        payload_kind: "log",
+        min_size: 1KiB,
+        max_size: 4KiB,
+        backend: proto::BackendKind::Object,
+        storage_class: proto::StorageClass::Cold,
+        preferred_node: "node-2",
+    }) or raise;
+    std::test::assert_eq_int(Int(r2.priority), 2, "explicit priority stored");
+    std::test::assert_eq_str(r2.bucket, "beta", "bucket predicate stored");
+    std::test::assert(r2.min_size == 1KiB, "min_size stored");
+    std::test::assert(r2.max_size == 4KiB, "max_size stored");
+    std::test::assert_eq_str(r2.preferred_node, "node-2", "preferred_node stored");
+
+    // A third rule sorting last by lexicographic id at the same priority.
+    let r3 = rcat.create_route(proto::CreateRoutingRule {
+        id: "archives",
+        priority: 2,
+        payload_kind: "archive",
+        backend: proto::BackendKind::Object,
+        storage_class: proto::StorageClass::Cold,
+    }) or raise;
+    std::test::assert_eq_int(Int(r3.priority), 2, "same priority as logs-cold");
+
+    std::test::assert_eq_int(Int(rcat.route_count()), 3, "three rules recorded");
+
+    // Duplicate id -> Conflict.
+    let mut dup_tag = "ok";
+    let dup = rcat.create_route(proto::CreateRoutingRule { id: "backup-nightly" }) or {
+        dup_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(dup_tag, "conflict", "duplicate rule id conflicts");
+    std::test::assert_eq_str(dup.id, "", "conflict yields the placeholder");
+
+    // Invalid rule ids -> Invalid.
+    let mut bad_id_tag = "ok";
+    let bad_id = rcat.create_route(proto::CreateRoutingRule { id: "x" }) or {
+        bad_id_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(bad_id_tag, "invalid", "one-char rule id rejected");
+    std::test::assert_eq_str(bad_id.id, "", "invalid yields the placeholder");
+    let mut upper_tag = "ok";
+    let upper = rcat.create_route(proto::CreateRoutingRule { id: "Upper" }) or {
+        upper_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(upper_tag, "invalid", "uppercase rule id rejected");
+    std::test::assert_eq_str(upper.id, "", "invalid yields the placeholder");
+    let mut explain_tag = "ok";
+    let explain = rcat.create_route(proto::CreateRoutingRule { id: "explain" }) or {
+        explain_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(explain_tag, "invalid", "reserved id `explain` rejected");
+    std::test::assert_eq_str(explain.id, "", "invalid yields the placeholder");
+
+    // Invalid predicates on create -> Invalid.
+    let mut kind_tag = "ok";
+    let kind_bad = rcat.create_route(proto::CreateRoutingRule {
+        id: "bad-kind",
+        payload_kind: "Bad Kind!",
+    }) or {
+        kind_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(kind_tag, "invalid", "invalid payload_kind rejected");
+    std::test::assert_eq_str(kind_bad.id, "", "invalid yields the placeholder");
+    let mut bucket_tag = "ok";
+    let bucket_bad = rcat.create_route(proto::CreateRoutingRule {
+        id: "bad-bucket",
+        bucket: "NotValid",
+    }) or {
+        bucket_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(bucket_tag, "invalid", "invalid bucket predicate rejected");
+    std::test::assert_eq_str(bucket_bad.id, "", "invalid yields the placeholder");
+    let mut bounds_tag = "ok";
+    let bounds_bad = rcat.create_route(proto::CreateRoutingRule {
+        id: "bad-bounds",
+        min_size: 4KiB,
+        max_size: 1KiB,
+    }) or {
+        bounds_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(bounds_tag, "invalid", "min_size > max_size rejected");
+    std::test::assert_eq_str(bounds_bad.id, "", "invalid yields the placeholder");
+    let mut neg_tag = "ok";
+    let neg_bad = rcat.create_route(proto::CreateRoutingRule {
+        id: "neg-bounds",
+        min_size: 0KiB - 1B,
+    }) or {
+        neg_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(neg_tag, "invalid", "negative min_size rejected");
+    std::test::assert_eq_str(neg_bad.id, "", "invalid yields the placeholder");
+    let mut backend_tag = "ok";
+    let backend_bad = rcat.create_route(proto::CreateRoutingRule {
+        id: "bad-backend",
+        backend: proto::BackendKind::parse("azureblob"),
+    }) or {
+        backend_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(backend_tag, "invalid", "unknown backend kind rejected on create");
+    std::test::assert_eq_str(backend_bad.id, "", "invalid yields the placeholder");
+
+    // get_route round-trip and NotFound.
+    let got = rcat.get_route(proto::RoutingRuleKey { id: "logs-cold" }) or raise;
+    std::test::assert_eq_str(got.id, "logs-cold", "get_route round-trip");
+    std::test::assert_eq_str(got.preferred_node, "node-2", "get_route carries preferred_node");
+    let mut missing_tag = "ok";
+    let missing_rule = rcat.get_route(proto::RoutingRuleKey { id: "nope" }) or {
+        missing_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(missing_tag, "not_found", "missing rule is NotFound");
+    std::test::assert_eq_str(missing_rule.id, "", "NotFound yields the placeholder");
+
+    // list_routes ordering: ascending priority, then lexicographic id
+    // ("archives" < "logs-cold" at priority 2; "backup-nightly" is priority 5).
+    let listed = rcat.list_routes();
+    std::test::assert_eq_int(Int(listed.total), 3, "list_routes reports total");
+    std::test::assert_eq_int(listed.rules.count(), 3, "list_routes fills the bounded list");
+    let l0 = listed.rules.at(0) or dummy_rule();
+    let l1 = listed.rules.at(1) or dummy_rule();
+    let l2 = listed.rules.at(2) or dummy_rule();
+    std::test::assert_eq_str(l0.id, "archives", "lowest id at priority 2 sorts first");
+    std::test::assert_eq_str(l1.id, "logs-cold", "tie on priority breaks on id");
+    std::test::assert_eq_str(l2.id, "backup-nightly", "priority 5 sorts last");
+
+    // snapshot_routes returns the same three rules as fresh copies.
+    let snap = rcat.snapshot_routes();
+    std::test::assert_eq_int(snap.count(), 3, "snapshot_routes copies every rule");
+
+    // ── PATCH: sparse updates, predicate clearing, validation ────────────────
+    let p1 = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"logs-cold","priority":1,"enabled":false}"#,
+    ) or raise;
+    std::test::assert(p1.has_priority, "priority present");
+    std::test::assert(p1.has_enabled, "enabled present");
+    std::test::assert(!p1.has_bucket, "bucket absent");
+    let patched = rcat.patch_route(p1) or raise;
+    std::test::assert_eq_int(Int(patched.priority), 1, "priority patched");
+    std::test::assert(!patched.enabled, "rule disabled via patch");
+    std::test::assert_eq_str(patched.bucket, "beta", "unpatched predicate preserved");
+    std::test::assert(patched.max_size == 4KiB, "unpatched max_size preserved");
+    std::test::assert_eq_str(patched.preferred_node, "node-2", "unpatched pin preserved");
+
+    // Explicit empty strings clear predicates; max_size 0KiB removes the bound.
+    let p2 = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"logs-cold","bucket":"","key_prefix":"","content_type_prefix":"","payload_kind":"","min_size":0,"max_size":0,"preferred_node":""}"#,
+    ) or raise;
+    std::test::assert(p2.has_bucket, "clearing bucket present");
+    std::test::assert(p2.has_payload_kind, "clearing payload_kind present");
+    let cleared = rcat.patch_route(p2) or raise;
+    std::test::assert_eq_str(cleared.bucket, "", "bucket cleared");
+    std::test::assert_eq_str(cleared.key_prefix, "", "key_prefix cleared");
+    std::test::assert_eq_str(cleared.content_type_prefix, "", "content_type_prefix cleared");
+    std::test::assert_eq_str(cleared.payload_kind, "", "payload_kind cleared");
+    std::test::assert(cleared.min_size == 0KiB, "min_size cleared");
+    std::test::assert(cleared.max_size == 0KiB, "max_size cleared");
+    std::test::assert_eq_str(cleared.preferred_node, "", "preferred_node cleared");
+    std::test::assert_eq_str(cleared.name, "Cold logs", "untouched name preserved");
+
+    // PATCH validation: unknown backend, bad payload kind, inverted bounds.
+    let mut p_backend_tag = "ok";
+    let p_backend = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"archives","backend":"azureblob"}"#,
+    ) or raise;
+    let _ = rcat.patch_route(p_backend) or {
+        p_backend_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(
+        p_backend_tag,
+        "invalid",
+        "unknown backend kind rejected on patch",
+    );
+    let mut p_kind_tag = "ok";
+    let p_kind = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"archives","payload_kind":"Archive Kind"}"#,
+    ) or raise;
+    let _ = rcat.patch_route(p_kind) or {
+        p_kind_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(p_kind_tag, "invalid", "invalid payload_kind rejected on patch");
+    let mut p_bounds_tag = "ok";
+    let p_bounds = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"archives","min_size":8019,"max_size":1024}"#,
+    ) or raise;
+    let _ = rcat.patch_route(p_bounds) or {
+        p_bounds_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(p_bounds_tag, "invalid", "min_size > max_size rejected on patch");
+    let mut p_missing_tag = "ok";
+    let p_missing = proto::PatchRoutingRule::api_decode(r#"{"id":"ghost","priority":3}"#) or raise;
+    let _ = rcat.patch_route(p_missing) or {
+        p_missing_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(p_missing_tag, "not_found", "patching a missing rule is NotFound");
+
+    // The rejected patches left `archives` untouched.
+    let archives = rcat.get_route(proto::RoutingRuleKey { id: "archives" }) or raise;
+    std::test::assert_eq_str(archives.payload_kind, "archive", "rejected patch left rule intact");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(archives.backend),
+        "object",
+        "rejected backend patch left rule intact",
+    );
+
+    // ── Delete: NotFound when absent ─────────────────────────────────────────
+    let mut del_missing_tag = "ok";
+    let _ = rcat.delete_route(proto::RoutingRuleKey { id: "ghost" }) or {
+        del_missing_tag = error_tag(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(del_missing_tag, "not_found", "deleting a missing rule is NotFound");
+
+    // Rule cap: 64 rules allowed, the 65th conflicts.
+    let capcat = catalog::BucketCatalog { data_file: f"{dir}/cap.json" };
+    let mut i = 0;
+    while i < 64 {
+        let rid = f"r{i}";
+        let _ = capcat.create_route(proto::CreateRoutingRule {
+            id: rid,
+            priority: 5,
+        }) or {
+            std::test::assert(false, "cap rule create failed: " + rid);
+            dummy_rule()
+        };
+        i += 1;
+    }
+    std::test::assert_eq_int(Int(capcat.route_count()), 64, "64 rules admitted");
+    let mut over_tag = "ok";
+    let over = capcat.create_route(proto::CreateRoutingRule { id: "r64" }) or {
+        over_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(over_tag, "conflict", "the 65th rule conflicts");
+    std::test::assert_eq_str(over.id, "", "over-cap yields the placeholder");
+
+    // ── Persistence: rules reload from the atomic snapshot ───────────────────
+    std::test::assert(std::io::fs::file_exists(rfile), "route snapshot written");
+    std::test::assert(
+        !std::io::fs::file_exists(rfile + ".tmp"),
+        "route atomic save left no .tmp",
+    );
+    let rreloaded = catalog::BucketCatalog { data_file: rfile };
+    std::test::assert_eq_int(Int(rreloaded.route_count()), 3, "reload restored the rule set");
+    let rl = rreloaded.get_route(proto::RoutingRuleKey { id: "logs-cold" }) or raise;
+    std::test::assert_eq_int(Int(rl.priority), 1, "reload restored the patched priority");
+    std::test::assert(!rl.enabled, "reload restored the disabled flag");
+    std::test::assert_eq_str(rl.bucket, "", "reload restored the cleared predicate");
+    let rl2 = rreloaded.get_route(proto::RoutingRuleKey { id: "backup-nightly" }) or raise;
+    std::test::assert_eq_str(rl2.payload_kind, "backup", "reload restored payload_kind");
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rl2.storage_class),
+        "warm",
+        "reload restored storage_class",
+    );
+
+    // Delete a rule: the snapshot shrinks and the journal records the mutation.
+    let _ = rcat.delete_route(proto::RoutingRuleKey { id: "archives" }) or raise;
+    std::test::assert_eq_int(Int(rcat.route_count()), 2, "delete removed the rule");
+    let rreloaded2 = catalog::BucketCatalog { data_file: rfile };
+    std::test::assert_eq_int(Int(rreloaded2.route_count()), 2, "reload sees the deletion");
+    let mut gone_tag = "ok";
+    let _ = rreloaded2.get_route(proto::RoutingRuleKey { id: "archives" }) or {
+        gone_tag = error_tag(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(gone_tag, "not_found", "deleted rule is NotFound after reload");
+
+    // Journal records route_created / route_patched / route_deleted.
+    let jn = Int(rcat.journal_len());
+    std::test::assert(jn >= 6, "route mutations are journalized");
+    let mut saw_created = false;
+    let mut saw_patched = false;
+    let mut saw_deleted = false;
+    for j in 0..jn {
+        let je = rcat.journal_at(j) or raise;
+        if je.kind == "route_created" {
+            saw_created = true;
+        }
+        if je.kind == "route_patched" {
+            saw_patched = true;
+        }
+        if je.kind == "route_deleted" {
+            saw_deleted = true;
+        }
+    }
+    std::test::assert(saw_created, "journal has route_created");
+    std::test::assert(saw_patched, "journal has route_patched");
+    std::test::assert(saw_deleted, "journal has route_deleted");
+
+    // A route-only catalog with no buckets still round-trips rules.
+    std::test::assert_eq_int(
+        Int(rcat.list_buckets(proto::Empty { }).total),
+        0,
+        "route CRUD does not create buckets",
+    );
 }

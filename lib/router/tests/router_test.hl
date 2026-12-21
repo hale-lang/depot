@@ -17,6 +17,7 @@ locus TempGuard {
         cat_file: String = "";
         act_file: String = "";
         wrap_file: String = "";
+        route_file: String = "";
     }
 
     dissolve() {
@@ -27,6 +28,8 @@ locus TempGuard {
         std::io::fs::unlink(self.act_file + ".tmp") or discard;
         std::io::fs::unlink(self.wrap_file) or discard;
         std::io::fs::unlink(self.wrap_file + ".tmp") or discard;
+        std::io::fs::unlink(self.route_file) or discard;
+        std::io::fs::unlink(self.route_file + ".tmp") or discard;
     }
 }
 
@@ -42,6 +45,9 @@ locus AdminActivityMirror {
         seen: Int = 0;
         seen_bucket_patched: Int = 0;
         seen_tiny_deleted: Int = 0;
+        seen_route_created: Int = 0;
+        seen_route_patched: Int = 0;
+        seen_route_deleted: Int = 0;
         last_node: String = "";
     }
 
@@ -58,6 +64,47 @@ locus AdminActivityMirror {
         if ev.kind == "bucket_deleted" && ev.bucket == "tiny" {
             self.seen_tiny_deleted = self.seen_tiny_deleted + 1;
         }
+        if ev.kind == "route_created" {
+            self.seen_route_created = self.seen_route_created + 1;
+        }
+        if ev.kind == "route_patched" {
+            self.seen_route_patched = self.seen_route_patched + 1;
+        }
+        if ev.kind == "route_deleted" {
+            self.seen_route_deleted = self.seen_route_deleted + 1;
+        }
+    }
+}
+
+/// Observes the `proto::ObjectChanged` bus topic: the routing-v1 replication
+/// priority / target delay of a committed object must follow the storage class
+/// the upload was ROUTED to (the pending-route provenance), not the bucket's
+/// default class, so this mirror records the last committed event's plane.
+locus ObjectEventMirror {
+    params {
+        seen: Int = 0;
+        last_bucket: String = "";
+        last_key: String = "";
+        last_backend: String = "";
+        last_priority: Int = 0;
+        last_delay_ms: Int = 0;
+    }
+
+    bus {
+        subscribe proto::ObjectChanged as on_object;
+    }
+
+    fn on_object(ev: proto::ObjectEvent) {
+        if ev.kind != "put" {
+            return;
+        }
+        self.seen = self.seen + 1;
+        self.last_bucket = ev.bucket;
+        self.last_key = ev.key;
+        self.last_backend = proto::BackendKind::name(ev.backend);
+        self.last_priority = Int(ev.priority);
+        let ms: Int = ev.target_delay / 1ms;
+        self.last_delay_ms = ms;
     }
 }
 
@@ -139,6 +186,74 @@ fn dummy_download() -> proto::DownloadTicketResp {
     };
 }
 
+/// Value of the query parameter `name` in a presigned transfer URL ("" when the
+/// parameter is absent): lets a test assert which `backend` / `node_id` a minted
+/// ticket was signed for without re-pasting the URL grammar.
+fn query_value(url: String, name: String) -> String {
+    let mut q = "";
+    for seg in url.split("?") {
+        q = seg;
+    }
+    for pair in q.split("&") {
+        let (k, v) = pair.cut("=") or(pair, "");
+        if k == name {
+            return v;
+        }
+    }
+    return "";
+}
+
+/// Dummy success value for an `or { }` block on a fallible RoutingRule call.
+fn dummy_rule() -> proto::RoutingRule {
+    let now = std::time::current();
+    return proto::RoutingRule {
+        id: "",
+        name: "",
+        priority: 5,
+        enabled: true,
+        bucket: "",
+        key_prefix: "",
+        content_type_prefix: "",
+        payload_kind: "",
+        min_size: 0KiB,
+        max_size: 0KiB,
+        backend: proto::BackendKind::Local,
+        storage_class: proto::StorageClass::Hot,
+        preferred_node: "",
+        created_at: now,
+        updated_at: now,
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible RouteDecision call.
+fn dummy_decision() -> proto::RouteDecision {
+    return proto::RouteDecision {
+        matched: false,
+        rule_id: "",
+        rule_name: "",
+        priority: 10,
+        backend: proto::BackendKind::Local,
+        storage_class: proto::StorageClass::Hot,
+        preferred_node: "",
+        reason: "",
+    };
+}
+
+/// Dummy success value for an `or { }` block on a fallible MultipartCreateResp.
+fn dummy_mp_create() -> proto::MultipartCreateResp {
+    return proto::MultipartCreateResp {
+        upload_id: "",
+        bucket: "",
+        key: "",
+        node_id: "",
+        node_url: "",
+        backend: proto::BackendKind::Local,
+        storage_class: proto::StorageClass::Hot,
+        matched_rule_id: "",
+        expires_at: std::time::current(),
+    };
+}
+
 /// Build a signed CommitNotice for `(bucket, key, size, payload)`.
 fn signed_notice(
     signer: tickets::TicketSigner,
@@ -184,12 +299,14 @@ fn main() {
     let cat_file = f"/tmp/depot-router-catalog-{pid}.json";
     let act_cat = f"/tmp/depot-router-activity-{pid}.json";
     let wrap_cat = f"/tmp/depot-router-activity-wrap-{pid}.json";
+    let route_file = f"/tmp/depot-router-routes-{pid}.json";
     std::io::fs::write_file(key_file, "depot-router-test-key-0123456789") or raise;
     let _guard = TempGuard {
         key_file: key_file,
         cat_file: cat_file,
         act_file: act_cat,
         wrap_file: wrap_cat,
+        route_file: route_file,
     };
 
     let signer = tickets::TicketSigner {
@@ -1473,4 +1590,1016 @@ fn main() {
         }
     };
     std::test::assert_eq_str(abort_again_tag, "not_found", "second abort is a NotFound");
+
+    // ── Routing-v1: admin-declared rules, explain dry-run, routed uploads ──────
+    // A dedicated router over its own catalog snapshot so every counter and ring
+    // asserted above is untouched. `node-2` is already known to its directory
+    // (a rule's `preferred_node` pin is honoured through the directory while
+    // auctions are off) and the ObjectEventMirror below observes the replication
+    // priority/delay of every committed object.
+    let oe_mirror = ObjectEventMirror { };
+    let radm = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: route_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    radm.remember_node("node-2", "http://127.0.0.1:8097");
+    radm.create_bucket(proto::CreateBucket {
+        name: "archive",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    radm.create_bucket(proto::CreateBucket {
+        name: "cut",
+        storage_class: proto::StorageClass::Hot,
+        backend: proto::BackendKind::Local,
+        max_bytes: 1MiB,
+    }) or raise;
+    std::test::assert_eq_int(
+        Int(radm.admin_status(false, false).routing_rules),
+        0,
+        "a fresh catalog holds no routing rules",
+    );
+
+    // ── Create-rule validation at the admin boundary ─────────────────────────
+    // The rule id `explain` collides with the dry-run path.
+    let mut rt_id_tag = "ok";
+    let _rt_bad_id = radm.create_route(proto::CreateRoutingRule { id: "explain" }) or {
+        rt_id_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_id_tag, "invalid", "rule id `explain` is reserved");
+    let mut rt_short_tag = "ok";
+    let _rt_short = radm.create_route(proto::CreateRoutingRule { id: "x" }) or {
+        rt_short_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_short_tag, "invalid", "a one-char rule id is rejected");
+    // An unknown backend kind is refused at the boundary (never stored to fail later).
+    let mut rt_be_tag = "ok";
+    let mut rt_be_msg = "";
+    let _rt_be_bad = radm.create_route(proto::CreateRoutingRule {
+        id: "bad-be",
+        backend: proto::BackendKind::parse("azureblob"),
+    }) or {
+        rt_be_tag = tag_of(err);
+        rt_be_msg = msg_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_be_tag, "backend_down", "unknown backend on create → BackendDown");
+    std::test::assert(
+        std::str::contains(rt_be_msg, "azureblob"),
+        "the unknown-backend signal carries the name",
+    );
+    let mut rt_kind_tag = "ok";
+    let _rt_kind_bad = radm.create_route(proto::CreateRoutingRule {
+        id: "bad-kind",
+        payload_kind: "Archive Kind",
+    }) or {
+        rt_kind_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_kind_tag, "invalid", "invalid payload_kind predicate rejected");
+    let mut rt_bounds_tag = "ok";
+    let _rt_bounds_bad = radm.create_route(proto::CreateRoutingRule {
+        id: "bad-bounds",
+        min_size: 4KiB,
+        max_size: 1KiB,
+    }) or {
+        rt_bounds_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_bounds_tag, "invalid", "min_size > max_size rejected");
+    std::test::assert_eq_int(
+        Int(radm.admin_status(false, false).routing_rules),
+        0,
+        "every rejected create stored nothing",
+    );
+
+    // ── CRUD ─────────────────────────────────────────────────────────────────
+    let rt_backup = radm.create_route(proto::CreateRoutingRule {
+        id: "backup-to-mount",
+        name: "Backups to mount",
+        priority: 2,
+        bucket: "archive",
+        payload_kind: "backup",
+        backend: proto::BackendKind::Mount,
+        storage_class: proto::StorageClass::Cold,
+        preferred_node: "node-2",
+    }) or raise;
+    std::test::assert_eq_str(rt_backup.id, "backup-to-mount", "created rule id");
+    std::test::assert_eq_str(rt_backup.name, "Backups to mount", "created rule name");
+    std::test::assert(rt_backup.enabled, "a new rule is enabled by default");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_backup.backend),
+        "mount",
+        "created rule targets mount",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_backup.storage_class),
+        "cold",
+        "created rule targets the cold class",
+    );
+    std::test::assert_eq_str(rt_backup.preferred_node, "node-2", "created rule pins node-2");
+    std::test::assert(
+        std::time::unix(rt_backup.created_at) > 0,
+        "created_at is stamped on create",
+    );
+    // A duplicate id is a Conflict.
+    let mut rt_dup_tag = "ok";
+    let _rt_dup = radm.create_route(proto::CreateRoutingRule {
+        id: "backup-to-mount",
+        payload_kind: "backup",
+    }) or {
+        rt_dup_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_dup_tag, "conflict", "duplicate rule id → Conflict");
+    // A second rule at the SAME priority with a lexicographically smaller id: the
+    // tie-break order is what `list_routes` / `resolve_route` must respect.
+    let _rt_tie = radm.create_route(proto::CreateRoutingRule {
+        id: "aaa-daily",
+        name: "Daily (tie-break)",
+        priority: 2,
+        bucket: "archive",
+        payload_kind: "backup",
+        backend: proto::BackendKind::Local,
+        storage_class: proto::StorageClass::Warm,
+    }) or raise;
+    // A lower-priority (higher number) rule on the same bucket/payload so the
+    // priority ordering is exercised rather than an exclusive predicate.
+    let _rt_low = radm.create_route(proto::CreateRoutingRule {
+        id: "zeta-lowprio",
+        priority: 9,
+        bucket: "archive",
+        payload_kind: "backup",
+        backend: proto::BackendKind::Object,
+        storage_class: proto::StorageClass::Hot,
+    }) or raise;
+    // A size/content-type bounded rule (no payload_kind predicate).
+    let _rt_tar = radm.create_route(proto::CreateRoutingRule {
+        id: "big-tar",
+        priority: 4,
+        bucket: "archive",
+        content_type_prefix: "application/x-tar",
+        min_size: 1KiB,
+        max_size: 4KiB,
+        backend: proto::BackendKind::Object,
+        storage_class: proto::StorageClass::Warm,
+    }) or raise;
+    std::test::assert_eq_int(
+        Int(radm.admin_status(false, false).routing_rules),
+        4,
+        "admin_status reports the live routing_rules count",
+    );
+
+    // get_route round-trips and misses with NotFound.
+    let rt_got = radm.get_route(proto::RoutingRuleKey { id: "backup-to-mount" }) or raise;
+    std::test::assert_eq_str(rt_got.preferred_node, "node-2", "get_route round-trips the pin");
+    let mut rt_missing_tag = "ok";
+    let _rt_missing = radm.get_route(proto::RoutingRuleKey { id: "no-such-rule" }) or {
+        rt_missing_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_missing_tag, "not_found", "missing rule → NotFound");
+
+    // list_routes: ascending priority then lexicographic id, with the live total.
+    let rt_list = radm.list_routes();
+    std::test::assert_eq_int(Int(rt_list.total), 4, "list_routes reports the live total");
+    std::test::assert_eq_int(rt_list.rules.count(), 4, "list_routes fills the bounded list");
+    let rt_l0 = rt_list.rules.at(0) or dummy_rule();
+    let rt_l1 = rt_list.rules.at(1) or dummy_rule();
+    let rt_l2 = rt_list.rules.at(2) or dummy_rule();
+    let rt_l3 = rt_list.rules.at(3) or dummy_rule();
+    std::test::assert_eq_str(rt_l0.id, "aaa-daily", "priority-2 tie sorts on the smaller id");
+    std::test::assert_eq_str(rt_l1.id, "backup-to-mount", "second priority-2 rule");
+    std::test::assert_eq_str(rt_l2.id, "big-tar", "priority 4 sorts after priority 2");
+    std::test::assert_eq_str(rt_l3.id, "zeta-lowprio", "priority 9 sorts last");
+
+    // ── PATCH: toggle / sparse update / predicate clearing / validation ───────
+    let rt_toggled = radm.patch_route(proto::PatchRoutingRule {
+        id: "aaa-daily",
+        enabled: false,
+    }) or raise;
+    std::test::assert(!rt_toggled.enabled, "PATCH disabled the rule");
+    std::test::assert_eq_int(
+        Int(rt_toggled.priority),
+        2,
+        "PATCH left the unpatched priority alone",
+    );
+    std::test::assert_eq_str(
+        rt_toggled.payload_kind,
+        "backup",
+        "PATCH left the unpatched predicate alone",
+    );
+    // A JSON PATCH through api_decode: empty strings clear predicates and a
+    // zeroed bound removes the upper limit.
+    let rt_clear_patch = proto::PatchRoutingRule::api_decode(
+        r#"{"id":"zeta-lowprio","payload_kind":"","priority":8}"#,
+    ) or raise;
+    let rt_cleared = radm.patch_route(rt_clear_patch) or raise;
+    std::test::assert_eq_str(
+        rt_cleared.payload_kind,
+        "",
+        "PATCH cleared the payload_kind predicate",
+    );
+    std::test::assert_eq_int(Int(rt_cleared.priority), 8, "PATCH applied the new priority");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_cleared.backend),
+        "object",
+        "PATCH left the unpatched backend alone",
+    );
+    // A predicate-less rule matches every upload in its bucket, so the resolved
+    // "no rule matches" fallbacks below re-declare the predicate afterwards.
+    let rt_catchall = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "anything.bin",
+        size: 5B,
+        payload_kind: "whatever",
+    }) or raise;
+    std::test::assert_eq_str(
+        rt_catchall.rule_id,
+        "zeta-lowprio",
+        "a cleared predicate makes the rule match any request in its bucket",
+    );
+    let rt_restored = radm.patch_route(proto::PatchRoutingRule {
+        id: "zeta-lowprio",
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        rt_restored.payload_kind,
+        "backup",
+        "PATCH can re-declare a cleared predicate",
+    );
+    // PATCH validation: unknown backend, inverted bounds, missing id.
+    let mut rt_pbe_tag = "ok";
+    let _rt_pbe = radm.patch_route(proto::PatchRoutingRule {
+        id: "aaa-daily",
+        backend: proto::BackendKind::parse("azureblob"),
+    }) or {
+        rt_pbe_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_pbe_tag, "backend_down", "unknown backend on PATCH → BackendDown");
+    let mut rt_pb_tag = "ok";
+    let _rt_pb = radm.patch_route(proto::PatchRoutingRule {
+        id: "aaa-daily",
+        min_size: 9KiB,
+        max_size: 1KiB,
+    }) or {
+        rt_pb_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_pb_tag, "invalid", "inverted bounds on PATCH rejected");
+    let mut rt_pm_tag = "ok";
+    let _rt_pm = radm.patch_route(proto::PatchRoutingRule { id: "ghost", priority: 3 }) or {
+        rt_pm_tag = tag_of(err);
+        dummy_rule()
+    };
+    std::test::assert_eq_str(rt_pm_tag, "not_found", "PATCH of a missing rule → NotFound");
+
+    // ── explain_route: the dry-run resolver ───────────────────────────────────
+    let mut rt_xb_tag = "ok";
+    let _rt_xb = radm.explain_route(proto::RouteExplainReq { bucket: "Not A Bucket" }) or {
+        rt_xb_tag = tag_of(err);
+        dummy_decision()
+    };
+    std::test::assert_eq_str(rt_xb_tag, "invalid", "explain rejects an invalid bucket name");
+    let mut rt_xk_tag = "ok";
+    let _rt_xk = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        payload_kind: "Archive Kind",
+    }) or {
+        rt_xk_tag = tag_of(err);
+        dummy_decision()
+    };
+    std::test::assert_eq_str(rt_xk_tag, "invalid", "explain rejects an invalid payload_kind");
+    let mut rt_xmiss_tag = "ok";
+    let _rt_xmiss = radm.explain_route(proto::RouteExplainReq { bucket: "no-such-bucket" }) or {
+        rt_xmiss_tag = tag_of(err);
+        dummy_decision()
+    };
+    std::test::assert_eq_str(rt_xmiss_tag, "not_found", "explain of an unknown bucket → NotFound");
+
+    // No rule matches `payload_kind: "raw"` → the bucket default, reported as such.
+    let rt_default = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "raw.bin",
+        size: 10B,
+        payload_kind: "raw",
+    }) or raise;
+    std::test::assert(!rt_default.matched, "no rule matched → matched is false");
+    std::test::assert_eq_str(rt_default.rule_id, "", "bucket default names no rule");
+    std::test::assert_eq_str(rt_default.reason, "bucket default", "bucket default reason");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_default.backend),
+        "local",
+        "bucket default echoes the bucket backend",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_default.storage_class),
+        "hot",
+        "bucket default echoes the bucket class",
+    );
+    std::test::assert_eq_str(rt_default.preferred_node, "", "bucket default pins no node");
+
+    // `payload_kind: "backup"` matches three rules; `aaa-daily` is disabled, so
+    // the enabled match with the lowest priority number wins — and among the
+    // priority-2 tie the lexicographically smaller id (`backup-to-mount` beats
+    // `aaa-daily` only because the latter is skipped; `zeta-lowprio` is priority 8).
+    let rt_backup_x = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "b.tar",
+        size: 100B,
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert(rt_backup_x.matched, "an enabled rule matched");
+    std::test::assert_eq_str(
+        rt_backup_x.rule_id,
+        "backup-to-mount",
+        "the disabled tie-break winner is skipped and the next priority-2 rule wins",
+    );
+    std::test::assert_eq_str(rt_backup_x.rule_name, "Backups to mount", "winning rule_name");
+    std::test::assert_eq_int(Int(rt_backup_x.priority), 2, "winning rule priority");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_backup_x.backend),
+        "mount",
+        "winning rule routes to mount",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_backup_x.storage_class),
+        "cold",
+        "winning rule routes to cold",
+    );
+    std::test::assert_eq_str(rt_backup_x.preferred_node, "node-2", "winning rule pins node-2");
+    std::test::assert_eq_str(
+        rt_backup_x.reason,
+        "matched rule backup-to-mount",
+        "matched decision names the rule in its reason",
+    );
+
+    // Re-enable `aaa-daily`: the priority-2 tie now breaks on the smaller id.
+    let rt_reenabled = radm.patch_route(proto::PatchRoutingRule {
+        id: "aaa-daily",
+        enabled: true,
+    }) or raise;
+    std::test::assert(rt_reenabled.enabled, "PATCH re-enabled the rule");
+    let rt_tie_x = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        size: 100B,
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        rt_tie_x.rule_id,
+        "aaa-daily",
+        "a priority tie breaks to the lexicographically smallest rule id",
+    );
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_tie_x.backend),
+        "local",
+        "the tie-break winner's plane wins",
+    );
+    // Disable it again so the mount route is the one the upload path resolves.
+    let _rt_disabled = radm.patch_route(proto::PatchRoutingRule {
+        id: "aaa-daily",
+        enabled: false,
+    }) or raise;
+
+    // A bounded rule: a tar in 1KiB..4KiB matches `big-tar`; outside the bounds
+    // it falls through to the bucket default (no `payload_kind` named).
+    let rt_tar_in = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "x.tar",
+        size: 2KiB,
+        content_type: "application/x-tar",
+    }) or raise;
+    std::test::assert_eq_str(rt_tar_in.rule_id, "big-tar", "size bounds admit a matching tar");
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_tar_in.backend),
+        "object",
+        "big-tar routes to object",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_tar_in.storage_class),
+        "warm",
+        "big-tar routes to warm",
+    );
+    let rt_tar_over = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "huge.tar",
+        size: 8KiB,
+        content_type: "application/x-tar",
+    }) or raise;
+    std::test::assert(!rt_tar_over.matched, "a tar over max_size matches no rule");
+    std::test::assert_eq_str(rt_tar_over.reason, "bucket default", "over-bound falls back");
+    let rt_tar_under = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "tiny.tar",
+        size: 100B,
+        content_type: "application/x-tar",
+    }) or raise;
+    std::test::assert(!rt_tar_under.matched, "a tar under min_size matches no rule");
+    let rt_wrong_ct = radm.explain_route(proto::RouteExplainReq {
+        bucket: "archive",
+        key: "x.bin",
+        size: 2KiB,
+        content_type: "application/octet-stream",
+    }) or raise;
+    std::test::assert(!rt_wrong_ct.matched, "a non-tar content type does not match big-tar");
+
+    // ── Single-shot routed upload: the rule overrides the bucket default ───────
+    let rt_payload = "backup-payload";
+    let rt_bsha = proto::sha256_hex(rt_payload);
+    let rt_minted_pre = Int(radm.tickets_minted_count());
+    let rt_b_ticket = radm.request_upload(proto::UploadTicketReq {
+        bucket: "archive",
+        key: "b.tar",
+        size: len(rt_payload) * 1B,
+        sha256: rt_bsha,
+        content_type: "application/x-tar",
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_b_ticket.backend),
+        "mount",
+        "a matched rule routes the ticket to mount",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_b_ticket.storage_class),
+        "cold",
+        "the ticket carries the rule's storage class",
+    );
+    std::test::assert_eq_str(
+        rt_b_ticket.matched_rule_id,
+        "backup-to-mount",
+        "the ticket names the matching rule",
+    );
+    std::test::assert_eq_str(
+        rt_b_ticket.node_id,
+        "node-2",
+        "the rule's preferred_node pin selects node-2 through the directory",
+    );
+    std::test::assert(
+        rt_b_ticket.upload_url.starts_with(
+            "http://127.0.0.1:8097/u/" + rt_b_ticket.ticket_id + "?",
+        ),
+        "the upload URL targets the pinned node's transfer_url",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_b_ticket.upload_url, "backend"),
+        "mount",
+        "the upload URL is signed for the routed backend",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_b_ticket.upload_url, "node_id"),
+        "node-2",
+        "the upload URL names the pinned node",
+    );
+    std::test::assert_eq_int(
+        Int(radm.tickets_minted_count()),
+        rt_minted_pre + 1,
+        "the routed upload minted exactly one ticket",
+    );
+
+    // An invalid payload kind is rejected before anything is minted.
+    let mut rt_badkind_tag = "ok";
+    let _rt_badkind = radm.request_upload(proto::UploadTicketReq {
+        bucket: "archive",
+        key: "bad.bin",
+        size: 1B,
+        sha256: proto::sha256_hex("b"),
+        payload_kind: "Not A Kind",
+    }) or {
+        rt_badkind_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(rt_badkind_tag, "invalid", "invalid payload_kind rejected on upload");
+    std::test::assert_eq_int(
+        Int(radm.tickets_minted_count()),
+        rt_minted_pre + 1,
+        "a rejected payload_kind minted no ticket",
+    );
+
+    // Commit the routed upload: the receipt's backend is what the node wrote, and
+    // the ObjectMeta provenance is recovered from the pending route.
+    let rt_now = std::time::unix(std::time::current());
+    let rt_b_meta = radm.commit_upload(signed_notice(
+        signer,
+        rt_b_ticket.ticket_id,
+        "archive",
+        "b.tar",
+        rt_payload,
+        "application/x-tar",
+        proto::BackendKind::Mount,
+        "node-2",
+        rt_now + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_b_meta.backend),
+        "mount",
+        "the committed object records the routed backend",
+    );
+    std::test::assert_eq_str(rt_b_meta.node_id, "node-2", "the committed object names the pin");
+    std::test::assert_eq_str(
+        rt_b_meta.node_url,
+        "http://127.0.0.1:8097",
+        "the committed object resolves the pinned node's URL",
+    );
+    std::test::assert_eq_str(
+        rt_b_meta.payload_kind,
+        "backup",
+        "the committed object keeps the semantic payload_kind",
+    );
+    std::test::assert_eq_str(
+        rt_b_meta.routed_by,
+        "backup-to-mount",
+        "the committed object records the rule that routed it",
+    );
+    // The replication event follows the ROUTED storage class (cold → priority 5,
+    // 10s target delay), never the bucket's Hot default.
+    std::time::sleep(20ms);
+    std::test::assert(oe_mirror.seen >= 1, "the routed commit published ObjectChanged");
+    std::test::assert_eq_str(oe_mirror.last_bucket, "archive", "the event names the bucket");
+    std::test::assert_eq_str(oe_mirror.last_key, "b.tar", "the event names the key");
+    std::test::assert_eq_str(
+        oe_mirror.last_backend,
+        "mount",
+        "the event carries the routed backend",
+    );
+    std::test::assert_eq_int(oe_mirror.last_priority, 5, "cold routing derives priority 5");
+    std::test::assert_eq_int(oe_mirror.last_delay_ms, 10000, "cold routing derives a 10s delay");
+    // The routed object downloads from the node that holds it, signed for mount.
+    let rt_b_dl = radm.get_object(proto::ObjectKeyReq {
+        bucket: "archive",
+        key: "b.tar",
+    }) or raise;
+    std::test::assert(
+        rt_b_dl.download_url.starts_with("http://127.0.0.1:8097/d/" + rt_b_dl.ticket_id + "?"),
+        "the routed object downloads from the pinned node",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_b_dl.download_url, "backend"),
+        "mount",
+        "the download URL is signed for the routed backend",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_b_dl.download_url, "node_id"),
+        "node-2",
+        "the download URL names the holding node",
+    );
+
+    // ── preferred_node pinning: an unknown pinned node fails BackendDown ───────
+    let _rt_pin = radm.create_route(proto::CreateRoutingRule {
+        id: "pin-ghost",
+        priority: 3,
+        bucket: "cut",
+        payload_kind: "ghostpin",
+        backend: proto::BackendKind::Mount,
+        preferred_node: "node-9",
+    }) or raise;
+    let rt_pin_minted = Int(radm.tickets_minted_count());
+    let mut rt_pin_tag = "ok";
+    let mut rt_pin_msg = "";
+    let _rt_pin_up = radm.request_upload(proto::UploadTicketReq {
+        bucket: "cut",
+        key: "ghost.bin",
+        size: 1B,
+        sha256: proto::sha256_hex("g"),
+        payload_kind: "ghostpin",
+    }) or {
+        rt_pin_tag = tag_of(err);
+        rt_pin_msg = msg_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(
+        rt_pin_tag,
+        "backend_down",
+        "a rule pinning a node the directory has never heard of → BackendDown",
+    );
+    std::test::assert(
+        std::str::contains(rt_pin_msg, "node-9"),
+        "the pin refusal names the pinned node",
+    );
+    std::test::assert_eq_int(
+        Int(radm.tickets_minted_count()),
+        rt_pin_minted,
+        "a refused pin minted no ticket",
+    );
+    // The same request without the pin resolves through the bucket default.
+    let rt_nopin_explain = radm.explain_route(proto::RouteExplainReq {
+        bucket: "cut",
+        key: "ghost.bin",
+        size: 1B,
+        payload_kind: "other",
+    }) or raise;
+    std::test::assert(!rt_nopin_explain.matched, "an unmatched kind takes the bucket default");
+
+    // ── Live cutover: object A on local before the rule, object B on mount ─────
+    // A is committed under the bucket default (local / node-1) BEFORE any rule
+    // exists for `cut`, so its provenance and holding node are fixed from then on.
+    let rt_a_payload = "object-a-bytes";
+    let rt_a_sha = proto::sha256_hex(rt_a_payload);
+    let rt_a_ticket = radm.request_upload(proto::UploadTicketReq {
+        bucket: "cut",
+        key: "a.bin",
+        size: len(rt_a_payload) * 1B,
+        sha256: rt_a_sha,
+        content_type: "application/octet-stream",
+    }) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_a_ticket.backend),
+        "local",
+        "before the rule, an upload takes the bucket's local default",
+    );
+    std::test::assert_eq_str(rt_a_ticket.matched_rule_id, "", "the default names no rule");
+    std::test::assert_eq_str(rt_a_ticket.node_id, "node-1", "the default lands on the static node");
+    let rt_a_meta = radm.commit_upload(signed_notice(
+        signer,
+        rt_a_ticket.ticket_id,
+        "cut",
+        "a.bin",
+        rt_a_payload,
+        "application/octet-stream",
+        proto::BackendKind::Local,
+        "node-1",
+        rt_now + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_a_meta.backend),
+        "local",
+        "object A is committed on local",
+    );
+    std::test::assert_eq_str(rt_a_meta.routed_by, "", "object A has no routing rule");
+    std::test::assert_eq_str(rt_a_meta.payload_kind, "", "object A names no payload kind");
+    std::time::sleep(20ms);
+    std::test::assert_eq_int(
+        oe_mirror.last_priority,
+        1,
+        "the bucket-default (hot) upload derives priority 1",
+    );
+    std::test::assert_eq_int(oe_mirror.last_delay_ms, 100, "hot derives a 100ms delay");
+
+    // Now the operator declares the cutover rule: new `payload_kind: "backup"`
+    // uploads into `cut` go to mount on node-2 (cold). Nothing about A changes.
+    let _rt_cut = radm.create_route(proto::CreateRoutingRule {
+        id: "cut-to-mount",
+        name: "Cutover to mount",
+        priority: 1,
+        bucket: "cut",
+        payload_kind: "backup",
+        backend: proto::BackendKind::Mount,
+        storage_class: proto::StorageClass::Cold,
+        preferred_node: "node-2",
+    }) or raise;
+
+    // Object B: the client names only the semantic kind — no backend anywhere.
+    let rt_b2_payload = "object-b-bytes";
+    let rt_b2_sha = proto::sha256_hex(rt_b2_payload);
+    let rt_b2_ticket = radm.request_upload(proto::UploadTicketReq {
+        bucket: "cut",
+        key: "b.bin",
+        size: len(rt_b2_payload) * 1B,
+        sha256: rt_b2_sha,
+        content_type: "application/octet-stream",
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_b2_ticket.backend),
+        "mount",
+        "after the rule, the same upload goes to mount",
+    );
+    std::test::assert_eq_str(
+        rt_b2_ticket.matched_rule_id,
+        "cut-to-mount",
+        "object B names the cutover rule",
+    );
+    std::test::assert_eq_str(rt_b2_ticket.node_id, "node-2", "object B lands on the pinned node");
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_b2_ticket.storage_class),
+        "cold",
+        "object B carries the routed storage class",
+    );
+    let rt_b2_meta = radm.commit_upload(signed_notice(
+        signer,
+        rt_b2_ticket.ticket_id,
+        "cut",
+        "b.bin",
+        rt_b2_payload,
+        "application/octet-stream",
+        proto::BackendKind::Mount,
+        "node-2",
+        rt_now + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_b2_meta.backend),
+        "mount",
+        "object B commits on mount",
+    );
+    std::test::assert_eq_str(rt_b2_meta.routed_by, "cut-to-mount", "object B records routed_by");
+    std::test::assert_eq_str(rt_b2_meta.payload_kind, "backup", "object B records payload_kind");
+    std::test::assert_eq_str(
+        rt_b2_meta.node_url,
+        "http://127.0.0.1:8097",
+        "object B records the pinned node's URL",
+    );
+
+    // Both objects keep downloading from the plane and node they actually landed
+    // on: the cutover moves only NEW uploads, never the already-committed A.
+    let rt_dl_a = radm.get_object(proto::ObjectKeyReq { bucket: "cut", key: "a.bin" }) or raise;
+    std::test::assert(
+        rt_dl_a.download_url.starts_with("http://127.0.0.1:8096/d/" + rt_dl_a.ticket_id + "?"),
+        "object A still downloads from its original node",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_dl_a.download_url, "backend"),
+        "local",
+        "object A's download stays signed for local",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_dl_a.download_url, "node_id"),
+        "node-1",
+        "object A's download names its original node",
+    );
+    std::test::assert_eq_str(
+        rt_dl_a.meta.sha256,
+        rt_a_sha,
+        "object A's metadata keeps its original sha256",
+    );
+    std::test::assert_eq_str(rt_dl_a.meta.routed_by, "", "object A keeps its empty routed_by");
+    let rt_dl_b = radm.get_object(proto::ObjectKeyReq { bucket: "cut", key: "b.bin" }) or raise;
+    std::test::assert(
+        rt_dl_b.download_url.starts_with("http://127.0.0.1:8097/d/" + rt_dl_b.ticket_id + "?"),
+        "object B downloads from the node it was routed to",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_dl_b.download_url, "backend"),
+        "mount",
+        "object B's download is signed for mount",
+    );
+    std::test::assert_eq_str(
+        rt_dl_b.meta.sha256,
+        rt_b2_sha,
+        "object B's metadata keeps its sha256",
+    );
+    std::test::assert_eq_str(rt_dl_b.meta.routed_by, "cut-to-mount", "object B keeps routed_by");
+
+    // A later rule change still leaves both objects untouched (a rule edit is not
+    // a re-placement): patching the cutover rule's target rewrites no metadata.
+    let _rt_cut_edit = radm.patch_route(proto::PatchRoutingRule {
+        id: "cut-to-mount",
+        storage_class: proto::StorageClass::Warm,
+    }) or raise;
+    let rt_dl_a2 = radm.get_object(proto::ObjectKeyReq { bucket: "cut", key: "a.bin" }) or raise;
+    let rt_dl_b2 = radm.get_object(proto::ObjectKeyReq { bucket: "cut", key: "b.bin" }) or raise;
+    std::test::assert_eq_str(
+        query_value(rt_dl_a2.download_url, "backend"),
+        "local",
+        "a later rule edit leaves A's download on local",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_dl_b2.download_url, "backend"),
+        "mount",
+        "a later rule edit leaves B's download on mount",
+    );
+
+    // ── Multipart honors the same routing rule ────────────────────────────────
+    let rt_mp = radm.create_multipart(proto::MultipartCreateReq {
+        bucket: "cut",
+        key: "big.tar",
+        content_type: "application/x-tar",
+        expected_size: 2KiB,
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_mp.backend),
+        "mount",
+        "a routed multipart session carries the routed backend",
+    );
+    std::test::assert_eq_str(
+        rt_mp.matched_rule_id,
+        "cut-to-mount",
+        "the multipart session names the matching rule",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_mp.storage_class),
+        "warm",
+        "the multipart session carries the rule's (patched) storage class",
+    );
+    std::test::assert_eq_str(rt_mp.node_id, "node-2", "the multipart session lands on the pin");
+    std::test::assert_eq_str(
+        rt_mp.node_url,
+        "http://127.0.0.1:8097",
+        "the multipart session targets the pinned node's base URL",
+    );
+    let rt_mp_part = radm.sign_multipart_part(proto::MultipartPartReq {
+        upload_id: rt_mp.upload_id,
+        part_number: 1,
+        size: 1KiB,
+        sha256: proto::sha256_hex("part-one"),
+    }) or raise;
+    std::test::assert(
+        rt_mp_part.upload_url.starts_with(
+            "http://127.0.0.1:8097/mp/" + rt_mp.upload_id + "/1?ticket_id=" + rt_mp_part.ticket_id,
+        ),
+        "the multipart part ticket targets the pinned node",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_mp_part.upload_url, "backend"),
+        "mount",
+        "the multipart part ticket is signed for the routed backend",
+    );
+    let rt_mp_total = "assembled-bytes";
+    let rt_mp_sha = proto::sha256_hex(rt_mp_total);
+    let rt_mp_comp = radm.complete_multipart(proto::MultipartCompleteReq {
+        upload_id: rt_mp.upload_id,
+        part_count: 2,
+        total_size: len(rt_mp_total) * 1B,
+        sha256: rt_mp_sha,
+    }) or raise;
+    std::test::assert(
+        rt_mp_comp.complete_url.starts_with(
+            "http://127.0.0.1:8097/mp/" + rt_mp.upload_id + "/complete?ticket_id="
+                + rt_mp_comp.ticket_id,
+        ),
+        "the multipart complete ticket targets the pinned node",
+    );
+    std::test::assert_eq_str(
+        query_value(rt_mp_comp.complete_url, "backend"),
+        "mount",
+        "the multipart complete ticket is signed for the routed backend",
+    );
+    // The complete ticket's receipt recovers the session's routed provenance.
+    let rt_mp_meta = radm.commit_upload(signed_notice(
+        signer,
+        rt_mp_comp.ticket_id,
+        "cut",
+        "big.tar",
+        rt_mp_total,
+        "application/x-tar",
+        proto::BackendKind::Mount,
+        "node-2",
+        rt_now + 300,
+    )) or raise;
+    std::test::assert_eq_str(
+        proto::BackendKind::name(rt_mp_meta.backend),
+        "mount",
+        "the multipart object commits on the routed backend",
+    );
+    std::test::assert_eq_str(
+        rt_mp_meta.routed_by,
+        "cut-to-mount",
+        "the multipart object records routed_by",
+    );
+    std::test::assert_eq_str(
+        rt_mp_meta.payload_kind,
+        "backup",
+        "the multipart object records payload_kind",
+    );
+
+    // ── An unrouted receipt falls back to the bucket default provenance ───────
+    // A commit whose ticket id was never minted by this router (an evicted cache
+    // entry, or a receipt from a router that has since restarted) keeps the
+    // bucket's own plane and empty provenance rather than failing.
+    let rt_orphan = radm.commit_upload(signed_notice(
+        signer,
+        "up-orphan-ticket",
+        "cut",
+        "orphan.bin",
+        "orphan",
+        "application/octet-stream",
+        proto::BackendKind::Local,
+        "node-1",
+        rt_now + 300,
+    )) or raise;
+    std::test::assert_eq_str(rt_orphan.routed_by, "", "an unknown ticket falls back to no rule");
+    std::test::assert_eq_str(rt_orphan.payload_kind, "", "an unknown ticket falls back to no kind");
+
+    // ── Rule delete + activity kinds + the live AdminActivity feed ────────────
+    let _rt_temp = radm.create_route(proto::CreateRoutingRule {
+        id: "temp-rule",
+        priority: 7,
+        bucket: "archive",
+    }) or raise;
+    std::test::assert_eq_int(
+        Int(radm.admin_status(false, false).routing_rules),
+        7,
+        "the live rule count tracks every create",
+    );
+    let _rt_temp_gone = radm.delete_route(proto::RoutingRuleKey { id: "temp-rule" }) or raise;
+    std::test::assert_eq_int(
+        Int(radm.admin_status(false, false).routing_rules),
+        6,
+        "delete lowered the live routing_rules count",
+    );
+    let mut rt_del_missing_tag = "ok";
+    let _rt_del_missing = radm.delete_route(proto::RoutingRuleKey { id: "temp-rule" }) or {
+        rt_del_missing_tag = tag_of(err);
+        proto::Empty { }
+    };
+    std::test::assert_eq_str(rt_del_missing_tag, "not_found", "deleting a gone rule → NotFound");
+
+    // The routing mutations are in the router's own activity ring ...
+    let rt_ring = radm.recent_activity();
+    let rt_n = Int(rt_ring.total);
+    std::test::assert(rt_n > 0, "routing mutations were recorded in the activity ring");
+    let mut rt_seen_created = 0;
+    let mut rt_seen_patched = 0;
+    let mut rt_seen_deleted = 0;
+    let mut rt_seen_created_target = false;
+    let mut rt_seen_patched_target = false;
+    let mut rt_seen_deleted_target = false;
+    let mut rt_ring_i = 0;
+    while rt_ring_i < rt_ring.entries.count() {
+        let rt_entry = rt_ring.entries.at(rt_ring_i) or dummy_activity();
+        if rt_entry.kind == "route_created" {
+            rt_seen_created = rt_seen_created + 1;
+            if rt_entry.key == "cut-to-mount" {
+                rt_seen_created_target = true;
+            }
+        }
+        if rt_entry.kind == "route_patched" {
+            rt_seen_patched = rt_seen_patched + 1;
+            if rt_entry.key == "cut-to-mount" && rt_entry.bucket == "cut" {
+                rt_seen_patched_target = true;
+            }
+        }
+        if rt_entry.kind == "route_deleted" {
+            rt_seen_deleted = rt_seen_deleted + 1;
+            if rt_entry.key == "temp-rule" && rt_entry.bucket == "archive" {
+                rt_seen_deleted_target = true;
+            }
+        }
+        rt_ring_i = rt_ring_i + 1;
+    }
+    std::test::assert(rt_seen_created >= 5, "the ring holds a route_created per create");
+    std::test::assert(rt_seen_patched >= 3, "the ring holds a route_patched per patch");
+    std::test::assert_eq_int(rt_seen_deleted, 1, "the ring holds the route_deleted");
+    std::test::assert(
+        rt_seen_created_target,
+        "the cutover rule's create is recorded with its id",
+    );
+    std::test::assert(
+        rt_seen_patched_target,
+        "the cutover rule's patch is recorded with its bucket and id",
+    );
+    std::test::assert(
+        rt_seen_deleted_target,
+        "the deleted rule is recorded with its bucket and id",
+    );
+
+    // ... and the same mutations were published on `proto::AdminActivity` for the
+    // mounted ws hub (the live operator feed), including the three route kinds.
+    std::time::sleep(20ms);
+    std::test::assert(
+        mirror.seen_route_created >= 5,
+        "route_created was published on proto::AdminActivity",
+    );
+    std::test::assert(
+        mirror.seen_route_patched >= 3,
+        "route_patched was published on proto::AdminActivity",
+    );
+    std::test::assert(
+        mirror.seen_route_deleted >= 1,
+        "route_deleted was published on proto::AdminActivity",
+    );
+
+    // The rule set is durable: a fresh router over the same catalog snapshot
+    // reloads every surviving rule and still resolves the cutover.
+    let rt_reloaded = router::StorageRouter {
+        catalog: catalog::BucketCatalog { data_file: route_file },
+        signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        node_id: "node-1",
+        node_url: "http://127.0.0.1:8096",
+    };
+    std::test::assert_eq_int(
+        Int(rt_reloaded.admin_status(false, false).routing_rules),
+        6,
+        "the surviving rule set reloads from the snapshot",
+    );
+    let rt_reloaded_x = rt_reloaded.explain_route(proto::RouteExplainReq {
+        bucket: "cut",
+        size: 10B,
+        payload_kind: "backup",
+    }) or raise;
+    std::test::assert_eq_str(
+        rt_reloaded_x.rule_id,
+        "cut-to-mount",
+        "the reloaded rule set still resolves the cutover",
+    );
+    std::test::assert_eq_str(
+        proto::StorageClass::name(rt_reloaded_x.storage_class),
+        "warm",
+        "the reload restores the patched storage class",
+    );
+    let rt_reloaded_dl = rt_reloaded.get_object(proto::ObjectKeyReq {
+        bucket: "cut",
+        key: "a.bin",
+    }) or raise;
+    std::test::assert_eq_str(
+        query_value(rt_reloaded_dl.download_url, "backend"),
+        "local",
+        "a restarted control plane still downloads object A from local",
+    );
 }
