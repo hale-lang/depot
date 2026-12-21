@@ -39,12 +39,13 @@ group edge_g = { StaticFront };
 group store_g = { core::CardStore };
 group audit_g = { AuditLog };
 group net_g = { std::http::* };
+group api_g = { std::api::* };
 
 main locus App {
     claims {
         store_is_sealed: require sealed(all store_g);
         edge_never_touches_store: forbid reaches(edge_g, store_g);
-        store_never_dials_http: forbid reaches(store_g, net_g);
+        store_never_dials_http: forbid reaches(store_g, net_g) avoiding api_g;
         one_card_event_writer: count publishers(topic core::CardChanged) == 1;
         audit_listens: require subscribes(some audit_g, topic core::CardChanged);
     }
@@ -72,8 +73,8 @@ main locus App {
     }
 
     placement {
-        // Plain `cooperative(pool = work)` (no `where async_io`) allows blocking `std::io::fs` calls;
-        // every entry on a pool must agree on `where async_io` or omit it.
+        // On Hale 0.54+ (#2533), `std::io::fs`/DNS park cleanly on `where async_io` too;
+        // `store`/`audit` keep a separate `work` pool here to demonstrate cross-pool isolation.
         audit: cooperative(pool = work);
         store: cooperative(pool = work);
         web: cooperative(pool = edge) where async_io;

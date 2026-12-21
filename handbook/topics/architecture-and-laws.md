@@ -90,8 +90,8 @@ main locus App {
     }
     placement {
         // Pools are all-or-nothing on `where async_io`:
-        // - Use plain `cooperative(pool = work);` (NO `where async_io`) for any locus touching blocking `std::io::fs` / `std::process`.
-        // - Use `cooperative(pool = edge) where async_io;` for network/HTTP loci.
+        // - On Hale 0.54+ (#2533), `std::io::fs`, `std::io::file`, and DNS calls park cleanly on `where async_io` pools (~10 µs helper-thread handoff — treat file calls as suspension points and re-read locus fields afterward).
+        // - Use plain `cooperative(pool = work);` (NO `where async_io`) for loci calling `std::process` or reading stdin (or whenever you want a dedicated non-async_io worker pool).
         // - Cross-pool method calls fail verification (`F.31`): loci on different pools coordinate via `bus` topics or `api::serve` receivers, never direct calls.
         // (There is NO `where blocking_io`, `blocking(...)`, or `pinned(pool = ...)`!)
         store: cooperative(pool = work);
@@ -181,7 +181,7 @@ Critical constitution & matrix rules (compiler-verified on Hale 0.45):
 - **Keep `policy/` pure:** Import ONLY `../proto` (never a seed that declares `bus { publish ...; }`), otherwise subscriber binaries importing `../policy` inherit the publisher declaration and trigger an ambiguous bus-binding role error.
 - **Bare `adopt` for imported user constitutions:** Write `claims { adopt GatewayLaw; }` (NOT `policy::GatewayLaw`; only stdlib constitutions take a path like `std::law::Standard`).
 - **Omitted subsystems use `may_be_empty`:** If a binary (like `worker/`) has no HTTP edge surface, declare `group edge_g = { } may_be_empty;` locally so `PlatformBase` still evaluates cleanly across all binaries.
-- **Built-in `program` group vs `std::http::*`:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed. **Gotcha:** Do **not** write `forbid reaches(program, net_g)` when `net_g = { std::http::* }` on a binary serving `http::Rest` (the HTTP server runtime itself lives in `std::http::*`); quantify `domain_g` instead (`forbid reaches(domain_g, net_g)`) so the exposure is exempt while every domain locus is proven zero-HTTP!
+- **Built-in `program` group vs `std::http::*`:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed. **Gotcha:** Do **not** write `forbid reaches(program, net_g)` when `net_g = { std::http::* }` on a binary serving `http::Rest` (the HTTP server runtime itself lives in `std::http::*`); quantify `domain_g` instead (`forbid reaches(domain_g, net_g)` — and when `domain_g` includes an `api::serve` receiver or `ws::Hub` publisher on `0.55+`, add `avoiding api_g` with `group api_g = { std::api::* };` so inbound frame parsing doesn't trip the outbound-HTTP claim while every domain locus is still proven zero-HTTP!).
 - **Matrix & workspace CI commands:**
   - `hale check --matrix .` — verifies every `(entrypoint, environment)` pair in `hale.toml` AND fails if any `main locus` directory under `.` is unlisted! (Keep untracked scratch worktrees in dot-directories like `.bench-work/`, which `hale` skips alongside `vendor/` and `target/`.)
   - `hale check --workspace .` — checks every seed and `*_test.hl` independently.

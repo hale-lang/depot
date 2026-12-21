@@ -60,7 +60,7 @@ type Column = enum { Todo, Doing, Done };
 ```
 
 - `@wire_case` supports `snake`, `screaming_snake`, `kebab`, `lower`.
-- **Direct stringification (`0.45+`):** Payload-free `@wire_case` enum variants stringify directly to their wire name in `to_string(v)`, `f"{v}"`, and `+` (no need to wrap in `Column::name(v)` when interpolating; add `@display(...)` to override).
+- **Direct stringification (`0.45+`) & display lint (`0.52+`, `#2509`):** Payload-free `@wire_case` enum variants stringify directly to their wire name in `to_string(v)`, `f"{v}"`, and `+` (add `@display(...)` to override). Since `0.52.0` (`#2509`), rendering a plain enum variant with no `@wire_case` or `@display` text warns in `hale check` and fails `hale verify` — migrate with `@wire_case`, `E::name(x)`, `@display(...)`, or `{x:?}` for debug output.
 - **Strict compile checks (`0.45+`):** Unreachable/dead `match` arms and duplicate method names on a locus are compile errors in `hale check`.
 - **Open / extensible wire enums (`Other(String) \`json:",other"\``):**
   ```hale

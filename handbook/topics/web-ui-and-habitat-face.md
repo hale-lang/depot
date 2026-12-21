@@ -87,9 +87,9 @@ fn serve_static(dir: String, req: std::http::Request) -> std::http::Response {
 }
 ```
 
-- **Single-front placement idiom (`0 findings` under `hale verify`, verified in `voice/api` & `depot/gateway`):** When your `http::Rest` `fallback:` shares live domain state (`StorageRouter`, `OperatorBearer`, `StaticUi`) that calls blocking `std::io::fs`, you cannot alias a `work`-pool locus into an `edge` fallback (F.31 forbids cross-pool aliasing), nor place multiple loci alongside blocking calls on `edge where async_io` (`hale verify` warns about stalling sibling loci on `edge`'s single worker). Instead:
-  1. Wrap the domain receiver, `OperatorBearer`, `StaticUi`, `Fallback`, and `web: api::Exposure = api::serve(...)` inside **one** child locus (`GatewayFront` / `Front`), and place **only** `front: cooperative(pool = edge) where async_io;` in `main locus` (with background/NATS actors on `pinned;`). Because no sibling shares `edge`'s worker, `hale verify` passes with **0 findings**.
-  2. **Non-blocking `birth()` (`spec/api.md § Serving`):** No locus inside `GatewayFront` may run blocking `std::io::fs` inside `birth()`. Move snapshot/config loading from `birth()` to a lazy `ensure_loaded()` latch on first method call.
+- **Placement on `Hale 0.54.0+` (`#2533`):** All `std::io::fs`, `std::io::file`, and DNS calls now **park cleanly on `where async_io` pools** (~10 µs helper-thread handoff), and `hale verify` no longer warns about file reads alongside `http::Rest` on `edge where async_io`! You no longer need a single-front wrapper locus or separate `work` pool *solely* to keep static asset / snapshot reads off `edge`. Two rules still hold:
+  1. **Suspension-point re-read rule (`0.54.0+`):** Because a file call on `where async_io` parks its caller (like `sleep`), other handlers of the same locus may interleave while it is parked — re-read any mutable locus field you inspect after a file call.
+  2. **Non-blocking `birth()` (`spec/api.md § Serving`) & F.31:** Still avoid running blocking `std::io::fs` inside `birth()` of a locus hosting `api::serve` (keep lazy `ensure_loaded()` on first request), and never alias one locus across different pools (`F.31` — if a `fallback:` shares a live receiver with `api::serve`, place both on the same `edge where async_io` pool, with NATS/background actors on `pinned;`).
 
 ---
 

@@ -1,4 +1,4 @@
-# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.53.0`)
+# Systems I/O, Bytes, Crypto, Secrets & Outbound HTTP (`Hale 0.54+`)
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [architecture-and-laws.md](architecture-and-laws.md) · [loci-and-packages.md](loci-and-packages.md) · [http-and-api.md](http-and-api.md) · [recipes/systems/](../recipes/systems/app/main.hl)
 
@@ -21,7 +21,7 @@ locus SignedClient {
 }
 ```
 
-- **Sources & precedence (IMPORTANT GOTCHA on `0.53.0`):** `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`$HALE_VAULT_DIR/<slot>` or `~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes). **Do NOT pass both `env_var:` and `vault:` on one `Credential` if you want env→vault fallback:** `Credential::__resolved()` checks `len(self.env_var) > 0` (the parameter name, not whether the env var has a value!), so setting `env_var: "MY_TOKEN"` disables `vault:` even when `MY_TOKEN` is unset. Instead, pick one source in a helper:
+- **Sources & precedence (IMPORTANT GOTCHA, `hale #2538`):** `env_var` resolves once at `birth`; `vault: "slot-name"` resolves fresh on every privileged call (`$HALE_VAULT_DIR/<slot>` or `~/.cache/hale/vault/<slot>` locally, or `<HALE_VAULT_ADDR>/v1/secret/<slot>`). Missing source fails closed (`self.secret.ready() == false`, returns empty bytes). **Do NOT pass both `env_var:` and `vault:` on one `Credential` if you want env→vault fallback:** `Credential::__resolved()` checks `len(self.env_var) > 0` (the parameter name, not whether the env var has a value!), so setting `env_var: "MY_TOKEN"` disables `vault:` even when `MY_TOKEN` is unset. Instead, pick one source in a helper:
   ```hale
   fn operator_credential() -> std::secret::Credential {
       if len(std::env::var("DEPOT_OPERATOR_TOKEN")) > 0 {
@@ -30,7 +30,7 @@ locus SignedClient {
       return std::secret::Credential { vault: std::env::var("HALE_SECRET_OPERATOR_TOKEN") };
   }
   ```
-  *(Note on `0.53.0`: `Credential` accepts `env_var:` and `vault:` — including Habitat `[dna.secrets.*]` slots via `vault: std::env::var("HALE_SECRET_...")` — while `Signer` currently accepts `env_var:` and `key_file:`.)*
+  *(Note: `Credential` accepts `env_var:` and `vault:` — including Habitat `[dna.secrets.*]` slots via `vault: std::env::var("HALE_SECRET_...")` — while `Signer` currently accepts `env_var:` and `key_file:`, `hale #2537`.)*
 - **Prefer `std::secret::Signer` when you only need HMAC sign/verify (zero `reveal_text()` needed!):**
   - `std::secret::Signer` (`params { env_var: String; key_file: String; key: Bytes; decode: String }`) loads the key from `env_var` (or `key_file`) and exposes `.ready() -> Bool`, `.sign(Bytes) -> Bytes` (HMAC-SHA256), `.sign_512(Bytes) -> Bytes`, and `.verify(Bytes, Bytes) -> Bool` — failing closed (`ready() == false`, empty MAC, `verify == false`) when unset, without ever exposing key bytes!
   - Combine with `std::hex::encode` / `std::hex::decode` for signed presigned URLs or receipts, and test deterministically in `*_test.hl` by writing a temp file and passing `std::secret::Signer { env_var: "", key_file: tmp_key_path }`:
@@ -121,7 +121,7 @@ let body_text = std::str::from_bytes(resp.body);
 let ct = std::http::header(resp, "content-type");           // takes Request or Response (NOT .headers String!)
 ```
 
-- **Placement:** Any locus calling `std::http::request` should be placed on `cooperative(pool = edge) where async_io;` (never mixed on a blocking-only pool if a sibling locus does blocking fs — keep network loci and blocking fs loci in separate pools).
+- **Placement (`Hale 0.54.0+`, `#2533`):** Place loci calling `std::http::request` on `cooperative(pool = edge) where async_io;`. Since `0.54.0`, DNS lookups inside `std::http::request`, TCP dials, and `std::net::resolve` — as well as `std::io::fs` and `std::io::file` calls — park their caller on `async_io` pools (~10 µs helper-thread handoff) so other work on the pool continues without warning. Only `std::process` and stdin still require a plain non-`async_io` pool (`cooperative(pool = work);`).
 
 ---
 
@@ -159,7 +159,10 @@ All pure hash/HMAC/encoding calls have **no effects** (callable anywhere, includ
 
 ## 5. Filesystem I/O & Mount-Sentinel Liveness (`std::io::fs`)
 
-All 14 functions in `std::io::fs` (`extension` is `syscall`; the rest are `syscall, block` — put fs loci on plain `cooperative(pool = work);` without `where async_io`):
+All 14 functions in `std::io::fs` (plus `std::io::file`'s open/read/write) now **park cleanly on `where async_io` pools as of `Hale 0.54.0` (`#2533`)**: a helper thread runs the syscall (~10 µs overhead, so a 4 KiB read takes ~24 µs vs ~13 µs) while the pool's other work continues, and `hale verify` emits **0 findings** without needing a separate `work` pool or wrapper locus.
+
+- **CRITICAL suspension-point rule (`0.54.0+`):** Because a file or DNS call on an `async_io` pool parks the caller just like `std::time::sleep`, **other handlers of the same locus may run while the call is parked**. Always **re-read any locus field** you depend on after a file or DNS call rather than assuming a cached local still matches `self.<field>`.
+- **What still needs a non-`async_io` pool:** `std::process` calls and stdin reads still block an `async_io` worker (`hale verify` warns on them) — place those loci on plain `cooperative(pool = work);`.
 
 - **Infallible:** `file_exists(p) -> Bool`, `extension(p) -> String`.
 - **Fallible (`IoError`):** `read_file(p)`, `read_bytes(p)`, `write_file(p, s)`, `write_bytes(p, b)`, `write_file_append(p, s)`, `file_size(p) -> Int`, `mkdir(d)` *(single level only!)*, `rename(a, b)`, `unlink(p)` *(files ONLY — refuses dirs!)*, `mktemp(prefix, suffix)`, `list_dir_count(d) -> Int`, `list_dir_at(d, i) -> String`.
