@@ -273,7 +273,7 @@ fn bid_req(
     auction_id: String,
     kind: proto::BackendKind,
     size: proto::ByteCount,
-    ttl_ms: Int
+    bid_ttl: Duration
 ) -> proto::PlacementBidReq {
     return proto::PlacementBidReq {
         auction_id: auction_id,
@@ -283,7 +283,7 @@ fn bid_req(
         size: size,
         storage_class: proto::StorageClass::Hot,
         reply_to: "_INBOX.test",
-        bid_ttl_ms: ttl_ms,
+        bid_ttl: bid_ttl,
     };
 }
 
@@ -293,7 +293,7 @@ fn award_of(
     winner: String,
     ticket_id: String,
     size: proto::ByteCount,
-    ttl_secs: Int
+    ticket_ttl: Duration
 ) -> proto::PlacementAwarded {
     return proto::PlacementAwarded {
         auction_id: auction_id,
@@ -302,7 +302,7 @@ fn award_of(
         bucket: "media",
         key: "docs/res.bin",
         size: size,
-        ticket_ttl_secs: ttl_secs,
+        ticket_ttl: ticket_ttl,
     };
 }
 
@@ -344,7 +344,7 @@ fn reservation_checks(root: String, node_id: String) {
     std::test::assert_eq_int(Int(st0.auctions_won), 0, "stats report auctions_won=0");
 
     // ── Eligible bid takes a tentative hold ──────────────────────────────────
-    let b1 = e.evaluate_bid(bid_req("a-1", proto::BackendKind::Local, 1KiB, 5000)) or raise;
+    let b1 = e.evaluate_bid(bid_req("a-1", proto::BackendKind::Local, 1KiB, 5s)) or raise;
     std::test::assert_eq_str(b1.node_id, node_id, "bid carries the node id");
     std::test::assert_eq_str(b1.transfer_url, public_url, "bid carries the node public url");
     std::test::assert_eq_str(
@@ -385,7 +385,7 @@ fn reservation_checks(root: String, node_id: String) {
     std::test::assert_eq_str(scored.node_id, node_id, "the offered bid wins its own auction");
 
     // A second eligible bid (mounted share) takes its own hold.
-    let b2 = e.evaluate_bid(bid_req("a-2", proto::BackendKind::Mount, 2KiB, 5000)) or raise;
+    let b2 = e.evaluate_bid(bid_req("a-2", proto::BackendKind::Mount, 2KiB, 5s)) or raise;
     std::test::assert_eq_int(Int(b2.active_transfers), 2, "two live holds reported");
     std::test::assert(
         b2.reserved_bytes == 1KiB,
@@ -401,7 +401,7 @@ fn reservation_checks(root: String, node_id: String) {
     // ── Unmounted share refuses to bid ───────────────────────────────────────
     std::io::fs::unlink(mount_root + "/.depot-mounted") or discard;
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-3", proto::BackendKind::Mount, 1KiB, 5000)),
+        bid_tag(e, bid_req("a-3", proto::BackendKind::Mount, 1KiB, 5s)),
         "backend_down",
         "unmounted Mount refuses to bid",
     );
@@ -420,13 +420,13 @@ fn reservation_checks(root: String, node_id: String) {
 
     // ── Unknown backend refuses to bid ───────────────────────────────────────
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-4", proto::BackendKind::parse("azureblob"), 1KiB, 5000)),
+        bid_tag(e, bid_req("a-4", proto::BackendKind::parse("azureblob"), 1KiB, 5s)),
         "backend_down",
         "Other(name) backend refuses to bid",
     );
     // Object store unconfigured -> refuses to bid too.
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-5", proto::BackendKind::Object, 1KiB, 5000)),
+        bid_tag(e, bid_req("a-5", proto::BackendKind::Object, 1KiB, 5s)),
         "backend_down",
         "unconfigured Object backend refuses to bid",
     );
@@ -437,12 +437,12 @@ fn reservation_checks(root: String, node_id: String) {
 
     // ── Insufficient capacity refuses to bid ─────────────────────────────────
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-6", proto::BackendKind::Local, 1MiB, 5000)),
+        bid_tag(e, bid_req("a-6", proto::BackendKind::Local, 1MiB, 5s)),
         "backend_down",
         "size above available_bytes refuses to bid",
     );
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-7", proto::BackendKind::Local, 1MiB - 2KiB, 5000)),
+        bid_tag(e, bid_req("a-7", proto::BackendKind::Local, 1MiB - 2KiB, 5s)),
         "backend_down",
         "size one byte over headroom refuses to bid",
     );
@@ -457,7 +457,7 @@ fn reservation_checks(root: String, node_id: String) {
     );
 
     // Exactly the remaining headroom qualifies (`available_bytes() >= size`).
-    let exact = e.evaluate_bid(bid_req("a-8", proto::BackendKind::Local, 1MiB - 3KiB, 5000))
+    let exact = e.evaluate_bid(bid_req("a-8", proto::BackendKind::Local, 1MiB - 3KiB, 5s))
     or raise;
     std::test::assert(
         exact.free_bytes - exact.reserved_bytes == 1MiB - 3KiB,
@@ -465,28 +465,28 @@ fn reservation_checks(root: String, node_id: String) {
     );
     std::test::assert(e.available_bytes() == 0KiB, "available_bytes reaches zero");
     std::test::assert_eq_str(
-        bid_tag(e, bid_req("a-9", proto::BackendKind::Local, 1B, 5000)),
+        bid_tag(e, bid_req("a-9", proto::BackendKind::Local, 1B, 5s)),
         "backend_down",
         "a full node refuses even a one-byte bid",
     );
     // Release the exact-fit hold (it lost its auction) to free the capacity again.
-    e.apply_award(award_of("a-8", "node-elsewhere", "tk-8", 1MiB - 3KiB, 300));
+    e.apply_award(award_of("a-8", "node-elsewhere", "tk-8", 1MiB - 3KiB, 300s));
     std::test::assert(e.stats().reserved_bytes == 3KiB, "loser hold released at once");
     std::test::assert(e.available_bytes() == 1MiB - 3KiB, "capacity freed by the loser release");
 
     // ── Losing award releases the hold immediately ───────────────────────────
-    e.apply_award(award_of("a-1", "node-elsewhere", "tk-1", 1KiB, 300));
+    e.apply_award(award_of("a-1", "node-elsewhere", "tk-1", 1KiB, 300s));
     std::test::assert_eq_str(e.reservation_state("a-1"), "none", "loser drops its tentative hold");
     let st2 = e.stats();
     std::test::assert(st2.reserved_bytes == 2KiB, "loser release shrinks reserved_bytes");
     std::test::assert_eq_int(Int(st2.active_reservations), 1, "only the winner's hold remains");
     std::test::assert_eq_int(Int(st2.auctions_won), 0, "a loser never counts a win");
     // An award for an auction this node never bid on is harmless.
-    e.apply_award(award_of("a-unknown", "node-elsewhere", "tk-u", 1KiB, 300));
+    e.apply_award(award_of("a-unknown", "node-elsewhere", "tk-u", 1KiB, 300s));
     std::test::assert(e.stats().reserved_bytes == 2KiB, "unknown auction award changes nothing");
 
     // ── Winning award upgrades the hold, then commit releases it ─────────────
-    e.apply_award(award_of("a-2", node_id, "tk-2", 2KiB, 300));
+    e.apply_award(award_of("a-2", node_id, "tk-2", 2KiB, 300s));
     std::test::assert_eq_str(e.reservation_state("a-2"), "awarded", "winner upgrades to awarded");
     std::test::assert_eq_str(
         e.reservation_ticket("a-2"),
@@ -512,9 +512,9 @@ fn reservation_checks(root: String, node_id: String) {
     );
 
     // ── Rollback release frees the hold without charging used_bytes ──────────
-    let b3 = e.evaluate_bid(bid_req("a-10", proto::BackendKind::Local, 4KiB, 5000)) or raise;
+    let b3 = e.evaluate_bid(bid_req("a-10", proto::BackendKind::Local, 4KiB, 5s)) or raise;
     std::test::assert(b3.free_bytes == 1MiB - 2KiB, "free_bytes is capacity minus used");
-    e.apply_award(award_of("a-10", node_id, "tk-10", 4KiB, 300));
+    e.apply_award(award_of("a-10", node_id, "tk-10", 4KiB, 300s));
     std::test::assert(e.stats().reserved_bytes == 4KiB, "the new award reserves 4KiB");
     let dropped = e.rollback_ticket_reservation("tk-10");
     std::test::assert(dropped == 4KiB, "rollback returns the reserved bytes");
@@ -523,13 +523,15 @@ fn reservation_checks(root: String, node_id: String) {
     std::test::assert(st5.used_bytes == 2KiB, "rollback does not charge used_bytes");
 
     // ── Expired holds prune automatically ────────────────────────────────────
-    // A zero bid TTL expires at once: `expires_at == now`, so the sweep drops it.
-    let _ = e.evaluate_bid(bid_req("a-11", proto::BackendKind::Local, 3KiB, 0)) or raise;
+    // A zero (or negative) bid TTL clamps to the 1ms floor, so the hold is
+    // briefly live and then lapses on the next sweep.
+    let _ = e.evaluate_bid(bid_req("a-11", proto::BackendKind::Local, 3KiB, 0ms)) or raise;
     std::test::assert_eq_str(
         e.reservation_state("a-11"),
         "tentative",
         "the short hold exists until pruned",
     );
+    std::time::sleep(5ms);
     let pruned = e.prune_expired();
     std::test::assert_eq_int(Int(pruned), 1, "prune_expired drops the lapsed hold");
     std::test::assert_eq_str(e.reservation_state("a-11"), "none", "the lapsed hold is gone");
@@ -540,16 +542,24 @@ fn reservation_checks(root: String, node_id: String) {
     std::test::assert(e.available_bytes() == 1MiB - 2KiB, "pruning restores available_bytes");
 
     // An expired tentative hold is also swept before a new bid is scored.
-    let _ = e.evaluate_bid(bid_req("a-12", proto::BackendKind::Local, 1MiB - 2KiB, 0)) or raise;
-    let b4 = e.evaluate_bid(bid_req("a-13", proto::BackendKind::Local, 1MiB - 2KiB, 5000)) or raise;
+    let _ = e.evaluate_bid(bid_req("a-12", proto::BackendKind::Local, 1MiB - 2KiB, 0ms)) or raise;
+    std::time::sleep(5ms);
+    let b4 = e.evaluate_bid(bid_req("a-13", proto::BackendKind::Local, 1MiB - 2KiB, 5s)) or raise;
     std::test::assert_eq_str(b4.auction_id, "a-13", "the sweep inside evaluate_bid freed capacity");
     std::test::assert_eq_str(e.reservation_state("a-12"), "none", "the lapsed hold was swept");
-    e.apply_award(award_of("a-13", "node-elsewhere", "tk-13", 1MiB - 2KiB, 300));
+    e.apply_award(award_of("a-13", "node-elsewhere", "tk-13", 1MiB - 2KiB, 300s));
     std::test::assert(e.stats().reserved_bytes == 0KiB, "capacity fully released again");
 
     // An awarded hold whose ticket TTL lapsed is swept by the stats read too.
-    let _ = e.evaluate_bid(bid_req("a-14", proto::BackendKind::Local, 5KiB, 5000)) or raise;
-    e.apply_award(award_of("a-14", node_id, "tk-14", 5KiB, 0));
+    // A zero award TTL clamps to the 1s floor (so it is NOT swept at once) and
+    // lapses once that floor has passed.
+    let _ = e.evaluate_bid(bid_req("a-14", proto::BackendKind::Local, 5KiB, 5s)) or raise;
+    e.apply_award(award_of("a-14", node_id, "tk-14", 5KiB, 0s));
+    std::test::assert(
+        e.stats().reserved_bytes == 5KiB,
+        "a zero award TTL clamps to the 1s floor and holds the bytes",
+    );
+    std::time::sleep(1100ms);
     let st_swept = e.stats();
     std::test::assert(
         st_swept.reserved_bytes == 0KiB,
@@ -564,7 +574,7 @@ fn reservation_checks(root: String, node_id: String) {
 
     // ── The lateral bus handlers drive the same lifecycle ────────────────────
     let before = Int(e.stats().bids_sent);
-    e.on_bid_req(bid_req("a-15", proto::BackendKind::Local, 1KiB, 5000));
+    e.on_bid_req(bid_req("a-15", proto::BackendKind::Local, 1KiB, 5s));
     std::test::assert_eq_str(
         e.reservation_state("a-15"),
         "tentative",
@@ -575,13 +585,13 @@ fn reservation_checks(root: String, node_id: String) {
         before + 1,
         "the BidRequested handler counts a bid",
     );
-    e.on_bid_req(bid_req("a-16", proto::BackendKind::parse("azureblob"), 1KiB, 5000));
+    e.on_bid_req(bid_req("a-16", proto::BackendKind::parse("azureblob"), 1KiB, 5s));
     std::test::assert_eq_str(
         e.reservation_state("a-16"),
         "none",
         "the BidRequested handler stays silent for an unservable backend",
     );
-    e.on_award(award_of("a-15", node_id, "tk-15", 1KiB, 300));
+    e.on_award(award_of("a-15", node_id, "tk-15", 1KiB, 300s));
     std::test::assert_eq_str(e.reservation_state("a-15"), "awarded", "the award handler upgrades");
     std::test::assert_eq_int(
         Int(e.stats().auctions_won),
@@ -608,7 +618,7 @@ fn reservation_checks(root: String, node_id: String) {
     };
     std::test::assert(over.available_bytes() == 0KiB, "available_bytes never goes negative");
     std::test::assert_eq_str(
-        bid_tag(over, bid_req("a-17", proto::BackendKind::Local, 1B, 5000)),
+        bid_tag(over, bid_req("a-17", proto::BackendKind::Local, 1B, 5s)),
         "backend_down",
         "an over-committed node refuses to bid",
     );

@@ -4,7 +4,7 @@
 // The gateway asks "who can hold this object?" and the Auctioneer scatters a
 // `proto::PlacementBidReq` over NATS (`depot.placement.bid`) to every live storage
 // node; each eligible node answers with a `proto::PlacementBid` on the auction's
-// reply inbox. The Auctioneer collects bids for `bid_window_ms` (at most 32) and
+// reply inbox. The Auctioneer collects bids for `bid_window` (at most 32) and
 // hands them to the pure scorer `proto::choose_winning_bid`, which picks the most
 // available headroom, then the fewest in-flight transfers, then the
 // lexicographically smallest node id — so every caller that saw the same bids
@@ -45,8 +45,8 @@ locus Auctioneer {
         /// The NATS broker URL; "" disables auctions (the router then keeps its
         /// static `node_id` / `node_url` fallback).
         nats_url: String = "";
-        /// How long the scatter-gather waits for bids, in milliseconds.
-        bid_window_ms: Int = 150;
+        /// How long the scatter-gather waits for bids (non-positive clamps to 1ms).
+        bid_window: Duration = 150ms;
         /// Subject every `proto::PlacementBidReq` is scattered to.
         bid_subject: String = "depot.placement.bid";
         /// Observability: auctions run, and why the last broker operation failed.
@@ -98,7 +98,7 @@ locus Auctioneer {
             size: req.size,
             storage_class: req.storage_class,
             reply_to: inbox,
-            bid_ttl_ms: req.bid_ttl_ms,
+            bid_ttl: req.bid_ttl,
         };
         let body = std::bytes::from_string(proto::PlacementBidReq::api_encode(scatter));
         c.pub_msg(self.bid_subject, inbox, body) or {
@@ -119,9 +119,9 @@ locus Auctioneer {
         };
         // Bid window: read in short slices until the window closes or 32 bids are in.
         let mut bids: bounded[proto::PlacementBid; 32] = [];
-        let window_ms = if self.bid_window_ms > 0 { self.bid_window_ms } else { 1 };
-        let deadline = std::time::monotonic_ns() + window_ms * 1000000;
-        while std::time::monotonic_ns() < deadline && bids.count() < 32 {
+        let window: Duration = if self.bid_window > 0ms { self.bid_window } else { 1ms };
+        let deadline: Duration = std::time::monotonic() + window;
+        while std::time::monotonic() < deadline && bids.count() < 32 {
             if !c.read_msg(10ms) {
                 continue;
             }

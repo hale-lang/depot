@@ -73,7 +73,7 @@ fn route_before(a: proto::RoutingRule, b: proto::RoutingRule) -> Bool {
 }
 
 /// Placeholder for `or { fallback }` dispositions on routing-rule reads.
-fn dummy_rule() -> proto::RoutingRule {
+fn __dummy_rule() -> proto::RoutingRule {
     let now = std::time::current();
     return proto::RoutingRule { id: "", created_at: now, updated_at: now };
 }
@@ -416,10 +416,10 @@ locus BucketCatalog {
         let mut i = 0;
         while i < n {
             let mut mi = i;
-            let mut best = arr.at(i) or dummy_rule();
+            let mut best = arr.at(i) or __dummy_rule();
             let mut j = i + 1;
             while j < n {
-                let cand = arr.at(j) or dummy_rule();
+                let cand = arr.at(j) or __dummy_rule();
                 if route_before(cand, best) {
                     best = cand;
                     mi = j;
@@ -427,8 +427,8 @@ locus BucketCatalog {
                 j += 1;
             }
             if mi != i {
-                let cur = arr.at(i) or dummy_rule();
-                let swap = arr.at(mi) or dummy_rule();
+                let cur = arr.at(i) or __dummy_rule();
+                let swap = arr.at(mi) or __dummy_rule();
                 arr.set(i, swap) or discard;
                 arr.set(mi, cur) or discard;
             }

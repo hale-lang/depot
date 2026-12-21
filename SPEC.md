@@ -19,7 +19,7 @@ using **one-time HMAC-signed presigned transfer URLs** that clients redeem direc
   the binaries boot in ANY order** and nodes join or leave at will.
 - **Scatter-gather placement auction** (`placement/`): `POST /api/uploads` scatters `proto::PlacementBidReq` on
   `depot.placement.bid` with a fresh `nats::new_inbox()` reply subject, collects `proto::PlacementBid` replies for
-  `bid_window_ms` (at most 32), and hands them to the pure scorer `proto::choose_winning_bid`.
+  `bid_window` (a `Duration`, at most 32 bids), and hands them to the pure scorer `proto::choose_winning_bid`.
 - **Short-lived reservation holds** (`nodestore/`): a bounded `@form(hashmap)` `ReservationTable` keyed by
   `auction_id` — tentative on bid, upgraded to `awarded` on winning, released immediately by every loser, pruned
   on expiry, and released again when the upload commits.
@@ -183,11 +183,11 @@ declarations into their fleet topology!
   `expires_at: Time`.
 - **Placement auction wire records:**
   - `PlacementBidReq`: `auction_id`, `bucket`, `key`, `backend: BackendKind`, `size: ByteCount`,
-    `storage_class: StorageClass`, `reply_to`, `bid_ttl_ms: Int = 2000`.
+    `storage_class: StorageClass`, `reply_to`, `bid_ttl: Duration = 2s`.
   - `PlacementBid`: `auction_id`, `node_id`, `transfer_url`, `backend: BackendKind`, `free_bytes: ByteCount`,
     `reserved_bytes: ByteCount`, `active_transfers: ItemCount`.
   - `PlacementAwarded`: `auction_id`, `winner_node_id`, `ticket_id`, `bucket`, `key`, `size: ByteCount`,
-    `ticket_ttl_secs: Int = 300`.
+    `ticket_ttl: Duration = 300s`.
   - `BidReply`: `reply_to`, `bid: PlacementBid` (the node-local lateral handoff to `NatsBidder`).
 - `NodeStats`: `node_id`, `local_ok`, `mount_ok`, `object_configured`, `total_events`, `put_events`,
   `delete_events`, `queued_jobs`, `used_tickets`, `uploads_completed`, `downloads_completed`, plus the
@@ -395,7 +395,7 @@ pair so NUL-bearing payloads survive.
 Imports ONLY `../proto` and the vendored NATS client (`../vendor/pond/realtime/nats`) — no drivers, no catalog.
 
 - `@sealed locus Auctioneer`:
-  - `params`: `nats_url: String = ""`, `bid_window_ms: Int = 150`, `bid_subject: String =
+  - `params`: `nats_url: String = ""`, `bid_window: Duration = 150ms`, `bid_subject: String =
     "depot.placement.bid"`, `auctions_run: proto::ItemCount = 0`, `last_error: String = ""`.
   - `bus { publish proto::PlacementAward; }` — the ONE publisher of that topic fleet-wide.
   - `enabled() -> Bool` (`len(self.nats_url) > 0`): an empty `nats_url` means "no broker", so the router keeps
@@ -403,7 +403,7 @@ Imports ONLY `../proto` and the vendored NATS client (`../vendor/pond/realtime/n
   - `run_auction(req: proto::PlacementBidReq) -> proto::PlacementBid fallible(proto::DepotError)`: opens
     `nats::NatsClient { url, name: "depot-gateway-auction" }`, mints a reply inbox with `nats::new_inbox()`,
     subscribes it (`sub_to(inbox, "")`), publishes the `PlacementBidReq` JSON with `reply = inbox`, flushes,
-    then reads `read_msg(10ms)` in slices until `bid_window_ms` elapses or 32 bids are collected — accepting
+    then reads `read_msg(10ms)` in slices until the `bid_window` deadline elapses or 32 bids are collected — accepting
     ONLY replies whose `auction_id` matches (a late reply from an earlier auction can never sway this decision),
     pushing each through a copy helper (`bid_copy`) so no message buffer is aliased. Unsubscribes, closes the
     client, bumps `auctions_run`, and returns `decide(bids, req.size)`.
@@ -466,7 +466,7 @@ Imports ONLY `../proto`, `../catalog`, `../tickets`, `../placement` — **no `..
     the bucket (`404`), gates `catalog.check_quota` **BEFORE** auctioning (`422 QuotaExceeded`), records the
     idempotency key. It then calls `pick_node` with the decision, mints the one-time signed `PUT` URL
     targeting the winner's `transfer_url` signed for `decision.backend`, publishes `proto::PlacementAward`
-    (`auction_id`, `winner_node_id`, `ticket_id`, `size`, `ticket_ttl_secs`), bumps `auctions_run` when an
+    (`auction_id`, `winner_node_id`, `ticket_id`, `size`, `ticket_ttl`), bumps `auctions_run` when an
     auction ran, stores a `PendingRoute` in `self.pending_routes`, and returns `UploadTicketResp` carrying
     `storage_class` and `matched_rule_id`. `create_multipart` does the same (and remembers its `PendingRoute`
     for `complete_multipart`). A zero-bid auction fails `BackendDown` (`503`).

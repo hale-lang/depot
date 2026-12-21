@@ -323,13 +323,6 @@ locus StorageRouter {
 
     // ── Ticket minting ────────────────────────────────────────────────────────
 
-    /// The ticket lifetime in whole seconds, carried on the placement award so the
-    /// winning node's awarded reservation lives exactly as long as the ticket does.
-    fn ticket_ttl_secs() -> Int {
-        let s: Int = self.ticket_ttl / 1s;
-        return s;
-    }
-
     fn next_ticket_id(prefix: String) -> String {
         self.seq = proto::ItemCount(Int(self.seq) + 1) or clamp;
         return f"{prefix}-{self.node_id}-{std::process::pid()}-{Int(self.seq)}";
@@ -428,7 +421,7 @@ locus StorageRouter {
                 size: size,
                 storage_class: decision.storage_class,
                 reply_to: "",
-                bid_ttl_ms: 2000,
+                bid_ttl: 2s,
             },
             decision.preferred_node,
         ) or raise;
@@ -815,7 +808,7 @@ locus StorageRouter {
                 bucket: req.bucket,
                 key: req.key,
                 size: req.size,
-                ticket_ttl_secs: self.ticket_ttl_secs(),
+                ticket_ttl: self.ticket_ttl,
             });
         }
         return proto::UploadTicketResp {

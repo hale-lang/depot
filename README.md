@@ -113,7 +113,7 @@ Layer 1 (domain Σ)      lib/tickets/  @sealed TicketSigner (HMAC-SHA256 via `st
                                       @sealed ObjectBackend (AWS SigV4 + `std::secret::Credential`);
                                       string AND binary (`put_bytes`/`get_bytes`) I/O
                         lib/placement/ @sealed Auctioneer — the NATS scatter-gather placement auction
-                                      (`NatsClient` + `new_inbox()`, bounded 32-bid window, `bid_window_ms`),
+                                      (`NatsClient` + `new_inbox()`, bounded 32-bid window, `bid_window`),
                                       the ONE publisher of `proto::PlacementAward`
                         lib/router/   @sealed StorageRouter (@form(lru_cache) meta + idempotency + pending-route
                                       caches, auctioneer, bounded `NodeDirectory` (node_id -> transfer_url),

@@ -150,24 +150,6 @@ locus NodeEngine {
 
     // ── Placement reservations (bounded holds, pruned on expiry) ──────────────
 
-    /// `ms` after `now` as a `Time` deadline (negative waits clamp to zero).
-    fn deadline_after_ms(now: Time, ms: Int) -> Time {
-        let mut wait = ms;
-        if wait < 0 {
-            wait = 0;
-        }
-        return std::time::from_nanos(std::time::nanos(now) + wait * 1000000);
-    }
-
-    /// `secs` after `now` as a `Time` deadline (negative waits clamp to zero).
-    fn deadline_after_secs(now: Time, secs: Int) -> Time {
-        let mut wait = secs;
-        if wait < 0 {
-            wait = 0;
-        }
-        return std::time::from_nanos(std::time::nanos(now) + wait * 1000000000);
-    }
-
     /// Whether a hold has outlived its deadline (`expires_at <= now`).
     fn hold_expired(e: ReservationEntry, now_ns: Int) -> Bool {
         return std::time::nanos(e.expires_at) <= now_ns;
@@ -271,7 +253,9 @@ locus NodeEngine {
 
     /// Answer a `PlacementBidReq`: prune lapsed holds, refuse an unservable
     /// backend or a size beyond `available_bytes()`, otherwise take a
-    /// `"tentative"` hold for `bid_ttl_ms` and return the node's `PlacementBid`.
+    /// `"tentative"` hold for `req.bid_ttl` (clamped to at least 1ms, so a zero
+    /// or negative TTL still lapses on the very next sweep) and return the node's
+    /// `PlacementBid`.
     ///
     /// The bid reports the headroom it is OFFERING: `free_bytes` is capacity
     /// minus used, and `reserved_bytes` is the node's other live holds (not
@@ -296,13 +280,13 @@ locus NodeEngine {
         // The reserved bytes of the holds this node already carries; this bid's
         // own tentative hold is taken below and is not part of the offer.
         let other_reserved = self.reserved_bytes;
-        let now = std::time::current();
+        let bid_wait: Duration = if req.bid_ttl > 0ms { req.bid_ttl } else { 1ms };
         self.reservations.set(ReservationEntry {
             auction_id: req.auction_id,
             ticket_id: "",
             size: req.size,
             state: "tentative",
-            expires_at: self.deadline_after_ms(now, req.bid_ttl_ms),
+            expires_at: std::time::current() + bid_wait,
         });
         self.recompute_reserved();
         self.bids_sent = proto::ItemCount(Int(self.bids_sent) + 1) or clamp;
@@ -319,17 +303,20 @@ locus NodeEngine {
 
     /// Apply a `PlacementAwarded` broadcast: prune lapsed holds, then either
     /// upgrade this node's hold to `"awarded"` (winner: attach `ticket_id`,
-    /// extend to `ticket_ttl_secs`, count the win) or drop it at once (loser).
+    /// extend to `ev.ticket_ttl` — clamped to at least 1s, so a zero or negative
+    /// award still lapses on the next sweep — and count the win) or drop it at
+    /// once (loser).
     @bounded_by(reservations)
     fn apply_award(ev: proto::PlacementAwarded) {
         let _ = self.prune_expired();
         if ev.winner_node_id == self.node_id {
+            let ticket_wait: Duration = if ev.ticket_ttl > 0ms { ev.ticket_ttl } else { 1s };
             self.reservations.set(ReservationEntry {
                 auction_id: ev.auction_id,
                 ticket_id: ev.ticket_id,
                 size: ev.size,
                 state: "awarded",
-                expires_at: self.deadline_after_secs(std::time::current(), ev.ticket_ttl_secs),
+                expires_at: std::time::current() + ticket_wait,
             });
             self.auctions_won = proto::ItemCount(Int(self.auctions_won) + 1) or clamp;
         } else if self.reservations.has(ev.auction_id) {

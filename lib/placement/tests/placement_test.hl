@@ -312,8 +312,8 @@ main locus AuctionTest {
         );
         std::test::assert_eq_str(
             pin_miss_msg,
-            "preferred node did not bid with sufficient headroom",
-            "the pinned-node refusal names the reason",
+            "preferred node did not bid with sufficient headroom: node-1",
+            "the pinned-node refusal names the reason and the pinned node",
         );
 
         // Pinned node bid but with too little headroom -> the same BackendDown.

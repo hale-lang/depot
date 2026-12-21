@@ -83,7 +83,7 @@ locus NatsBidder {
             size: req.size,
             storage_class: req.storage_class,
             reply_to: reply_to,
-            bid_ttl_ms: req.bid_ttl_ms,
+            bid_ttl: req.bid_ttl,
         };
     }
 

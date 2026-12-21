@@ -146,7 +146,8 @@ type DownloadTicketResp {
 // tentative reservation into an awarded one and every loser can release its hold.
 
 /// Scatter-gather bid request: the object the gateway wants to place plus the
-/// reply inbox the node's bid must come back on.
+/// reply inbox the node's bid must come back on. `bid_ttl` is how long the
+/// node's tentative hold may live (non-positive values clamp to 1ms).
 type PlacementBidReq {
     auction_id: String `json:"auction_id"`;
     bucket: String `json:"bucket"`;
@@ -155,7 +156,7 @@ type PlacementBidReq {
     size: ByteCount `json:"size"`;
     storage_class: StorageClass `json:"storage_class"`;
     reply_to: String `json:"reply_to"`;
-    bid_ttl_ms: Int = 2000 `json:"bid_ttl_ms"`;
+    bid_ttl: Duration = 2s `json:"bid_ttl"`;
 }
 
 /// One storage node's answer to a `PlacementBidReq`: its transfer base URL and the
@@ -172,6 +173,8 @@ type PlacementBid {
 
 /// The award announced on `depot.placement.awarded`: the winning node upgrades its
 /// tentative hold to an awarded one, every other node drops its hold at once.
+/// `ticket_ttl` is how long the awarded hold may live (non-positive values clamp
+/// to 1s).
 type PlacementAwarded {
     auction_id: String `json:"auction_id"`;
     winner_node_id: String `json:"winner_node_id"`;
@@ -179,7 +182,7 @@ type PlacementAwarded {
     bucket: String `json:"bucket"`;
     key: String `json:"key"`;
     size: ByteCount `json:"size"`;
-    ticket_ttl_secs: Int = 300 `json:"ticket_ttl_secs"`;
+    ticket_ttl: Duration = 300s `json:"ticket_ttl"`;
 }
 
 /// Node-local lateral bus handoff: a bidder locus answers a bid request and the
@@ -752,7 +755,9 @@ fn choose_winning_bid_for(
         }
     }
     if !found {
-        fail DepotError::BackendDown("preferred node did not bid with sufficient headroom");
+        fail DepotError::BackendDown(
+            "preferred node did not bid with sufficient headroom: " + preferred_node,
+        );
     }
     return best;
 }

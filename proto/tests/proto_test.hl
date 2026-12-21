@@ -225,7 +225,7 @@ fn run_checks() fallible(CheckErr) {
     ) or raise;
     std::test::assert_eq_str(req.auction_id, "a-1", "bid req auction_id");
     std::test::assert(req.size == 1KiB, "bid req size 1KiB");
-    std::test::assert_eq_int(req.bid_ttl_ms, 2000, "bid req default bid_ttl_ms");
+    std::test::assert(req.bid_ttl == 2s, "bid req default bid_ttl is 2s");
     std::test::assert_eq_str(
         proto::StorageClass::name(req.storage_class),
         "hot",
@@ -245,7 +245,7 @@ fn run_checks() fallible(CheckErr) {
         r#"{"auction_id":"a-1","winner_node_id":"node-2","ticket_id":"t-1","bucket":"logs","key":"a","size":1024}"#,
     ) or raise;
     std::test::assert_eq_str(award.winner_node_id, "node-2", "award winner");
-    std::test::assert_eq_int(award.ticket_ttl_secs, 300, "award default ticket_ttl_secs");
+    std::test::assert(award.ticket_ttl == 300s, "award default ticket_ttl is 300s");
 
     let reply = proto::BidReply {
         reply_to: "_INBOX.x",
@@ -1312,7 +1312,7 @@ fn run_routing_checks() fallible(CheckErr) {
     };
     std::test::assert_eq_str(
         miss_tag,
-        "preferred node did not bid with sufficient headroom",
+        "preferred node did not bid with sufficient headroom: node-9",
         "pinned node that never bid fails BackendDown",
     );
 
@@ -1327,7 +1327,7 @@ fn run_routing_checks() fallible(CheckErr) {
     };
     std::test::assert_eq_str(
         short_tag,
-        "preferred node did not bid with sufficient headroom",
+        "preferred node did not bid with sufficient headroom: node-1",
         "pinned node without headroom fails BackendDown",
     );
 
@@ -1345,7 +1345,7 @@ fn run_routing_checks() fallible(CheckErr) {
     };
     std::test::assert_eq_str(
         url_tag,
-        "preferred node did not bid with sufficient headroom",
+        "preferred node did not bid with sufficient headroom: node-1",
         "pinned bid with empty transfer_url is ineligible",
     );
 
@@ -1361,7 +1361,7 @@ fn run_routing_checks() fallible(CheckErr) {
     };
     std::test::assert_eq_str(
         none_tag,
-        "preferred node did not bid with sufficient headroom",
+        "preferred node did not bid with sufficient headroom: node-1",
         "no bids at all fails BackendDown even when pinned",
     );
 
