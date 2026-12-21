@@ -231,6 +231,10 @@ main locus DepotGateway {
         // `pond/realtime/nats/types.hl` idiom) states that explicitly.
         bid_requested_is_node_local: count subscribers(topic proto::BidRequested) == 0;
         bid_offered_is_node_local: count subscribers(topic proto::BidOffered) == 0;
+        // The phase-two winner ack rides the same node-local handoff: the node
+        // engine hands its `PlacementAwardAck` to its pinned bidder there, so the
+        // gateway never subscribes to it either.
+        award_acked_is_node_local: count subscribers(topic proto::AwardAcked) == 0;
     }
 
     params {

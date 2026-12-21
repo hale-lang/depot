@@ -251,7 +251,12 @@ fn main() {
         .AlreadySpent -> "already_spent",
     };
     std::test::assert_eq_str(v1_name, "accepted", "fresh ticket accepted");
+    // placement-2pc-v1: `TicketGate::is_spent` is the read-only spent probe the
+    // node engine consults before resurrecting an awarded reservation.
+    std::test::assert(!gate.is_spent("t-fresh"), "is_spent false before consume");
+    std::test::assert(!gate.is_spent("t-never"), "is_spent false for unknown ticket");
     std::test::assert(gate.consume("t-fresh"), "first consume succeeds");
+    std::test::assert(gate.is_spent("t-fresh"), "is_spent true after consume");
     std::test::assert_eq_int(Int(gate.spent_count()), 1, "spent cache grew by one");
     let v2 = gate.check_upload(
         "t-fresh", bucket, key, size, sha, ctype, backend, node_id, fresh_exp, fresh_sig,

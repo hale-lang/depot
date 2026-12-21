@@ -242,6 +242,34 @@ fn dl_path_for(
     return url_path(url);
 }
 
+/// Captures the node's phase-two award acknowledgements: `NodeEngine.on_award`
+/// publishes `proto::AwardAcked` on the local bus (never directly to NATS), and
+/// this sink records each one so the test can prove the ack is emitted for the
+/// winning node alone and only when the award names an inbox.
+locus AckSink {
+    params {
+        count: Int = 0;
+        reply_to: String = "";
+        auction_id: String = "";
+        ticket_id: String = "";
+        node_id: String = "";
+        ok: Bool = false;
+    }
+
+    bus {
+        subscribe proto::AwardAcked as on_ack;
+    }
+
+    fn on_ack(r: proto::AwardAckReply) {
+        self.count = self.count + 1;
+        self.reply_to = r.reply_to;
+        self.auction_id = r.ack.auction_id;
+        self.ticket_id = r.ack.ticket_id;
+        self.node_id = r.ack.node_id;
+        self.ok = r.ack.ok;
+    }
+}
+
 /// The error variant tag of a `write_blob` call (or `"ok:<sha-len>"`).
 fn write_blob_tag(
     e: nodestore::NodeEngine,
@@ -287,7 +315,7 @@ fn bid_req(
     };
 }
 
-/// A `proto::PlacementAwarded` for the reservation tests.
+/// A `proto::PlacementAwarded` for the reservation tests (no ack inbox).
 fn award_of(
     auction_id: String,
     winner: String,
@@ -303,6 +331,28 @@ fn award_of(
         key: "docs/res.bin",
         size: size,
         ticket_ttl: ticket_ttl,
+    };
+}
+
+/// A `proto::PlacementAwarded` naming the gateway's reply inbox `ack_to`, for the
+/// phase-two acknowledgement tests.
+fn ack_award_of(
+    auction_id: String,
+    winner: String,
+    ticket_id: String,
+    size: proto::ByteCount,
+    ticket_ttl: Duration,
+    ack_to: String
+) -> proto::PlacementAwarded {
+    return proto::PlacementAwarded {
+        auction_id: auction_id,
+        winner_node_id: winner,
+        ticket_id: ticket_id,
+        bucket: "media",
+        key: "docs/res.bin",
+        size: size,
+        ticket_ttl: ticket_ttl,
+        ack_to: ack_to,
     };
 }
 
@@ -497,17 +547,17 @@ fn reservation_checks(root: String, node_id: String) {
     std::test::assert(st3.reserved_bytes == 2KiB, "the upgraded hold still reserves its bytes");
     std::test::assert_eq_int(Int(st3.auctions_won), 1, "the winner counts the auction");
 
-    let moved = e.release_ticket_reservation("tk-2");
+    let moved = e.release_ticket_reservation("tk-2", 2KiB);
     std::test::assert(moved == 2KiB, "commit release returns the reserved bytes");
     std::test::assert_eq_str(e.reservation_state("a-2"), "none", "commit drops the hold");
     let st4 = e.stats();
     std::test::assert(st4.reserved_bytes == 0KiB, "reserved_bytes back to zero after commit");
-    std::test::assert(st4.used_bytes == 2KiB, "commit folds the bytes into used_bytes");
+    std::test::assert(st4.used_bytes == 2KiB, "commit charges the committed bytes to used_bytes");
     std::test::assert(e.available_bytes() == 1MiB - 2KiB, "available_bytes reflects used bytes");
     std::test::assert_eq_int(Int(st4.active_reservations), 0, "no holds remain after commit");
-    // Releasing an unknown ticket is a no-op.
+    // Releasing an unknown ticket with a zero committed size is a no-op.
     std::test::assert(
-        e.release_ticket_reservation("tk-nope") == 0KiB,
+        e.release_ticket_reservation("tk-nope", 0KiB) == 0KiB,
         "releasing an unknown ticket moves nothing",
     );
 
@@ -598,7 +648,7 @@ fn reservation_checks(root: String, node_id: String) {
         4,
         "the award handler counts the win",
     );
-    let _ = e.release_ticket_reservation("tk-15");
+    let _ = e.release_ticket_reservation("tk-15", 1KiB);
     std::test::assert(e.stats().reserved_bytes == 0KiB, "commit release leaves no hold");
 
     // ── Final stats snapshot ─────────────────────────────────────────────────
@@ -622,6 +672,182 @@ fn reservation_checks(root: String, node_id: String) {
         "backend_down",
         "an over-committed node refuses to bid",
     );
+}
+
+// ── Order independence: the award/PUT race (placement-2pc-v1) ─────────────────
+
+/// A fresh engine over `root`'s backend directories, with the ticket gate wired
+/// to `key_file`, for the convergence checks: each scenario starts from zero.
+fn convergence_engine(
+    root: String,
+    key_file: String,
+    sub: String,
+    node_id: String
+) -> nodestore::NodeEngine {
+    let local_root = root + "/conv-local-" + sub;
+    let mount_root = root + "/conv-mount-" + sub;
+    mkdir_chain(local_root);
+    mkdir_chain(mount_root);
+    std::io::fs::write_file(mount_root + "/.depot-mounted", "1") or discard;
+    return nodestore::NodeEngine {
+        local: backends::LocalBackend { root_dir: local_root },
+        mount: backends::MountBackend { mount_dir: mount_root },
+        gate: tickets::TicketGate {
+            signer: tickets::TicketSigner { signer: std::secret::Signer { key_file: key_file } },
+        },
+        node_id: node_id,
+        public_url: "http://127.0.0.1:8097",
+        capacity_bytes: 1MiB,
+        used_bytes: 0KiB,
+        reserved_bytes: 0KiB,
+    };
+}
+
+/// The five gauges that must converge to the same place whichever order the
+/// placement award and the upload commit arrive in.
+fn assert_converged(e: nodestore::NodeEngine, want_used: proto::ByteCount, label: String) {
+    let st = e.stats();
+    std::test::assert(st.used_bytes == want_used, label + ": used_bytes converged");
+    std::test::assert(st.reserved_bytes == 0KiB, label + ": reserved_bytes converged to zero");
+    std::test::assert_eq_int(
+        Int(st.active_reservations),
+        0,
+        label + ": active_reservations converged to zero",
+    );
+    std::test::assert_eq_int(Int(st.auctions_won), 1, label + ": auctions_won converged to one");
+    std::test::assert(
+        e.available_bytes() == 1MiB - want_used,
+        label + ": available_bytes converged to capacity minus committed",
+    );
+}
+
+/// Prove the award/PUT race is order independent: (a) a PUT that commits before
+/// the award broadcast lands the bytes in `used_bytes` and the late award leaves
+/// no zombie reservation, (b) the award-first then commit order converges to the
+/// EXACT same state, (c) a rollback that races ahead of the award charges nothing,
+/// and (d) `on_award` emits `proto::AwardAcked` for the winning node alone and
+/// only when the award names an acknowledgement inbox.
+fn convergence_checks(root: String, node_id: String) {
+    let key_file = root + "/ticket.key";
+    let size: proto::ByteCount = 7KiB;
+
+    // ── (a) PUT (commit) BEFORE the award broadcast ──────────────────────────
+    let ea = convergence_engine(root, key_file, "a", node_id);
+    let _ = ea.evaluate_bid(bid_req("conv-a", proto::BackendKind::Local, size, 30s)) or raise;
+    std::test::assert(ea.stats().reserved_bytes == size, "(a) the bid takes a tentative hold");
+    // The PUT redeems the ticket and commits before the award broadcast arrives.
+    std::test::assert(ea.consume_ticket("t-a"), "(a) the PUT spends the upload ticket");
+    let released_a = ea.release_ticket_reservation("t-a", size);
+    std::test::assert(
+        released_a == 0KiB,
+        "(a) the commit released no hold (the ticket still carries the tentative one)",
+    );
+    std::test::assert(ea.stats().used_bytes == size, "(a) used_bytes charges the committed bytes");
+    // The late award broadcast arrives for the same ticket: this node wins, but
+    // the gate already spent the ticket, so the tentative hold is dropped and no
+    // zombie awarded reservation is resurrected.
+    let won_a = ea.apply_award(award_of("conv-a", node_id, "t-a", size, 300s));
+    std::test::assert(won_a, "(a) apply_award reports the win");
+    std::test::assert_eq_str(
+        ea.reservation_state("conv-a"),
+        "none",
+        "(a) an already-spent winner ticket leaves no zombie award hold",
+    );
+    assert_converged(ea, size, "(a) PUT-before-award");
+
+    // ── (b) award broadcast BEFORE the PUT ───────────────────────────────────
+    let eb = convergence_engine(root, key_file, "b", node_id);
+    let _ = eb.evaluate_bid(bid_req("conv-b", proto::BackendKind::Local, size, 30s)) or raise;
+    let won_b = eb.apply_award(award_of("conv-b", node_id, "t-b", size, 300s));
+    std::test::assert(won_b, "(b) apply_award reports the win");
+    std::test::assert_eq_str(
+        eb.reservation_state("conv-b"),
+        "awarded",
+        "(b) the winner hold is awarded before the PUT",
+    );
+    std::test::assert_eq_str(
+        eb.reservation_ticket("conv-b"),
+        "t-b",
+        "(b) the awarded hold carries the ticket",
+    );
+    std::test::assert(eb.stats().reserved_bytes == size, "(b) the awarded hold reserves the bytes");
+    std::test::assert(eb.consume_ticket("t-b"), "(b) the PUT spends the upload ticket");
+    let released_b = eb.release_ticket_reservation("t-b", size);
+    std::test::assert(released_b == size, "(b) the commit drops the awarded hold");
+    std::test::assert(
+        eq_byte_counts(eb.stats().used_bytes, ea.stats().used_bytes),
+        "(b) used_bytes equals (a)",
+    );
+    // The exact same state as (a) — the two orders converge.
+    assert_converged(eb, size, "(b) award-before-PUT");
+
+    // ── (c) rollback BEFORE the award broadcast ──────────────────────────────
+    let ec = convergence_engine(root, key_file, "c", node_id);
+    let _ = ec.evaluate_bid(bid_req("conv-c", proto::BackendKind::Local, size, 30s)) or raise;
+    let dropped_c = ec.rollback_ticket_reservation("t-c");
+    std::test::assert(dropped_c == 0KiB, "(c) the early rollback found no held ticket");
+    std::test::assert(ec.consume_ticket("t-c"), "(c) the abort spends the upload ticket");
+    let won_c = ec.apply_award(award_of("conv-c", node_id, "t-c", size, 300s));
+    std::test::assert(won_c, "(c) apply_award reports the win");
+    let stc = ec.stats();
+    std::test::assert(stc.used_bytes == 0KiB, "(c) a rolled-back ticket charges no used_bytes");
+    std::test::assert(stc.reserved_bytes == 0KiB, "(c) a rolled-back ticket leaves no hold");
+    std::test::assert_eq_str(
+        ec.reservation_state("conv-c"),
+        "none",
+        "(c) the spent ticket leaves no zombie awarded hold",
+    );
+
+    // ── (d) on_award emits proto::AwardAcked for the winner alone ────────────
+    // Subscriber first, publisher second (bus-ordering rule).
+    let sink = AckSink { };
+    let ed = convergence_engine(root, key_file, "d", node_id);
+    let _ = ed.evaluate_bid(bid_req("conv-d", proto::BackendKind::Local, size, 30s)) or raise;
+    // A losing award that names an inbox: nothing is emitted for the loser.
+    ed.on_award(ack_award_of("conv-d", "node-elsewhere", "t-loser", size, 300s, "_INBOX.gw.1"));
+    std::test::assert_eq_int(
+        sink.count,
+        0,
+        "(d) a loser publishes no AwardAcked even with ack_to set",
+    );
+    // A winning award with no ack_to: the hold is awarded, but nothing is emitted.
+    let _ = ed.evaluate_bid(bid_req("conv-d2", proto::BackendKind::Local, size, 30s)) or raise;
+    ed.on_award(ack_award_of("conv-d2", node_id, "t-d2", size, 300s, ""));
+    std::test::assert_eq_str(
+        ed.reservation_state("conv-d2"),
+        "awarded",
+        "(d) a winning award with no ack_to still awards the hold",
+    );
+    std::test::assert_eq_int(
+        sink.count,
+        0,
+        "(d) a winning award with no ack_to publishes no AwardAcked",
+    );
+    // A winning award with an ack_to: the engine publishes exactly one reply
+    // naming the gateway's inbox and carrying the ack for this node.
+    let _ = ed.evaluate_bid(bid_req("conv-d3", proto::BackendKind::Local, size, 30s)) or raise;
+    ed.on_award(ack_award_of("conv-d3", node_id, "t-d3", size, 300s, "_INBOX.gw.2"));
+    std::time::sleep(20ms);
+    std::test::assert_eq_int(
+        sink.count,
+        1,
+        "(d) the winning award with ack_to publishes exactly one AwardAcked",
+    );
+    std::test::assert_eq_str(
+        sink.reply_to,
+        "_INBOX.gw.2",
+        "(d) the ack reply is addressed to the award's ack_to inbox",
+    );
+    std::test::assert_eq_str(sink.auction_id, "conv-d3", "(d) the ack carries the auction id");
+    std::test::assert_eq_str(sink.ticket_id, "t-d3", "(d) the ack carries the ticket id");
+    std::test::assert_eq_str(sink.node_id, node_id, "(d) the ack carries the winning node id");
+    std::test::assert(sink.ok, "(d) the ack is ok");
+}
+
+/// Whether two byte counts are the same gauge value (the equality read of a
+/// `used_bytes` comparison across two engines).
+fn eq_byte_counts(a: proto::ByteCount, b: proto::ByteCount) -> Bool {
+    return a == b;
 }
 
 // ── Multipart upload session checks (DIRECTION.md §1) ────────────────────────
@@ -1677,6 +1903,9 @@ fn main() {
 
     // ── Placement reservations: holds, headroom, losers, winners, expiry ─────
     reservation_checks(fx.root, node_id);
+
+    // ── Order independence of the award/PUT race (placement-2pc-v1) ──────────
+    convergence_checks(fx.root, node_id);
 
     // ── Multipart upload sessions: staging, assembly, replay, abort ──────────
     multipart_checks(fx.root, fx.key_file, node_id);

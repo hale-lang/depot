@@ -655,6 +655,13 @@ fn main() {
 
     // ── Placement fallback: static node_id / node_url while auctions are off ──
     std::test::assert_eq_int(Int(r.auctions_run_count()), 0, "broker-less router ran no auction");
+    // Two-phase placement award (placement-2pc-v1): with no broker the award is
+    // published (never fire-and-forget only) and no ack is counted, so a
+    // broker-less router mints tickets without a winner ack.
+    std::test::assert(
+        Int(r.awards_acked_count()) == 0,
+        "broker-less router waits for no winner ack",
+    );
     std::test::assert_eq_int(
         Int(r.directory_len()),
         1,
@@ -827,6 +834,80 @@ fn main() {
         Int(auctioning.directory_len()),
         1,
         "a failed auction leaves only the static fallback in the directory",
+    );
+
+    // Two-phase placement award (placement-2pc-v1): a placement that fails before
+    // its winner acks must leave NOTHING behind — no dead URL, no minted ticket,
+    // no poisoned idempotency key. Repeat the same upload twice with the same
+    // idempotency key: both fail `backend_down` (never `conflict`), which proves
+    // the first failure recorded no idempotency entry, and the idem cache stays
+    // empty.
+    let mut brk_tag = "ok";
+    let _brk = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "media", key: "b.bin", size: 1B, sha256: proto::sha256_hex("b"),
+        content_type: "text/plain", idempotency_key: "brk-1",
+    }) or {
+        brk_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(brk_tag, "backend_down", "a failed award fails the upload");
+    let mut brk_again_tag = "ok";
+    let _brk_again = auctioning.request_upload(proto::UploadTicketReq {
+        bucket: "media", key: "b.bin", size: 1B, sha256: proto::sha256_hex("b"),
+        content_type: "text/plain", idempotency_key: "brk-1",
+    }) or {
+        brk_again_tag = tag_of(err);
+        dummy_ticket()
+    };
+    std::test::assert_eq_str(
+        brk_again_tag,
+        "backend_down",
+        "a failed placement poisons no idempotency key: the retry is not a Conflict",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.idem_len()),
+        0,
+        "a failed placement records no idempotency entry",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.tickets_minted_count()),
+        minted_pre,
+        "neither failed attempt minted a ticket",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.awards_acked_count()),
+        0,
+        "no winner acked a failed placement",
+    );
+
+    // The multipart plane waits for the ack the same way: with no ack possible
+    // (unreachable broker) no session is recorded, so no 201 and no half-open
+    // session is left pointing at a node that never took the reservation.
+    let mut mp_brk_tag = "ok";
+    let _mp_brk = auctioning.create_multipart(proto::MultipartCreateReq {
+        bucket: "media", key: "big.bin", content_type: "application/octet-stream",
+        expected_size: 1B,
+    }) or {
+        mp_brk_tag = tag_of(err);
+        proto::MultipartCreateResp {
+            upload_id: "",
+            bucket: "",
+            key: "",
+            node_id: "",
+            node_url: "",
+            backend: proto::BackendKind::Local,
+            expires_at: std::time::current(),
+        }
+    };
+    std::test::assert_eq_str(
+        mp_brk_tag,
+        "backend_down",
+        "a multipart session over an unreachable broker fails BackendDown",
+    );
+    std::test::assert_eq_int(
+        Int(auctioning.multipart_len()),
+        0,
+        "a failed multipart placement records no session",
     );
 
     // ── Admin plane snapshot: list_nodes + admin_status ───────────────────────

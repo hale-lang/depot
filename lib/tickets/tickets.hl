@@ -293,6 +293,10 @@ locus TicketGate {
         return self.signer.ready();
     }
 
+    /// Whether `ticket_id` has already been redeemed at this node. Read-only
+    /// probe: the node engine asks this before turning an award into a
+    /// reservation, so a ticket the PUT already consumed never becomes a
+    /// zombie awarded hold (placement-2pc-v1 order independence).
     fn is_spent(ticket_id: String) -> Bool {
         return self.used.contains(ticket_id);
     }

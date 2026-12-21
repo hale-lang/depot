@@ -246,6 +246,61 @@ fn run_checks() fallible(CheckErr) {
     ) or raise;
     std::test::assert_eq_str(award.winner_node_id, "node-2", "award winner");
     std::test::assert(award.ticket_ttl == 300s, "award default ticket_ttl is 300s");
+    // placement-2pc-v1: `ack_to` defaults empty (fire-and-forget award) and
+    // round-trips the reply inbox the winner must acknowledge onto.
+    std::test::assert_eq_str(award.ack_to, "", "award default ack_to is empty");
+    let award_ack_to = proto::PlacementAwarded::api_decode(
+        r#"{"auction_id":"a-1","winner_node_id":"node-2","ticket_id":"t-1","bucket":"logs","key":"a","size":1024,"ack_to":"_INBOX.ack1"}"#,
+    ) or raise;
+    std::test::assert_eq_str(award_ack_to.ack_to, "_INBOX.ack1", "award decodes ack_to");
+    let award_ack_round = proto::PlacementAwarded::api_decode(
+        proto::PlacementAwarded::api_encode(award_ack_to),
+    ) or raise;
+    std::test::assert_eq_str(
+        award_ack_round.ack_to,
+        "_INBOX.ack1",
+        "award round-trips ack_to",
+    );
+    std::test::assert(award_ack_round.size == 1KiB, "award round-trips size with ack_to");
+
+    // Phase two wire records: PlacementAwardAck (ok defaults true) and the
+    // node-local AwardAckReply handoff carrying the reply inbox.
+    let ack = proto::PlacementAwardAck::api_decode(
+        r#"{"auction_id":"a-1","ticket_id":"t-1","node_id":"node-2"}"#,
+    ) or raise;
+    std::test::assert(ack.ok, "award ack default ok is true");
+    std::test::assert_eq_str(ack.auction_id, "a-1", "award ack auction_id");
+    std::test::assert_eq_str(ack.ticket_id, "t-1", "award ack ticket_id");
+    std::test::assert_eq_str(ack.node_id, "node-2", "award ack node_id");
+    let ack_round = proto::PlacementAwardAck::api_decode(proto::PlacementAwardAck::api_encode(ack))
+    or raise;
+    std::test::assert(ack_round.ok, "award ack round-trips ok");
+    std::test::assert_eq_str(ack_round.node_id, "node-2", "award ack round-trips node_id");
+    let refusal = proto::PlacementAwardAck {
+        auction_id: "a-1",
+        ticket_id: "t-1",
+        node_id: "node-2",
+        ok: false,
+    };
+    let refusal_round = proto::PlacementAwardAck::api_decode(
+        proto::PlacementAwardAck::api_encode(refusal),
+    ) or raise;
+    std::test::assert(!refusal_round.ok, "award ack round-trips ok false");
+
+    let ack_reply = proto::AwardAckReply { reply_to: "_INBOX.ack1", ack: ack };
+    let ack_reply_round = proto::AwardAckReply::api_decode(
+        proto::AwardAckReply::api_encode(ack_reply),
+    ) or raise;
+    std::test::assert_eq_str(
+        ack_reply_round.reply_to,
+        "_INBOX.ack1",
+        "AwardAckReply round-trips reply_to",
+    );
+    std::test::assert_eq_str(
+        ack_reply_round.ack.ticket_id,
+        "t-1",
+        "AwardAckReply round-trips nested ack",
+    );
 
     let reply = proto::BidReply {
         reply_to: "_INBOX.x",

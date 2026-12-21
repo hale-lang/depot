@@ -15,6 +15,14 @@
 // `nats::NatsAdapter` binding carries it to the nodes over NATS, where the winner
 // upgrades its tentative reservation and every loser releases its hold at once.
 //
+// Two-phase winner ack (placement-2pc-v1): the award is not fire-and-forget. The
+// award names a fresh reply inbox (`PlacementAwarded.ack_to`) and
+// `award_and_wait_ack` withholds its answer until the winner's
+// `proto::PlacementAwardAck` for that auction, ticket and node arrives on it —
+// so the router mints no presigned URL and returns no HTTP 201 for an award the
+// winner never accepted. The inbox subscription is flushed to the server BEFORE
+// the award is published, so the winner's ack cannot race ahead of the listen.
+//
 // Broker-less fallback: an empty `nats_url` means "no broker" — `enabled()` is
 // false and the router keeps its static `node_id` / `node_url`, so fast unit tests
 // without a NATS server stay green.
@@ -39,6 +47,26 @@ fn bid_copy(b: proto::PlacementBid) -> proto::PlacementBid {
     };
 }
 
+/// Whether `ack` is the winning node's acceptance of THIS award: the ack must
+/// say `ok`, and name the same `auction_id`, the same `ticket_id` and the award's
+/// own `winner_node_id` as the node that sent it. A loser's ack, a late ack for
+/// an earlier auction on the same inbox, or a refusal (`ok` false) never matches.
+fn ack_matches(ack: proto::PlacementAwardAck, ev: proto::PlacementAwarded) -> Bool {
+    if !ack.ok {
+        return false;
+    }
+    if ack.auction_id != ev.auction_id {
+        return false;
+    }
+    if ack.ticket_id != ev.ticket_id {
+        return false;
+    }
+    if ack.node_id != ev.winner_node_id {
+        return false;
+    }
+    return true;
+}
+
 @sealed
 locus Auctioneer {
     params {
@@ -49,8 +77,13 @@ locus Auctioneer {
         bid_window: Duration = 150ms;
         /// Subject every `proto::PlacementBidReq` is scattered to.
         bid_subject: String = "depot.placement.bid";
-        /// Observability: auctions run, and why the last broker operation failed.
+        /// How long `award_and_wait_ack` waits for the winner's ack on the
+        /// award's reply inbox (clamped to at least 10ms).
+        ack_window: Duration = 500ms;
+        /// Observability: auctions run, awards acked by their winner, and why the
+        /// last broker operation failed.
         auctions_run: proto::ItemCount = 0;
+        awards_acked: proto::ItemCount = 0;
         last_error: String = "";
     }
 
@@ -179,8 +212,101 @@ locus Auctioneer {
         proto::PlacementAward <- ev;
     }
 
+    /// Two-phase winner ack: publish the award naming a fresh reply inbox and
+    /// withhold the answer until the WINNING node acknowledges it with a
+    /// `proto::PlacementAwardAck` (same auction, same ticket, that node, `ok`).
+    ///
+    /// With no broker configured (`enabled()` false) there is no node to answer:
+    /// the award is published onto the local bus exactly as `publish_award` does
+    /// and the call succeeds. On the broker path the subscription is FLUSHED to
+    /// the server before the award is published, so the winner's ack can never
+    /// arrive ahead of the listen; the ack is then read in short slices until
+    /// `ack_window` closes (clamped to at least 10ms). A timeout — or a refusal
+    /// (`ok` false) that never becomes an acceptance — closes the client and
+    /// fails `BackendDown` naming the winner, so the caller mints nothing.
+    fn award_and_wait_ack(ev: proto::PlacementAwarded) -> Bool fallible(proto::DepotError) {
+        if !self.enabled() {
+            self.publish_award(ev);
+            return true;
+        }
+        let c = nats::NatsClient { url: self.nats_url, name: "depot-gateway-award" };
+        if !c.open() {
+            self.last_error = c.last_error;
+            fail proto::DepotError::BackendDown(
+                "placement broker unreachable: " + c.last_error,
+            );
+        }
+        let inbox = nats::new_inbox();
+        let sid = c.sub_to(inbox, "") or {
+            let why = err.detail;
+            c.close();
+            self.last_error = why;
+            fail proto::DepotError::BackendDown(
+                "placement ack inbox subscribe failed: " + why,
+            );
+        };
+        // Register the inbox with the server BEFORE the award goes out: an ack
+        // published by the winner before the subscription exists would be lost.
+        c.flush() or {
+            let why = err.detail;
+            c.unsub(sid) or discard;
+            c.close();
+            self.last_error = why;
+            fail proto::DepotError::BackendDown(
+                "placement ack inbox flush failed: " + why,
+            );
+        };
+        let announced = proto::PlacementAwarded {
+            auction_id: ev.auction_id,
+            winner_node_id: ev.winner_node_id,
+            ticket_id: ev.ticket_id,
+            bucket: ev.bucket,
+            key: ev.key,
+            size: ev.size,
+            ticket_ttl: ev.ticket_ttl,
+            ack_to: inbox,
+        };
+        // Publish over the typed `proto::PlacementAward` bus topic (carried to
+        // every storage node by the gateway's `nats::NatsAdapter` binding) so
+        // the wire codec matches `StorageNode.conn`'s typed subscription.
+        self.publish_award(announced);
+        // Wait for the winner's acceptance until the ack window closes.
+        let window: Duration = if self.ack_window > 10ms { self.ack_window } else { 10ms };
+        let deadline: Duration = std::time::monotonic() + window;
+        let mut matched = false;
+        while std::time::monotonic() < deadline {
+            if !c.read_msg(10ms) {
+                continue;
+            }
+            let ack = proto::PlacementAwardAck::api_decode(
+                std::str::from_bytes(c.last.data),
+            ) or {
+                continue;
+            };
+            if ack_matches(ack, announced) {
+                matched = true;
+                break;
+            }
+        }
+        c.unsub(sid) or discard;
+        c.close();
+        if !matched {
+            self.last_error = "placement award was not acknowledged";
+            fail proto::DepotError::BackendDown(
+                "winner did not acknowledge the placement award: " + announced.winner_node_id,
+            );
+        }
+        self.awards_acked = proto::ItemCount(Int(self.awards_acked) + 1) or clamp;
+        return true;
+    }
+
     /// How many auctions this locus has run (observability seam for the router).
     fn auctions_run_count() -> proto::ItemCount {
         return self.auctions_run;
+    }
+
+    /// How many awards the winning node has explicitly acknowledged (phase two).
+    fn awards_acked_count() -> proto::ItemCount {
+        return self.awards_acked;
     }
 }

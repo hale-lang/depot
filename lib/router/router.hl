@@ -759,9 +759,26 @@ locus StorageRouter {
         // static `node_id` / `node_url` (or the pinned directory node) is the
         // fallback while auctions are off.
         let winner = self.pick_node(req.bucket, req.key, req.size, decision) or raise;
+        // Two-phase placement award (placement-2pc-v1): the ticket id is settled
+        // BEFORE the award so the winner acks exactly the ticket this router is
+        // about to sign, and the award is withheld from the winner until its
+        // `proto::PlacementAwardAck` arrives. Nothing below — no `tickets_minted`,
+        // no idempotency key, no pending-route entry, no 201 — is recorded for an
+        // award the winner never accepted, so no dead URL is ever handed out.
+        let ticket_id = self.next_ticket_id("up");
+        if len(winner.auction_id) > 0 {
+            let _acked = self.auctioneer.award_and_wait_ack(proto::PlacementAwarded {
+                auction_id: winner.auction_id,
+                winner_node_id: winner.node_id,
+                ticket_id: ticket_id,
+                bucket: req.bucket,
+                key: req.key,
+                size: req.size,
+                ticket_ttl: self.ticket_ttl,
+            }) or raise;
+        }
         let expires_at = std::time::current() + self.ticket_ttl;
         let exp_unix = std::time::unix(expires_at);
-        let ticket_id = self.next_ticket_id("up");
         let sig = self.signer.sign_upload(
             ticket_id,
             req.bucket,
@@ -798,19 +815,6 @@ locus StorageRouter {
             payload_kind: req.payload_kind,
             routed_by: decision.rule_id,
         });
-        // Announce the award so the winner upgrades its tentative hold and every
-        // loser releases its hold at once (this locus is the ONE publisher).
-        if len(winner.auction_id) > 0 {
-            self.auctioneer.publish_award(proto::PlacementAwarded {
-                auction_id: winner.auction_id,
-                winner_node_id: winner.node_id,
-                ticket_id: ticket_id,
-                bucket: req.bucket,
-                key: req.key,
-                size: req.size,
-                ticket_ttl: self.ticket_ttl,
-            });
-        }
         return proto::UploadTicketResp {
             ticket_id: ticket_id,
             method: "PUT",
@@ -1046,6 +1050,21 @@ locus StorageRouter {
         self.catalog.check_quota(req.bucket, req.key, req.expected_size) or raise;
         let winner = self.pick_node(req.bucket, req.key, req.expected_size, decision) or raise;
         let upload_id = self.next_upload_id();
+        // Two-phase placement award for a multipart session too: the session's
+        // `upload_id` is the ticket id the winner holds its reservation under, so
+        // the award is sent with that id and the session is recorded (and 201
+        // returned) only once the winner has acknowledged the hold.
+        if len(winner.auction_id) > 0 {
+            let _acked = self.auctioneer.award_and_wait_ack(proto::PlacementAwarded {
+                auction_id: winner.auction_id,
+                winner_node_id: winner.node_id,
+                ticket_id: upload_id,
+                bucket: req.bucket,
+                key: req.key,
+                size: req.expected_size,
+                ticket_ttl: self.ticket_ttl,
+            }) or raise;
+        }
         let expires_at = std::time::current() + self.ticket_ttl;
         let base = self.base_no_slash(winner.transfer_url);
         self.multipart.set(MultipartSession {
@@ -1302,6 +1321,13 @@ locus StorageRouter {
     /// Whether placement auctions are live for this router (a broker is configured).
     fn auctioneer_enabled() -> Bool {
         return self.auctioneer.enabled();
+    }
+
+    /// How many placement awards the winning node has explicitly acknowledged
+    /// (phase two, placement-2pc-v1): zero on the broker-less path, where the
+    /// award is published without waiting for an ack.
+    fn awards_acked_count() -> proto::ItemCount {
+        return self.auctioneer.awards_acked_count();
     }
 
     fn directory_len() -> proto::ItemCount {

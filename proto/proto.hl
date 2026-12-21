@@ -1,6 +1,7 @@
 // Layer 0 — PURE Σ-proto: types, units, distinct IDs, @wire_case enums, x?: T PATCH records,
 // presigned-ticket wire records, placement-auction wire records, topics (ObjectChanged,
-// PlacementAward, BidRequested, BidOffered, AdminActivity), and pure validation/hashing/encoding/scoring helpers.
+// PlacementAward, BidRequested, BidOffered, AwardAcked, AdminActivity), and pure
+// validation/hashing/encoding/scoring helpers.
 // ZERO publishing loci — subscriber binaries (node/) import this seed without
 // pulling publisher declarations into their fleet topology!
 // Shared architectural constitutions live in `policy/law.hl`.
@@ -183,6 +184,27 @@ type PlacementAwarded {
     key: String `json:"key"`;
     size: ByteCount `json:"size"`;
     ticket_ttl: Duration = 300s `json:"ticket_ttl"`;
+    ack_to: String = "" `json:"ack_to"`;
+}
+
+/// Phase two of the placement award: the winning storage node's explicit
+/// acknowledgement that it has accepted the awarded hold for `ticket_id`. It
+/// travels back to the gateway's reply inbox named by `PlacementAwarded.ack_to`,
+/// so the gateway can withhold HTTP 201 until the winner is known to hold the
+/// reservation (`ok` false reports a refusal).
+type PlacementAwardAck {
+    auction_id: String `json:"auction_id"`;
+    ticket_id: String `json:"ticket_id"`;
+    node_id: String `json:"node_id"`;
+    ok: Bool = true `json:"ok"`;
+}
+
+/// Node-local lateral bus handoff: the node engine answers the award with a
+/// `PlacementAwardAck` and the pinned NATS bidder publishes it back to the
+/// gateway on `reply_to` (the inbox the award named).
+type AwardAckReply {
+    reply_to: String `json:"reply_to"`;
+    ack: PlacementAwardAck `json:"ack"`;
 }
 
 /// Node-local lateral bus handoff: a bidder locus answers a bid request and the
@@ -458,6 +480,14 @@ topic BidRequested {
 topic BidOffered {
     payload: BidReply;
     subject: "depot.internal.bid.reply";
+}
+
+/// Node-local lateral handoff for phase two of the award: the node engine hands
+/// its `PlacementAwardAck` to the pinned bidder, which publishes it onto the
+/// gateway's reply inbox (`AwardAckReply.reply_to`).
+topic AwardAcked {
+    payload: AwardAckReply;
+    subject: "depot.internal.award.ack";
 }
 
 // ── Pure winner scoring for the placement auction ─────────────────────────────

@@ -17,7 +17,10 @@
 // forwarded to `NodeEngine` over the local bus (`proto::BidRequested`), and the
 // engine's `proto::BidOffered` answer is written back to the requester's inbox as
 // a `proto::PlacementBid` JSON payload — strictly over the bus, with the socket
-// write on the conn's own thread.
+// write on the conn's own thread. The same bidder closes the two-phase award:
+// `proto::AwardAcked` (the engine's `proto::AwardAckReply`) is forwarded as a
+// `proto::PlacementAwardAck` JSON payload onto the gateway's reply inbox named
+// by the award's `ack_to`.
 //
 // Placement law: the node keeps NO explicit `placement` block for the HTTP
 // server and NO manual `run()` loop. `std::http::Server`'s own `run()` never
@@ -48,6 +51,8 @@ locus NatsBidder {
         requested: proto::ItemCount = 0;
         /// How many bids were written back to a requester's inbox.
         replied: proto::ItemCount = 0;
+        /// How many placement award acks were written back to the gateway's inbox.
+        acked: proto::ItemCount = 0;
         /// Why the last malformed request could not be answered.
         last_error: String = "";
     }
@@ -55,6 +60,7 @@ locus NatsBidder {
     bus {
         subscribe nats::NatsInbound as on_inbound;
         subscribe proto::BidOffered as on_bid;
+        subscribe proto::AwardAcked as on_award_ack;
         publish proto::BidRequested;
         publish nats::NatsOutbound;
     }
@@ -98,6 +104,22 @@ locus NatsBidder {
         let body = std::bytes::from_string(proto::PlacementBid::api_encode(r.bid));
         nats::NatsOutbound <- nats::Outbound { subject: r.reply_to, data: body };
         self.replied = proto::ItemCount(Int(self.replied) + 1) or clamp;
+    }
+
+    /// Phase two of the placement award: the engine's `proto::AwardAckReply` —
+    /// the winning node's `proto::PlacementAwardAck` addressed to the gateway's
+    /// reply inbox — written onto the node's single NATS connection as a
+    /// `proto::PlacementAwardAck` JSON payload on `r.reply_to`. Exactly like
+    /// `on_bid`, the publish goes onto `NatsOutbound`, which the pinned
+    /// `NatsConn` drains on its own thread, so no cross-pool call happens here.
+    /// An empty `reply_to` (an award that named no inbox) is skipped.
+    fn on_award_ack(r: proto::AwardAckReply) {
+        if len(r.reply_to) == 0 {
+            return;
+        }
+        let body = std::bytes::from_string(proto::PlacementAwardAck::api_encode(r.ack));
+        nats::NatsOutbound <- nats::Outbound { subject: r.reply_to, data: body };
+        self.acked = proto::ItemCount(Int(self.acked) + 1) or clamp;
     }
 }
 

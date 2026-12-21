@@ -104,6 +104,11 @@ main locus AuctionTest {
         with_broker: placement::Auctioneer = placement::Auctioneer {
             nats_url: "nats://127.0.0.1:4222",
         };
+        // A broker URL that refuses the connection instantly: the ack inbox can
+        // never be subscribed, so `award_and_wait_ack` fails BackendDown.
+        dead_broker: placement::Auctioneer = placement::Auctioneer {
+            nats_url: "nats://127.0.0.1:1",
+        };
         // Observed award deliveries.
         mirrored: Int = 0;
         mirrored_winner: String = "";
@@ -429,6 +434,146 @@ main locus AuctionTest {
             self.local_awards,
             2,
             "both awards reached the local bus subscriber",
+        );
+
+        // ── Phase two: `ack_matches` accept/reject matrix ─────────────────────
+        // Only the WINNER's acceptance of THIS award matches: `ok` must be true
+        // and the auction, ticket and node must all be the award's own.
+        let award_ev = proto::PlacementAwarded {
+            auction_id: "a-9",
+            winner_node_id: "node-2",
+            ticket_id: "up-node-2-9",
+            bucket: "logs",
+            key: "app.log",
+            size: 5B,
+        };
+        let good = proto::PlacementAwardAck {
+            auction_id: "a-9",
+            ticket_id: "up-node-2-9",
+            node_id: "node-2",
+            ok: true,
+        };
+        std::test::assert(
+            placement::ack_matches(good, award_ev),
+            "the winner's matching ack accepts the award",
+        );
+        // A refusal from the winner never accepts, whatever else matches.
+        std::test::assert(
+            !placement::ack_matches(
+                proto::PlacementAwardAck {
+                    auction_id: "a-9",
+                    ticket_id: "up-node-2-9",
+                    node_id: "node-2",
+                    ok: false,
+                },
+                award_ev,
+            ),
+            "a refused ack (ok false) never accepts the award",
+        );
+        // A late ack for an earlier auction on the same inbox never accepts.
+        std::test::assert(
+            !placement::ack_matches(
+                proto::PlacementAwardAck {
+                    auction_id: "a-8",
+                    ticket_id: "up-node-2-9",
+                    node_id: "node-2",
+                    ok: true,
+                },
+                award_ev,
+            ),
+            "an ack for another auction never accepts the award",
+        );
+        // An ack naming another ticket never accepts.
+        std::test::assert(
+            !placement::ack_matches(
+                proto::PlacementAwardAck {
+                    auction_id: "a-9",
+                    ticket_id: "up-node-2-10",
+                    node_id: "node-2",
+                    ok: true,
+                },
+                award_ev,
+            ),
+            "an ack for another ticket never accepts the award",
+        );
+        // A loser's (or any other node's) ack never accepts.
+        std::test::assert(
+            !placement::ack_matches(
+                proto::PlacementAwardAck {
+                    auction_id: "a-9",
+                    ticket_id: "up-node-2-9",
+                    node_id: "node-1",
+                    ok: true,
+                },
+                award_ev,
+            ),
+            "an ack from a node other than the winner never accepts the award",
+        );
+
+        // ── Phase two: broker-less `award_and_wait_ack` ───────────────────────
+        // With no broker configured there is no node to answer, so the award is
+        // published onto the local bus exactly as `publish_award` does and the
+        // call succeeds without counting an ack.
+        let acked = self.auctioneer.award_and_wait_ack(proto::PlacementAwarded {
+            auction_id: "a-10",
+            winner_node_id: "node-1",
+            ticket_id: "up-node-1-10",
+            bucket: "logs",
+            key: "c.log",
+            size: 2B,
+        }) or {
+            std::test::assert(false, "broker-less award_and_wait_ack failed: " + msg_of(err));
+            false
+        };
+        std::test::assert(acked, "broker-less award_and_wait_ack succeeds");
+        std::time::sleep(20ms);
+        std::test::assert_eq_int(
+            self.fake.count("depot.placement.awarded"),
+            3,
+            "the broker-less award_and_wait_ack published the award on the bus",
+        );
+        std::test::assert_eq_int(
+            self.local_awards,
+            3,
+            "the broker-less award_and_wait_ack reached the local bus subscriber",
+        );
+        std::test::assert_eq_int(
+            Int(self.auctioneer.awards_acked_count()),
+            0,
+            "no node acked in the broker-less path, so no ack is counted",
+        );
+
+        // ── Phase two: unreachable broker fails BackendDown, never true ───────
+        // The ack inbox is opened on a broker URL that refuses instantly: no
+        // winner can ack, so the call fails BackendDown opaque to the award's
+        // ticket and never counts an ack.
+        let mut ack_tag = "ok";
+        let mut ack_msg = "";
+        let _ = self.dead_broker.award_and_wait_ack(proto::PlacementAwarded {
+            auction_id: "a-11",
+            winner_node_id: "node-7",
+            ticket_id: "up-node-7-11",
+            bucket: "logs",
+            key: "d.log",
+            size: 1B,
+        }) or {
+            ack_tag = tag_of(err);
+            ack_msg = msg_of(err);
+            false
+        };
+        std::test::assert_eq_str(
+            ack_tag,
+            "backend_down",
+            "an unreachable broker fails award_and_wait_ack BackendDown",
+        );
+        std::test::assert(
+            ack_msg.starts_with("placement broker unreachable"),
+            "the refusal names the unreachable broker",
+        );
+        std::test::assert_eq_int(
+            Int(self.dead_broker.awards_acked_count()),
+            0,
+            "a failed award_and_wait_ack counts no ack",
         );
     }
 }

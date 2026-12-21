@@ -18,10 +18,17 @@
 //                               the size, take a `"tentative"` hold, publish
 //                               `proto::BidOffered` with the node's `PlacementBid`
 //       proto::PlacementAward -> `apply_award`: the winner upgrades its tentative
-//                               hold to `"awarded"` with the ticket id + ticket TTL;
-//                               every loser drops its hold at once
+//                               hold to `"awarded"` with the ticket id + ticket TTL
+//                               (or drops the hold instead when the gate already
+//                               spent that ticket — the PUT raced ahead of the
+//                               award); every loser drops its hold at once.
+//                               `on_award` then answers `PlacementAwarded.ack_to`
+//                               with a `proto::AwardAckReply` on `proto::AwardAcked`
+//                               (phase two of the award), which the pinned bidder
+//                               publishes back to the gateway's inbox
 //       upload commit         -> `release_ticket_reservation`: drop the awarded hold
-//                               and fold its bytes into `used_bytes`
+//                               and charge the committed size into `used_bytes`
+//                               unconditionally (order-independent accounting)
 //   • `NodeHttp` is the `std::http::Handler` served on the node port:
 //       GET /healthz       -> `200 {"ok":true,"service":"depot-node","node_id":"..."}`
 //       GET /node/stats    -> `200` JSON `proto::NodeStats`
@@ -128,6 +135,7 @@ locus NodeEngine {
         subscribe proto::BidRequested as on_bid_req;
         subscribe proto::PlacementAward as on_award;
         publish proto::BidOffered;
+        publish proto::AwardAcked;
     }
 
     /// Bookkeeping for every `proto::ObjectChanged` event: `"put"` records the
@@ -305,24 +313,43 @@ locus NodeEngine {
     /// upgrade this node's hold to `"awarded"` (winner: attach `ticket_id`,
     /// extend to `ev.ticket_ttl` — clamped to at least 1s, so a zero or negative
     /// award still lapses on the next sweep — and count the win) or drop it at
-    /// once (loser).
+    /// once (loser). Returns true when this node won the auction.
+    ///
+    /// Order independence (placement-2pc-v1): a winner whose `ticket_id` the gate
+    /// ALREADY spent — the PUT raced ahead of the award broadcast — must not
+    /// resurrect a zombie `"awarded"` hold: its bytes are already in `used_bytes`
+    /// (that is what the commit's unconditional accounting did), so the tentative
+    /// hold is removed and the state converges to the same place as the ordered
+    /// award-then-PUT flow.
     @bounded_by(reservations)
-    fn apply_award(ev: proto::PlacementAwarded) {
+    fn apply_award(ev: proto::PlacementAwarded) -> Bool {
         let _ = self.prune_expired();
         if ev.winner_node_id == self.node_id {
-            let ticket_wait: Duration = if ev.ticket_ttl > 0ms { ev.ticket_ttl } else { 1s };
-            self.reservations.set(ReservationEntry {
-                auction_id: ev.auction_id,
-                ticket_id: ev.ticket_id,
-                size: ev.size,
-                state: "awarded",
-                expires_at: std::time::current() + ticket_wait,
-            });
             self.auctions_won = proto::ItemCount(Int(self.auctions_won) + 1) or clamp;
-        } else if self.reservations.has(ev.auction_id) {
+            if len(ev.ticket_id) > 0 && self.gate.is_spent(ev.ticket_id) {
+                // The PUT already committed this ticket: drop the tentative hold
+                // instead of leaving a zombie awarded reservation behind.
+                if self.reservations.has(ev.auction_id) {
+                    self.reservations.remove(ev.auction_id) or discard;
+                }
+            } else {
+                let ticket_wait: Duration = if ev.ticket_ttl > 0ms { ev.ticket_ttl } else { 1s };
+                self.reservations.set(ReservationEntry {
+                    auction_id: ev.auction_id,
+                    ticket_id: ev.ticket_id,
+                    size: ev.size,
+                    state: "awarded",
+                    expires_at: std::time::current() + ticket_wait,
+                });
+            }
+            self.recompute_reserved();
+            return true;
+        }
+        if self.reservations.has(ev.auction_id) {
             self.reservations.remove(ev.auction_id) or discard;
         }
         self.recompute_reserved();
+        return false;
     }
 
     /// Remove every hold carrying `ticket_id` and return the bytes they reserved.
@@ -352,13 +379,26 @@ locus NodeEngine {
         return bytes;
     }
 
-    /// Upload committed: drop the hold for `ticket_id` and fold its bytes into
-    /// `used_bytes`. Returns the bytes that moved from reserved to used.
+    /// Upload committed: drop the hold for `ticket_id` and charge the committed
+    /// bytes against `used_bytes`. Returns the reserved bytes the holds released
+    /// (zero when no hold was live).
+    ///
+    /// Order independence (placement-2pc-v1): `used_bytes` is charged from the
+    /// caller's `committed_size` UNCONDITIONALLY — never from the bytes the
+    /// reservation lookup returned. A PUT that races ahead of its award broadcast
+    /// (or a retried commit) therefore lands the committed bytes exactly once,
+    /// whether or not a hold was there to fold, and the state converges to the
+    /// same gauges as the award-first order.
     @bounded_by(reservations)
-    fn release_ticket_reservation(ticket_id: String) -> proto::ByteCount {
-        let moved = self.drop_ticket_holds(ticket_id);
-        self.used_bytes = self.used_bytes + moved;
-        return moved;
+    fn release_ticket_reservation(
+        ticket_id: String,
+        committed_size: proto::ByteCount
+    ) -> proto::ByteCount {
+        let released = self.drop_ticket_holds(ticket_id);
+        if committed_size > 0KiB {
+            self.used_bytes = self.used_bytes + committed_size;
+        }
+        return released;
     }
 
     /// Upload rolled back: drop the hold for `ticket_id` without charging
@@ -378,10 +418,30 @@ locus NodeEngine {
     }
 
     /// Bus: a `PlacementAwarded` broadcast — upgrade our hold when we won, drop
-    /// it at once when we lost.
+    /// it at once when we lost, and (phase two of the placement award) answer the
+    /// gateway's reply inbox named by `ev.ack_to` with a `proto::AwardAckReply`
+    /// carrying our `proto::PlacementAwardAck`. The ack is emitted ONLY by the
+    /// winning node and ONLY when the award names an inbox, so a broadcast with
+    /// no `ack_to` (or a loser's copy of it) publishes nothing. The publish goes
+    /// onto `proto::AwardAcked`, which the pinned bidder forwards to NATS — no
+    /// cross-pool call happens here.
     @bounded_by(reservations)
     fn on_award(ev: proto::PlacementAwarded) {
-        self.apply_award(ev);
+        if !self.apply_award(ev) {
+            return;
+        }
+        if len(ev.ack_to) == 0 {
+            return;
+        }
+        proto::AwardAcked <- proto::AwardAckReply {
+            reply_to: ev.ack_to,
+            ack: proto::PlacementAwardAck {
+                auction_id: ev.auction_id,
+                ticket_id: ev.ticket_id,
+                node_id: self.node_id,
+                ok: true,
+            },
+        };
     }
 
     // ── Exhaustive BackendKind dispatch ───────────────────────────────────────
@@ -975,8 +1035,11 @@ locus NodeHttp {
                 return json_error(502, "gateway rejected the commit receipt");
             }
         }
-        // The upload committed: the placement hold moves from reserved to used.
-        let _ = self.engine.release_ticket_reservation(ticket_id);
+        // The upload committed: drop the placement hold and charge the committed
+        // bytes against `used_bytes`. The committed size is passed explicitly (not
+        // read back out of the hold) so a PUT that raced ahead of the award
+        // broadcast still accounts for exactly the bytes it wrote.
+        let _ = self.engine.release_ticket_reservation(ticket_id, size);
         self.engine.note_upload();
         return json_response(200, proto::ObjectMeta::api_encode(meta));
     }
@@ -1234,6 +1297,10 @@ locus NodeHttp {
                 return json_error(502, "gateway rejected the commit receipt");
             }
         }
+        // The multipart upload committed: drop the session's hold (the session id
+        // is the ticket id the winner's award named) and charge the assembled
+        // total against `used_bytes` exactly as the single-shot path does.
+        let _ = self.engine.release_ticket_reservation(upload_id, total_size);
         let _ = self.engine.cleanup_parts(upload_id);
         self.engine.note_upload();
         return json_response(200, proto::ObjectMeta::api_encode(meta));
@@ -1270,6 +1337,9 @@ locus NodeHttp {
         if !self.engine.consume_ticket(ticket_id) {
             return json_error(410, "ticket already spent");
         }
+        // The upload rolled back: free the session's placement hold without
+        // charging `used_bytes`, whether the hold was queued or lapsed.
+        let _ = self.engine.rollback_ticket_reservation(upload_id);
         let removed = self.engine.cleanup_parts(upload_id);
         return json_response(
             200,
