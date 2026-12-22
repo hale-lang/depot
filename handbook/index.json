@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "handbook_version": "3.9.1",
-  "hale_version": "0.54.0",
+  "handbook_version": "3.9.4",
+  "hale_version": "0.55.1",
   "root": "HANDBOOK.md",
   "hats": [
     {
@@ -122,8 +122,8 @@
       "id": "loci-and-packages",
       "path": "topics/loci-and-packages.md",
       "title": "Loci, Files, Seeds & Packages",
-      "summary": "locus lifecycle, seed scoping, sibling test imports (../../proto), atomic save, no rmdir, and hale verify @bounded_by advisories on HTTP, bus, and run() handlers.",
-      "keywords": ["locus", "birth", "run", "dissolve", "seed", "import", "../../proto", "atomic save", "@bounded_by", "@unbounded", "hale verify"],
+      "summary": "locus lifecycle, seed scoping, sibling test imports (../../proto), atomic save, no rmdir, hale verify @bounded_by advisories, /// below attributes, and small-context factoring without locus churn.",
+      "keywords": ["locus", "birth", "run", "dissolve", "seed", "import", "../../proto", "atomic save", "@bounded_by", "@unbounded", "///", "small context", "locus churn", "hale verify"],
       "links": ["architecture-and-laws", "systems-and-secrets", "collections-and-state", "http-and-api", "testing-and-tools"]
     },
     {

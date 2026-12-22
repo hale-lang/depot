@@ -76,4 +76,14 @@ fn save(data_file: String, payload: String) fallible(IoError) {
 ## 4. `hale verify` Advisories (When Running Strict Verification)
 
 - `hale verify` fails on warnings as well as errors (including unbounded-allocation advisories on long-lived handlers/loops, `hot-path copy` warnings, and orphaned `///` doc comments).
+- **Doc comment placement (`///`):** Place `///` doc comments **below** attributes (`@unbounded`, `@bounded_by(...)`, `@form(...)`), directly above `fn` / `locus` / `type` — `///` placed above an attribute is silently dropped by `hale doc`.
 - **No silent `@unbounded` (DNA Engineering Standard):** Refactor per-iteration growth into a helper method (whose scratch arena reclaims on return) or prove domain-capped mutations with `@bounded_by(pool_or_field)` — this applies to **bus `subscribe` handlers and `run()` loops** just as much as HTTP handlers! Where `@unbounded` is genuinely required, pair it with an explicit justification comment naming the external bound (or tracking issue if it is a compiler gap).
+
+## 5. Sizing & Factoring for Small Context Windows (Without Locus Churn)
+
+Keeping packages modular makes Hale codebases easy to work on in small context windows and safe for parallel single-owner edits — **without** turning every helper into a locus. Climb this three-step ladder in order:
+
+1. **Split pure logic into sibling `.hl` files first (same seed, zero locus overhead):** Because every `.hl` file in a directory shares one order-free top-level scope, extract pure types, codecs, validation, formatting, and stateless helpers into focused sibling files (~150–400 LOC each, e.g. `types.hl`, `codec.hl`, `routing.hl`, `store.hl`). An agent editing one concern only reads that file — no new locus, no bus ceremony, no extra imports.
+2. **Factor a `@sealed` child locus ONLY for a real stateful boundary:** Introduce a child `locus` (owned vertically via `params`) when a concern has its own mutable state/`@form` arena, distinct `birth`/`run`/`dissolve` lifecycle, distinct `placement` pool, `@sealed` secret confinement, or independent `closure` invariant.
+   - **Avoid fine-grained locus churning (antipattern):** Do **not** wrap stateless helpers, single-use parsers, or pure domain math in tiny micro-loci. Loci carry arena, placement, ownership, and CQRS boundaries; churning stateless logic into micro-loci inflates the tower, adds boilerplate, and hurts comprehension without actually reducing context size.
+3. **Promote a concern to its own seed (`lib/<pkg>/`) at real contract boundaries:** Split a subdirectory into its own seed when it grows past ~800–1,200 LOC, needs a crisp **`hale doc --sigs`** contract wall between independent owners (or parallel workers), deserves its own isolated `tests/*_test.hl` suite, or maps to a distinct constitutional `group` in `policy/law.hl`.

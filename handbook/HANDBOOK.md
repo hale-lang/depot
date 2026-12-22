@@ -1,4 +1,4 @@
-# Hale Agent Handbook (v3.9.1 · Hale 0.54+)
+# Hale Agent Handbook (v3.9.4 · Hale 0.55+)
 
 Read this root node first before writing any `.hl` code. It gives you **Hale's architectural worldview (`%DESIGN v1`)**, the **Idiomatic Hale First** decision table, the top instant-fail gotchas, and a compact knowledge graph — **read ONLY the 1–2 linked topic nodes (or recipe) relevant to your task**.
 
@@ -101,7 +101,7 @@ Never drop `main locus` or `claims` just to make unit tests work — **split tes
 - **[topics/rpc-mcp-and-streaming.md](topics/rpc-mcp-and-streaming.md)** `[@repo(T), db:"id,key", @effects(is:), @idempotent, mounted ws::Hub, hubs: pairs, SseWriter, BodyWriter, mcp::Rpc, BearerSource, unix::Rpc, params order, receivers nominal typing, hale check --api]`
 - **[topics/strings-and-json.md](topics/strings-and-json.md)** `[s.trim/lower/cp_count/cut/cut_last/parse_int, s[lo..hi], b'/', r#"..."#, escapes, ByteView, std::regex warning, std::json::*]`
 - **[topics/errors-and-control.md](topics/errors-and-control.md)** `[fallible(E), fail, or { }; semicolon, testing errors, () fallible, named union errors, @raise, match ->, .Variant, if let, no trailing fn comma]`
-- **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, hale verify]`
+- **[topics/loci-and-packages.md](topics/loci-and-packages.md)** `[locus lifecycle, birth/run/dissolve, seeds, sibling test import ../../proto, atomic save, @bounded_by on bus/run, /// below attributes, small-context factoring without locus churn, hale verify]`
 - **[topics/testing-and-tools.md](topics/testing-and-tools.md)** `[*_test.hl, std::test::*, test sandbox limits, no rmdir, dissolve() cleanup, Ops::exec shell hygiene, Toolchain::*, hale doc, /// doc comments, __ internal prefix, self-documenting schemas, hale api export/describe/call/watch/admin/iris/replay/bench]`
 - **[topics/language-and-ops-stdlib.md](topics/language-and-ops-stdlib.md)** `[interface, U8..U64, std::math, std::decimal, Drain<T> batch shm_ring, @ffi("c"), hale.toml [ffi], std::log, std::cli::Resolver, std::metrics, std::io::tls]`
 - **[topics/dna-and-habitat.md](topics/dna-and-habitat.md)** `[DNA Architectural Engineering Standard, no silent @unbounded, spec/ contracts, api::client, std::api::test::Rpc, @no_syscall/@deterministic/@runs_under, std::observe::Probes, heart app.<app>.<event>, dna::Dna, thoughts layer, hale dna key, hale habitat]`

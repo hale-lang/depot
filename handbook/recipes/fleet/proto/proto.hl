@@ -46,9 +46,17 @@ type QueueStats {
     total_fees: Fee = 0cent `json:"total_fees"`;
 }
 
+@wire_case(snake)
+type JobEventKind = enum {
+    Submitted,
+    Accepted,
+    Completed,
+    Failed,
+};
+
 type JobEvent {
     id: JobId;
-    kind: String;
+    kind: JobEventKind = JobEventKind::Submitted;
     priority: PriorityLevel = 5;
 }
 

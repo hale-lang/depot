@@ -2,12 +2,13 @@
 
 Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [data-and-codecs.md](data-and-codecs.md) · [collections-and-state.md](collections-and-state.md) · [architecture-and-laws.md](architecture-and-laws.md) · [recipes/fleet/proto/proto.hl](../recipes/fleet/proto/proto.hl)
 
-**Idiomatic Hale never defaults to bare `Int` for domain identifiers, sizes, money, priorities, ports, status codes, or non-negative counters.** Hale's compile-time unit, quantity, affine-point, range, and `distinct` type system catches unit mismatches and out-of-range values at compile time and on JSON wire decode — with zero runtime overhead.
+**Idiomatic Hale never defaults to bare `Int` or bare `String` for domain identifiers, closed modes/kinds/error-kinds, sizes, money, priorities, ports, status codes, or non-negative counters.** Hale's compile-time `enum`, unit, quantity, affine-point, range, and `distinct` type system catches invalid strings, unit mismatches, and out-of-range values at compile time and on JSON wire decode — with zero runtime overhead.
 
-## 1. Choose the Right Strong Type Instead of Raw `Int`
+## 1. Choose the Right Strong Type Instead of Raw `Int` or `String`
 
 | Domain concept | Don't write | Write this in Hale | Wire JSON |
 |---|---|---|---|
+| Closed mode / role / state / error `kind` / magic-int code | `kind: String`, `status: String`, `profile: Int = -1` | `@wire_case(snake) type ErrKind = enum { Missing, Expired };` *(or `kebab`; add `Other(String) \`json:",other"\`` for open sets)* | JSON string (**rejects typos at compile time!**) |
 | Identifier / handle (`job_id`, `card_id`) | `id: Int` | `type JobId = distinct Int;` *(or `distinct U64`)* | JSON integer (`U64` → digit string) |
 | Byte size / quota / delta | `max_bytes: Int = 104857600` | `unit B; unit KiB = 1024 B; unit MiB = 1024 KiB;`<br>`type ByteCount = quantity Int in B;` (`100MiB`) | JSON integer (base unit `B`) |
 | Money / basis points | `cents: Int` | `unit cent; unit USD = 100 cent; unit bp = 1 / 10000;`<br>`type Money = quantity Int in cent;` | JSON integer (base unit `cent`) |
@@ -107,3 +108,11 @@ proto.hl:17:1  type PriorityLevel = Int { range: 1..=10; }
     range        : 1..11
     fits in      : u8
 ```
+
+## 5. Public-Surface Primitive-Obsession Checklist (Before Shipping Any Seed)
+
+Scan every public `type` and `locus params` block for these smells:
+- **Closed-set `String` fields** (`kind`, `status`, `state`, `mode`, `role`, `policy`, `strategy`, `op`, `activation`, `retention`, `storage`, `discard`, `phase`, `*Error.kind`) → replace with a payload-free `enum` (`@wire_case(snake)` or `@wire_case(kebab)` if wire-facing).
+- **Magic-int enums / codes** (`profile: Int = -1`, `opcode: Int`, `kind: Int = 0`) → replace with an `enum`.
+- **Unit-suffixed bare `Int` fields** (`*_ms`, `*_ns`, `*_seconds`, `*_mb`, `*_bytes`, `max_body`, `max_payload`, `recv_chunk`) → replace with `Duration`, `Time`, or `quantity Int in B` (`ByteCount`).
+- **Unbounded domain `Int` configs & IDs** (`port`, `pct`, `fps`, `size`, `workers`, `batch_size`, `max_attempts`, `id`, `version`) → replace with `Int { range: ...; }` or `distinct Int`.

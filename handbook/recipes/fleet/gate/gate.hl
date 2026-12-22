@@ -97,7 +97,7 @@ locus AdmissionGate {
         self.queue.push(job);
         proto::JobChanged <- proto::JobEvent {
             id: job.id,
-            kind: "submitted",
+            kind: proto::JobEventKind::Submitted,
             priority: job.priority,
         };
         return job;

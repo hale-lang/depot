@@ -4,33 +4,33 @@ Related nodes: [HANDBOOK.md](../HANDBOOK.md) · [units-and-strong-types.md](unit
 
 Hale is not "Go with `locus` instead of `struct`." Every non-trivial Hale program is a **layered locus tower** (`%DESIGN v1`) with compiler-checked architectural boundaries.
 
-## 1. The Four-Layer Architecture & Go-Style Repo Layout
+## 1. The Four-Layer Architecture & Multi-Seed Repo Layout
 
 Think about every non-trivial Hale codebase at three nested levels:
-1. **System level (`process model × messaging semantics`):** Which OS binaries exist (`cmd/<bin>/`), what wire contracts/units/topics cross them (`proto/`), what constitutional laws govern them (`policy/`), and how they compose (`fleet/`).
+1. **System level (`process model × messaging semantics`):** Which OS binaries exist (`apps/<bin>/`), what wire contracts/units/topics cross them (`proto/`), what constitutional laws govern them (`policy/`), and how they compose (`fleet/`).
 2. **Inside one process (`vertical callstack`):** Edge exposure → domain `@sealed` state → storage/I/O, owned strictly vertically via `params` and placed on matching pools.
-3. **Shared core & libraries (emergent from real reuse):** Shared domain packages used by multiple binaries (e.g. `tickets/`, `core/`) plus vendored `vendor/pond/*` libraries.
+3. **Shared core & libraries (emergent from real reuse):** Shared domain packages under `lib/<pkg>/` plus vendored `vendor/pond/*` libraries.
 
-For **new multi-binary repos**, prefer the discoverable **Go-style layout** (`cmd/` for entrypoints + `internal/` for process-private seeds — Hale's directory=seed model maps 1-to-1 onto Go packages, and `policy/law.hl` enforces `internal/` boundaries at compile time!):
+For **new multi-binary repos**, prefer a clean **`apps/` + `lib/` + `proto/` + `policy/`** layout (`apps/` for thin `main locus` entrypoints, `lib/` for testable domain seeds — `policy/law.hl` enforces architectural boundaries at compile time!):
 
 ```text
 proto/               # Layer 0: shared wire types, units, topics (pure)
 policy/              # Layer 0: shared constitutions (policy/law.hl)
-core/ (or tickets/)  # Shared domain library used by >1 binary
-cmd/
+lib/
+  catalog/           # Layer 1: testable domain seed (loci, api, tests/)
+  placement/         # Layer 1: testable domain seed
+  storage/           # Layer 1: testable domain seed
+apps/
   gateway/           # Layer 2: thin main locus entrypoint (`hale.toml` entrypoints)
   node/              # Layer 2: thin main locus entrypoint
-internal/
-  gateway/           # Layer 1: gateway-private seeds (catalog, placement, router)
-  node/              # Layer 1: node-private seeds (nodestore, backends)
-fleet/               # Layer 3: multi-binary fleet locus composing cmd/*
+fleet/               # Layer 3: multi-binary fleet locus composing apps/*
 ```
 
 | Layer | Seed(s) | What lives here | Verified by |
 |---|---|---|---|
 | **0. Values & Policy (`Σ-proto` + `Law`)** | `proto/`, `policy/` | `proto/`: pure `type`s, units, `distinct` IDs, ranges, `x?: T`, `@wire_case` enums, `topic`s. `policy/`: shared `group`s and `constitution`s (single source of truth for all binaries!) | `hale check --units ./proto` & `hale doc --sigs ./proto` |
-| **1. Domain Loci (`Σ`)** | `internal/<pkg>/` or `core/` | `@sealed` state loci, `@form(...)` capacity pools, `closure` invariants, business methods, unit tests (`tests/*_test.hl`) | `hale test ./core` |
-| **2. Entrypoint (`⊥` = `main locus`)** | `cmd/<bin>/` or `app/` | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), local role-group bindings, `main locus App { claims { adopt ...; } params placement bindings }` | `hale check --matrix .` & `hale verify ./app` |
+| **1. Domain Loci (`Σ`)** | `lib/<pkg>/` or `core/` | `@sealed` state loci, `@form(...)` capacity pools, `closure` invariants, business methods, unit tests (`tests/*_test.hl`) | `hale test ./lib/<pkg>` |
+| **2. Entrypoint (`⊥` = `main locus`)** | `apps/<bin>/` or `app/` | `api` surfaces (`http::Rest`/`unix::Rpc`/`mcp::Rpc`/`ws::Hub`), local role-group bindings, `main locus App { claims { adopt ...; } params placement bindings }` | `hale check --matrix .` & `hale verify ./apps/<bin>` |
 | **3. Multi-Binary (`fleet locus`)** | `fleet/` | Multiple `main locus` binaries composed across hosts with cross-binary `bindings` and `claims` | `hale fleet check ./fleet` |
 
 **Why split `core/` (testable domain seed) from `app/` (`main locus` + `claims`)?**
@@ -181,7 +181,7 @@ Critical constitution & matrix rules (compiler-verified on Hale 0.45):
 - **Keep `policy/` pure:** Import ONLY `../proto` (never a seed that declares `bus { publish ...; }`), otherwise subscriber binaries importing `../policy` inherit the publisher declaration and trigger an ambiguous bus-binding role error.
 - **Bare `adopt` for imported user constitutions:** Write `claims { adopt GatewayLaw; }` (NOT `policy::GatewayLaw`; only stdlib constitutions take a path like `std::law::Standard`).
 - **Omitted subsystems use `may_be_empty`:** If a binary (like `worker/`) has no HTTP edge surface, declare `group edge_g = { } may_be_empty;` locally so `PlatformBase` still evaluates cleanly across all binaries.
-- **Built-in `program` group vs `std::http::*`:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed. **Gotcha:** Do **not** write `forbid reaches(program, net_g)` when `net_g = { std::http::* }` on a binary serving `http::Rest` (the HTTP server runtime itself lives in `std::http::*`); quantify `domain_g` instead (`forbid reaches(domain_g, net_g)` — and when `domain_g` includes an `api::serve` receiver or `ws::Hub` publisher on `0.55+`, add `avoiding api_g` with `group api_g = { std::api::* };` so inbound frame parsing doesn't trip the outbound-HTTP claim while every domain locus is still proven zero-HTTP!).
+- **Built-in `program` group vs `std::http::*`:** Reference `program` directly in constitutions without declaring it; it resolves to every locus and free function in the adopting entrypoint's seed. **Gotcha:** Do **not** write `forbid reaches(program, net_g)` when `net_g = { std::http::* }` on a binary serving `http::Rest` (the HTTP server runtime itself lives in `std::http::*`); quantify `domain_g` instead (`forbid reaches(domain_g, net_g)` — on `0.55.1+`, ordinary `api::serve` receivers pass cleanly without `avoiding`; add `avoiding api_g` with `group api_g = { std::api::* };` only when a domain locus publishes directly to a mounted `ws::Hub` whose inbound frame parser lives in `std::api::*`).
 - **Matrix & workspace CI commands:**
   - `hale check --matrix .` — verifies every `(entrypoint, environment)` pair in `hale.toml` AND fails if any `main locus` directory under `.` is unlisted! (Keep untracked scratch worktrees in dot-directories like `.bench-work/`, which `hale` skips alongside `vendor/` and `target/`.)
   - `hale check --workspace .` — checks every seed and `*_test.hl` independently.
